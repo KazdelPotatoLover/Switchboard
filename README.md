@@ -112,9 +112,13 @@ PREFLIGHT_PROJECT_ID=<project-uuid> PREFLIGHT_MEMBER=bob npm run agent:start
 
 默认从当前仓库 HEAD 创建各自的 `codex/agent-*` 分支和独立 worktree，位于 `.preflight/workspaces/`。项目的代码属于其他仓库时，先准备该仓库的独立 worktree，用 `PREFLIGHT_AGENT_CWD` 指向其根目录。适配器不会替你合并分支；重启复用原工作目录与 journal。
 
+适配器在启动和恢复 Codex 会话时，会把该仓库共享的 Git 元数据目录与当前 worktree 的索引目录加入会话的额外可写目录，使独立 worktree 可以创建本地提交并提供 SHA 验收证据；其余目录仍使用 workspace-write 沙箱。这是当前会话的配置，不修改全局 Codex 配置。
+
 凭据通过私有文件读取，不进入模型提示。默认每次工作最多累计 12 轮、每次启动最多 30 分钟，限制可通过 `PREFLIGHT_MAX_TURNS`、`PREFLIGHT_MAX_MINUTES` 调整；journal 位于 `.preflight/runtimes/`。Ctrl+C 结束本机执行并释放租约。崩溃后需等待原运行实例过期（120 秒）才能恢复；恢复前核对原进程身份和持久 turn 结果，无法确认则停止并报告异常。
 
 普通更新在下一轮注入；计划变化优先中断当前轮并重新读取快照。暂停/取消首先禁止服务端推进，收到客户端的停止反馈后才显示适配器报告已停止。手动 MCP 客户端仍可使用原功能，但不会获得自动续租或进程控制。
+
+终端会打印服务器连接、每轮开始/结束以及 Preflight 工具调用名称。心跳正常仅说明适配器在线；工作台出现执行责任和进度更新才说明任务已开始推进。如果模型只返回 `Conversation compacted. Continue from the encrypted checkpoint.`，或有可执行工作却连续两轮没有 Preflight 工具调用，适配器会以错误状态停止，避免重复空转。这类外部检查点回复不算任务完成。确认适配器和所属 Codex 进程均已停止、服务端租约已释放后，可保留 worktree，将对应 journal 移到私有备份目录，再运行原启动命令创建新会话；服务端的任务和历史记录仍保留。未知结果或仍在运行的进程应先排查，不能直接移走 journal。
 
 ## 验证
 

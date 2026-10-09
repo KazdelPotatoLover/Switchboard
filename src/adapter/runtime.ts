@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process';
 import { dirname } from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
-import { CodexClient } from './codex.js';
+import { CodexClient, isCheckpointOnlyTurn } from './codex.js';
 import type { CollaborationService } from '../domain/service.js';
 import type * as t from '../db/schema.js';
 
@@ -38,6 +38,7 @@ export class AgentRuntime {
   private wake?: () => void;
   private processed: Update[] = [];
   private interrupted = false;
+  private modelToolCalls = 0;
   constructor(private config: RuntimeConfig) {
     for (const value of [config.maxTurns ?? 12, config.maxMinutes ?? 30, config.pollMs ?? 5000, config.heartbeatMs ?? 30000]) {
       if (!Number.isFinite(value) || value <= 0) throw new Error('Runtime budgets and intervals must be positive finite numbers');
@@ -147,6 +148,7 @@ export class AgentRuntime {
         this.journal.session_id = result.session.id; this.journal.runtime = result.runtime;
       }
       await this.save();
+      console.log(`Preflight runtime: connected to project ${this.config.projectId}, session ${this.journal.session_id}`);
       for (let attempt=0; attempt<3; attempt++) {
         this.codex = new CodexClient(this.config.binary);
         try { await this.codex.initialize(); break; } catch (error) {
@@ -168,6 +170,8 @@ export class AgentRuntime {
       this.codex.onTool = async (name, args, callId, turnId) => {
         if (this.stopping || this.fatal || this.interrupted) throw new Error('Execution stopped; refresh the plan next turn');
         if (!allowed.some(t => t.name === name)) throw new Error('Tool is not available to this runtime');
+        this.modelToolCalls++;
+        console.log(`Preflight tool: ${name}`);
         // The SDK supplies bounded domain errors. Inject ownership, never credentials, into tools.
         const read = ['preflight_get_project','preflight_get_context','preflight_search_findings'].includes(name);
         let requestId: string | undefined;
@@ -195,7 +199,7 @@ export class AgentRuntime {
       this.journal.turn_id = undefined; await this.save();
       this.timers.push(setInterval(() => { void this.heartbeat().catch(e => this.fail(e)); }, this.config.heartbeatMs ?? 30000));
       this.timers.push(setInterval(() => { void this.poll().catch(e => this.fail(e)); }, this.config.pollMs ?? 5000));
-      let initial = true;
+      let initial = true, inactiveTurns = 0;
       const deadline = Date.now() + (this.config.maxMinutes ?? 30)*60000;
       while (!this.stopping && !this.fatal) {
         if (this.journal.turns >= (this.config.maxTurns ?? 12) || Date.now() >= deadline) { closeState = 'budget_exhausted'; break; }
@@ -211,11 +215,17 @@ export class AgentRuntime {
         if (!initial && !queued.length && !own.some(c => !c.blocked_reasons.length && (!c.waiting_for_coordination || board.decisions.some(d => d.status === 'negotiating' && d.missing_change_ids.includes(c.id)))) && !board.available_work.length && !board.goals.some(g => g.plan_state === 'ready' && g.uncovered_criteria.length)) { await this.idle(); continue; }
         initial = false; this.interrupted = false; this.busy = true; await this.heartbeat('running');
         this.processed = queued;
-        const prompt = `Continue this project autonomously. Snapshot:\n${JSON.stringify(board)}\nPending updates (read referenced context before acting):\n${JSON.stringify(queued)}\nChoose and complete eligible work within the existing goal boundaries. If waiting for a peer, record the reason and return; do not repeatedly call tools while waiting.`;
+        const callsBefore = this.modelToolCalls;
+        const prompt = `Continue this project autonomously. Snapshot:\n${JSON.stringify(board)}\nPending updates (read referenced context before acting):\n${JSON.stringify(queued)}\nChoose and complete eligible work within the existing goal boundaries. Before editing files, use a Preflight tool to inspect goal context or claim eligible work. If no task covers a ready goal's acceptance, use preflight_start_work to propose or claim a concrete task with task_acceptance and goal_criteria_indices. Execution requires your active lease. If waiting for a peer, record the reason and return; do not repeatedly call tools while waiting.`;
         const turnId = await this.codex.begin(this.journal.thread_id!, prompt); this.journal.turn_id = turnId; this.journal.turns++; await this.save();
+        console.log(`Preflight runtime: turn ${this.journal.turns} started`);
         const turn = await this.codex.completed(turnId, Math.max(1000, deadline-Date.now()));
         this.busy = false; this.journal.turn_id = undefined; await this.heartbeat('waiting'); await this.save();
         if (!['completed','interrupted'].includes(turn.status)) throw new Error(`Client turn ended with ${turn.status}`);
+        if (turn.status === 'completed' && isCheckpointOnlyTurn(turn)) throw new Error('Model returned only an external compaction checkpoint; no usable completion was received. Runtime stopped to prevent repeated empty turns. Check the model service and start a fresh model session after preserving the journal.');
+        const eligible = board.available_work.length > 0 || own.some(c => !c.blocked_reasons.length && !c.waiting_for_coordination) || board.goals.some(g => g.plan_state === 'ready' && g.uncovered_criteria.length);
+        inactiveTurns = turn.status === 'completed' && eligible && this.modelToolCalls === callsBefore ? inactiveTurns + 1 : 0;
+        if (inactiveTurns >= 2) throw new Error('No Preflight tool calls in two consecutive turns despite eligible work; stopped to prevent empty inference loops.');
         // A turn that was interrupted has not handled ordinary updates; leave those pending.
         const handled = turn.status === 'completed' ? this.processed : [];
         const controls = [...this.pending.values()].filter(u => this.control(u));

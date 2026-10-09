@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { mkdir, writeFile, readFile, chmod } from 'node:fs/promises';
+import { mkdir, writeFile, readFile, chmod, unlink } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import postgres from 'postgres';
 import { serve } from '@hono/node-server';
@@ -20,6 +20,7 @@ const fake=resolve(root,'fault-client.mjs');await mkdir(root,{recursive:true});
 // Deterministic transport peer for fault injection only. This is not model acceptance.
 await writeFile(fake,`#!/usr/bin/env node
 import {createInterface} from 'node:readline';
+import {existsSync} from 'node:fs';
 const send=x=>process.stdout.write(JSON.stringify(x)+'\\n');let serial=0,active,thread='fault-thread';
 createInterface({input:process.stdin}).on('line',line=>{const m=JSON.parse(line);
  if(m.method==='initialize')send({id:m.id,result:{}});
@@ -27,6 +28,8 @@ createInterface({input:process.stdin}).on('line',line=>{const m=JSON.parse(line)
  if(m.method==='turn/start'){
   const id='turn-'+(++serial);active=id;send({id:m.id,result:{turn:{id,status:'inProgress'}}});
   const text=m.params.input[0].text,board=JSON.parse(text.split('Snapshot:\\n')[1].split('\\nPending updates')[0]);
+  if(existsSync(${JSON.stringify(resolve(root,'checkpoint-mode'))})){send({method:'turn/completed',params:{threadId:thread,turn:{id,status:'completed',items:[{type:'agentMessage',text:'Conversation compacted. Continue from the encrypted checkpoint.\\n\\n[checkpoint-ref:test]'}]}}});active=undefined;return;}
+  if(existsSync(${JSON.stringify(resolve(root,'empty-mode'))})){send({method:'turn/completed',params:{threadId:thread,turn:{id,status:'completed',items:[]}}});active=undefined;return;}
   const work=board.available_work[0];
   if(work)send({id:'tool-'+serial,method:'item/tool/call',params:{threadId:thread,turnId:id,callId:'claim-'+serial,tool:'preflight_manage_claim',arguments:{request_id:'00000000-0000-4000-8000-000000000001',operation:'claim',change_id:work.id,expected_version:work.version}}});
   else {send({method:'turn/completed',params:{threadId:thread,turn:{id,status:'completed',items:[]}}});active=undefined;}
@@ -71,6 +74,24 @@ try {
   await assert.rejects(running,/Responsibility lease lost/);
   assert.equal((await service.project(lead,p.id)).reliability.runtimes.find(r=>r.session_id===loss.session_id)!.state,'error');
   console.log('✓ Responsibility loss interrupts inference and closes runtime as error instead of silently continuing');
+
+  await writeFile(resolve(root,'checkpoint-mode'),'enabled');
+  const checkpointConfig={...config,journal:resolve(root,'checkpoint-journal.json')};
+  adapter=new AgentRuntime(checkpointConfig);running=adapter.run();
+  await assert.rejects(running,/external compaction checkpoint/);
+  const checkpoint=JSON.parse(await readFile(checkpointConfig.journal,'utf8'));
+  assert.equal(checkpoint.turns,1,'Checkpoint-only replies must not trigger another inference turn');
+  assert.equal(checkpoint.runtime.state,'error');assert.equal(checkpoint.owner_pid,0);
+  console.log('✓ Checkpoint-only model reply closes as error after one turn instead of repeatedly consuming inference');
+
+  await unlink(resolve(root,'checkpoint-mode'));
+  await writeFile(resolve(root,'empty-mode'),'enabled');
+  const emptyConfig={...config,journal:resolve(root,'empty-journal.json')};
+  adapter=new AgentRuntime(emptyConfig);running=adapter.run();
+  await assert.rejects(running,/No Preflight tool calls in two consecutive turns/);
+  const empty=JSON.parse(await readFile(emptyConfig.journal,'utf8'));
+  assert.equal(empty.turns,2);assert.equal(empty.runtime.state,'error');
+  console.log('✓ Eligible work with two tool-free turns stops instead of silently exhausting the full budget');
 
 }finally{
   adapter?.stop();await running?.catch(()=>{});await new Promise<void>(r=>server.close(()=>r()));await connection.client.end({timeout:2});await admin.unsafe(`DROP SCHEMA "${schema}" CASCADE`);await admin.end({timeout:2});

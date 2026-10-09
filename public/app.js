@@ -1,4 +1,13 @@
 const $ = (id) => document.getElementById(id);
+function newRequestId() {
+  if (typeof crypto.randomUUID === "function") return crypto.randomUUID();
+  // LAN HTTP pages still expose getRandomValues, but not randomUUID.
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
 const escape = (value) => {
   const el = document.createElement("span");
   el.textContent = String(value ?? "");
@@ -439,8 +448,8 @@ $("goal-form").addEventListener("submit", async (event) => {
   if (editing) { delete input.project_id; input.goal_id = editing.id; input.expected_version = Number(form.dataset.editVersion); }
   else { input.kind = fields.get("kind"); for (const key of ["owner", "due_date", "milestone_id"]) if (input[key] === null) delete input[key]; }
   const fingerprint = JSON.stringify(input);
-  if (form.dataset.fingerprint !== fingerprint) {
-    form.dataset.requestId = crypto.randomUUID();
+  if (form.dataset.fingerprint !== fingerprint || !form.dataset.requestId) {
+    form.dataset.requestId = newRequestId();
     form.dataset.fingerprint = fingerprint;
   }
   try {
@@ -581,7 +590,7 @@ $("manage-form").addEventListener("submit", async e => {
     action = item ? "preflight_manage_work" : "preflight_start_work";
     input = { ...task, ...(item ? { change_id: item.id, expected_version: item.version } : { goal_id: goal.id, mode: "propose", agent_type: "project-planning" }) };
   }
-  const fingerprint = JSON.stringify(input); if (form.dataset.fingerprint !== fingerprint) { form.dataset.fingerprint = fingerprint; form.dataset.requestId = crypto.randomUUID(); }
+  const fingerprint = JSON.stringify(input); if (form.dataset.fingerprint !== fingerprint || !form.dataset.requestId) { form.dataset.requestId = newRequestId(); form.dataset.fingerprint = fingerprint; }
   button.disabled = true;
   try { await api(`/api/v1/tools/${action}`, { ...input, request_id: form.dataset.requestId }); $("manage-dialog").close(); await refresh(); message("已保存，项目管理与 Agent 使用同一份记录。"); }
   catch (error) { message(error.message, true); }

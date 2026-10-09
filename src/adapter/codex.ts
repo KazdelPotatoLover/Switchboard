@@ -1,9 +1,29 @@
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { spawn, execFile, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createInterface } from 'node:readline';
+import { promisify } from 'node:util';
+import { realpath } from 'node:fs/promises';
 
 type Rpc = { id?: number | string; method?: string; params?: Record<string, unknown>; result?: Record<string, unknown>; error?: { message: string } };
 export type ToolSpec = { name: string; description?: string; inputSchema: Record<string, unknown> };
 export type Turn = { id: string; status: string; items?: { type: string; text?: string }[]; error?: unknown };
+export function isCheckpointOnlyTurn(turn: Turn) {
+  const messages = turn.items?.filter(item => item.type === 'agentMessage' && item.text?.trim()) ?? [];
+  return messages.length > 0 && messages.every(item => /^Conversation compacted\. Continue from the encrypted checkpoint\./.test(item.text!.trim()));
+}
+export async function workspacePermissions(cwd: string): Promise<Record<string, unknown>> {
+  const git = promisify(execFile);
+  let root: string, metadata: string, worktreeMetadata: string;
+  try {
+    root = (await git('git', ['rev-parse', '--show-toplevel'], { cwd })).stdout.trim();
+    if (await realpath(root) !== await realpath(cwd)) return { sandbox: 'workspace-write' };
+    metadata = (await git('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], { cwd })).stdout.trim();
+    metadata = await realpath(metadata);
+    worktreeMetadata = await realpath((await git('git', ['rev-parse', '--path-format=absolute', '--git-dir'], { cwd })).stdout.trim());
+  } catch { return { sandbox: 'workspace-write' }; }
+  // Worktree commits write to shared Git metadata outside cwd. Explicitly allow
+  // that directory, keeping workspace restrictions and existing network settings.
+  return { sandbox: 'workspace-write', config: { 'sandbox_workspace_write.writable_roots': [...new Set([metadata, worktreeMetadata])] } };
+}
 export class CodexClient {
   private process: ChildProcessWithoutNullStreams;
   get pid() { return this.process.pid; }
@@ -66,11 +86,11 @@ export class CodexClient {
     this.send({ method: 'initialized', params: {} });
   }
   async start(cwd: string, tools: ToolSpec[] = [], instructions = '') {
-    const r = await this.request('thread/start', { cwd, approvalPolicy: 'never', sandbox: 'workspace-write', developerInstructions: instructions,
+    const r = await this.request('thread/start', { cwd, approvalPolicy: 'never', ...await workspacePermissions(cwd), developerInstructions: instructions,
       dynamicTools: tools.map(t => ({ ...t, description: t.description ?? t.name, type: 'function' })) });
     return (r.thread as { id: string }).id;
   }
-  async resume(threadId: string, cwd: string) { await this.request('thread/resume', { threadId, cwd, approvalPolicy: 'never', sandbox: 'workspace-write' }); }
+  async resume(threadId: string, cwd: string) { await this.request('thread/resume', { threadId, cwd, approvalPolicy: 'never', ...await workspacePermissions(cwd) }); }
   async begin(threadId: string, text: string) {
     const r = await this.request('turn/start', { threadId, input: [{ type: 'text', text }] }); return (r.turn as Turn).id;
   }

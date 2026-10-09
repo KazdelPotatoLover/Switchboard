@@ -28,6 +28,8 @@ try {
   await migrate(process.env.DATABASE_URL, schema);
   browser = await chromium.launch({ headless: true, executablePath: process.env.PREFLIGHT_CHROMIUM_PATH });
   const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
+  // Reproduce LAN HTTP: getRandomValues exists, randomUUID is unavailable.
+  await page.addInitScript(() => Object.defineProperty(crypto, 'randomUUID', { value: undefined, configurable: true }));
   const errors: string[] = []; page.on('pageerror', e => errors.push(e.message));
   await page.goto(`http://127.0.0.1:${address.port}`);
   await page.locator('#login-panel').waitFor({ state: 'visible' });
