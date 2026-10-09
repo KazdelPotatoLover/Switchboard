@@ -216,6 +216,14 @@ function workCard(c) {
   return `<article class="work"><div class="work-title"><span>${escape(c.title)}</span>${badge((c.waiting_for_coordination ?? c.waiting_for_decision) ? "waiting" : c.status)}</div><div class="work-meta"><span>${escape(c.created_by)}</span><span>${escape(c.branch ?? "尚未关联分支")}</span><span>${escape(c.id.slice(0, 8))}</span><span>v${c.version}</span></div>${management}${c.likely_scope.length ? `<div class="scope">${c.likely_scope.map(escape).join(" · ")}</div>` : ""}<details><summary>查看进展与验收</summary><p>${escape(c.summary)}</p>${v ? `<div class="verification"><strong>${v.result === "passed" ? "✓ 已报告验证通过" : "验证失败"}</strong><div class="scope">${escape(v.command)} · ${escape(v.head_sha.slice(0, 10))}</div><ul>${v.criteria.map((r) => `<li>${r.passed ? "✓" : "×"} 条件 ${r.index + 1}：${escape(r.evidence)}</li>`).join("")}</ul>${v.isolated_decisions?.length ? `<details><summary>已报告的隔离证据 · ${v.isolated_decisions.length} 项</summary>${v.isolated_decisions.map((record) => `<div class="scope">${escape(record.decision_id)}</div><p>措施：${escape(record.mitigation)}</p><p>证据：${escape(record.evidence)}</p>`).join("")}</details>` : ""}</div>` : '<p class="muted">尚未报告验证结果。</p>'}${c.pr_url ? `<a href="${escape(c.pr_url)}" target="_blank" rel="noopener noreferrer">查看 Pull Request ↗</a>` : ""}</details></article>`;
 }
 function renderGoals() {
+  if (!project.goals.length) {
+    $("goals").hidden = workView === "board";
+    $("task-board").hidden = workView !== "board";
+    const guidance = '<div class="empty">当前项目还没有目标。点击上方“登记目标”，填写目标和验收条件，开始安排工作。</div>';
+    $("goals").innerHTML = guidance;
+    $("task-board").innerHTML = guidance;
+    return;
+  }
   renderTaskBoard();
   $("goals").innerHTML =
     project.goals
@@ -236,7 +244,7 @@ function renderGoals() {
         return `<article class="goal-card"><div class="goal-head"><div class="section-heading"><h3>${escape(goal.title)}</h3>${badge(goal.progress)}</div><p class="small muted">优先级 ${goal.priority} · 业务责任人 ${escape(goal.owner ?? "未指定")} · ${escape(goal.due_date ?? "未设日期")}${goal.milestone_id ? ` · ${escape(project.milestones.find(m => m.id === goal.milestone_id)?.title ?? "里程碑")}` : ""}</p><div class="planning-actions"><button data-edit-goal="${goal.id}" class="secondary">编辑目标</button><button data-task-goal="${goal.id}" class="secondary">新增任务</button></div><p>${escape(goal.objective)}</p>${goal.risks?.length ? `<p class="small blocked">风险：${[...new Set(goal.risks.map(r => riskLabel(r.code)))].map(escape).join("；")}</p>` : ""}<ul class="criteria">${goal.acceptance.map((a) => `<li>${escape(a)}</li>`).join("")}</ul><span class="small muted">${escape(goal.id.slice(0, 8))} · ${all.length} 项工作 · 未覆盖 ${goal.uncovered_criteria?.length ?? 0} 项验收条件</span></div>${work.length ? work.map(workCard).join("") : '<div class="work muted small">等待 Agent 开始工作。通过 MCP 查询项目可获取目标 ID。</div>'}</article>`;
       })
       .join("") ||
-    '<div class="empty">这里还没有符合条件的工作。登记一个目标，或让 Agent 通过 MCP 开始协作。</div>';
+    '<div class="empty">当前筛选条件下没有目标或工作。调整计划状态或工作筛选，查看已有内容。</div>';
 }
 function textNode(parent, tag, text, className = "") {
   const node = document.createElement(tag);
