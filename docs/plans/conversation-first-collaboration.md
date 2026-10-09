@@ -2,6 +2,8 @@
 
 日期：2026-10-09。状态：待实施。产品依据：[产品说明](../product-spec.md)。本计划替代 v0.2 后续的产品优先级；不宣称下列接入、权限或反馈能力已经实现。
 
+并发执行的文件所有权、共同接口和顺序见[执行约定](agent-prompts/00-common.md)。六份可直接交给执行 Agent 的任务分别是[服务端入口](agent-prompts/01-server-entry.md)、[知识与协作](agent-prompts/02-knowledge-coordination.md)、[日常客户端接入](agent-prompts/03-client-onboarding.md)、[可靠同步](agent-prompts/04-client-reliability.md)、[观察看板](agent-prompts/05-observation-board.md)和[集成验收](agent-prompts/06-integration-validation.md)。这些是待实施任务，不代表接口已交付。
+
 ## 1. 要交付的最小体验
 
 管理员一次创建项目、绑定仓库，成员一次接入自己的编程客户端。此后各自只在原对话中提出需求和反馈。Agent 自动登记、查找联系、协调、记录知识与更新进度；看板自动展示。验收默认两个用户不交换任务信息，也不替 Agent 转述发现。
