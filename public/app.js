@@ -241,7 +241,7 @@ function renderGoals() {
                   !(c.waiting_for_coordination ?? c.waiting_for_decision)),
         );
         if (filter !== "all" && !work.length) return "";
-        return `<article class="goal-card"><div class="goal-head"><div class="section-heading"><h3>${escape(goal.title)}</h3>${badge(goal.progress)}</div><p class="small muted">优先级 ${goal.priority} · 业务责任人 ${escape(goal.owner ?? "未指定")} · ${escape(goal.due_date ?? "未设日期")}${goal.milestone_id ? ` · ${escape(project.milestones.find(m => m.id === goal.milestone_id)?.title ?? "里程碑")}` : ""}</p><div class="planning-actions"><button data-edit-goal="${goal.id}" class="secondary">编辑目标</button><button data-task-goal="${goal.id}" class="secondary">新增任务</button></div><p>${escape(goal.objective)}</p>${goal.risks?.length ? `<p class="small blocked">风险：${[...new Set(goal.risks.map(r => riskLabel(r.code)))].map(escape).join("；")}</p>` : ""}<ul class="criteria">${goal.acceptance.map((a) => `<li>${escape(a)}</li>`).join("")}</ul><span class="small muted">${escape(goal.id.slice(0, 8))} · ${all.length} 项工作 · 未覆盖 ${goal.uncovered_criteria?.length ?? 0} 项验收条件</span></div>${work.length ? work.map(workCard).join("") : '<div class="work muted small">等待 Agent 开始工作。通过 MCP 查询项目可获取目标 ID。</div>'}</article>`;
+        return `<article class="goal-card"><div class="goal-head"><div class="section-heading"><h3>${escape(goal.title)}</h3>${badge(goal.progress)}</div><p class="small muted">优先级 ${goal.priority} · 业务责任人 ${escape(goal.owner ?? "未指定")} · ${escape(goal.due_date ?? "未设日期")}${goal.milestone_id ? ` · ${escape(project.milestones.find(m => m.id === goal.milestone_id)?.title ?? "里程碑")}` : ""}</p><div class="planning-actions"><button data-edit-goal="${goal.id}" class="secondary">编辑目标</button><button data-task-goal="${goal.id}" class="secondary">新增任务</button></div><p>${escape(goal.objective)}</p>${goal.risks?.length ? `<p class="small blocked">风险：${[...new Set(goal.risks.map(r => riskLabel(r.code)))].map(escape).join("；")}</p>` : ""}<ul class="criteria">${goal.acceptance.map((a) => `<li>${escape(a)}</li>`).join("")}</ul><span class="small muted">${escape(goal.id.slice(0, 8))} · ${all.length} 项工作 · 未覆盖 ${goal.uncovered_criteria?.length ?? 0} 项验收条件</span></div>${work.length ? work.map(workCard).join("") : '<div class="work muted small">此目标还没有任务。Agent 可根据就绪（ready）目标拆解任务并认领执行；请通过“编辑目标”确认计划状态为“就绪”且验收标准已填写。</div>'}</article>`;
       })
       .join("") ||
     '<div class="empty">当前筛选条件下没有目标或工作。调整计划状态或工作筛选，查看已有内容。</div>';
@@ -499,6 +499,13 @@ function renderTaskBoard() {
   if (workView !== "board") { $("task-board").replaceChildren(); return; }
   const goals = project.goals.filter(g => planFilter === "all" || g.plan_state === planFilter);
   const tasks = project.changes.filter(c => goals.some(g => g.id === c.goal_id));
+  if (!tasks.length) {
+    const hasProjectTasks = project.changes.some(c => project.goals.some(g => g.id === c.goal_id));
+    $("task-board").innerHTML = hasProjectTasks
+      ? '<div class="empty">当前计划状态下没有任务。切换目标状态到“全部计划”查看其他目标的任务。</div>'
+      : '<div class="empty">当前项目还没有任务。Agent 可根据就绪（ready）目标拆解任务，再认领并执行。请先创建目标，填写验收标准并将计划状态设为“就绪”；已有目标可通过“编辑目标”调整状态。</div>';
+    return;
+  }
   const columns = [["blocked", "阻塞"], ["probable", "待开始"], ["implementing", "进行中"], ["verifying", "验证中"], ["completed", "已报告完成"], ["abandoned", "已放弃"]];
   $("task-board").innerHTML = columns.map(([state, title]) => {
     const items = tasks.filter(c => (c.blocked_reasons?.length && !["completed", "abandoned"].includes(c.status) ? "blocked" : c.status) === state);
