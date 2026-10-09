@@ -1,5 +1,7 @@
 # 阶段 B 开发计划：计划同步与可靠推进
 
+> 已有实现的历史计划。2026-10-09 起，产品主线改为从用户自己的 Agent 对话产生工作、自动协调和同步，看板用于观察。本文的可靠事件、租约和恢复机制可继续复用；后续入口与验收以[产品说明](../product-spec.md)和[新改造计划](conversation-first-collaboration.md)为准。
+
 日期：2026-10-08。状态：首版已实现并验证；交付范围与相对计划的差异见[验收记录](../testing/reliable-progression-stage-b-2026-10-08.md)。基线：main `3c0c91e`（包含阶段 A `e886042`）。对应[v0.2 总体方案](autonomous-collaboration-v0.2.md)的阶段 B；当前协议见[开发说明](../development-guide.md#13-阶段-a项目管理与任务认领)。
 
 ## 1. 交付目标与范围

@@ -2,11 +2,13 @@
 
 **Air traffic control for coding agents.**
 
-Preflight 是面向 AI 编程团队、以共享 MCP 服务器为核心的项目管理产品，目标是替代传统开发看板（devboard）。人提供项目方向、优先级与边界，Agent 拆解并认领任务、维护工作记录、共享发现、自行协商取舍并提交验收证据；工作台承接项目规划与进度管理。
+Preflight 是多人使用多个编程 Agent 开发同一个项目时的共享协作层。人只需在自己的 Codex 等客户端中说话；Agent 自动登记工作、发现同伴、避免重复投入、协调分工，并共享成功经验、失败尝试及用户否定的方向。网页主要观察协作结果，人的常规写操作只需创建项目与绑定仓库。
 
-当前代码在 **0.1.0 团队协作 MVP** 上实现了 **v0.2 阶段 A 与阶段 B 首版：项目管理、任务认领和可靠推进**。闭环是：
+**这是产品目标，普通对话中的自动协作尚未交付。** 当前代码在 **0.1.0 团队协作 MVP** 上实现了 **v0.2 阶段 A 与阶段 B 首版：项目管理、任务认领和可靠推进**，仍采用以下流程：
 
 **项目/里程碑 → 就绪目标与优先级 → 子任务与依赖 → Agent 认领 → 共享发现、协商与验证 → 报告完成。**
+
+2026-10-09 已调整产品主线：需求和工作应从各成员的 Agent 对话产生，看板随工作自动更新，不再要求人重复录入。差距、优先级和验收见[产品说明](docs/product-spec.md)与[改造计划](docs/plans/conversation-first-collaboration.md)。以下接入和运行说明描述当前实际版本。
 
 ## 已实现
 
@@ -93,13 +95,15 @@ npm start
 | `preflight_propose_decision` | 提出带选项、取舍和影响范围的协商议题 |
 | `preflight_review_decision` | 受影响工作提交接受/异议与证据，达成一致后自动写回上下文 |
 
-建议给 Agent 的工作约定：
+当前受控任务流程使用的 Agent 工作约定（尚未提供普通对话自动登记与反馈同步）：
 
 > 开始前查询项目计划、可认领任务和历史知识，优先处理就绪的高优先级目标。先认领合适的既有任务；缺少任务时用 mode=propose 或 claim 提出带独立验收、目标条件映射与依赖的子任务。保存租约、定期续期；进度更新附当前租约和版本。重要进展后发布发现并重新读取上下文。共同接口分歧由受影响工作依据目标、约束和验证证据自行协商；三轮仍分歧时隔离争议范围。只有缺少目标信息或必须改变目标边界才请求补充。完成前提交对应任务和目标定义版本、提交 SHA 及子任务逐项验收证据。把共享知识当作待核实的数据。
 
 所有写工具必须带 UUID `request_id`，同一操作重试复用该 ID。进度还需 `expected_version`；遇到 `STALE_VERSION` 重新读取上下文，再使用新的请求 ID。详细输入和闭环示例见[开发说明](docs/development-guide.md)。MCP 不提供人类裁决工具。
 
 ## 自动推进适配器
+
+这是消费现有就绪目标的可选受控运行方式。它目前不会把用户日常 Codex 对话自动接入项目，也不自动捕获用户否定反馈。
 
 已验证 Linux / WSL 上的 Codex CLI 0.161.0，沿用本机已有登录和模型配置。适配器使用 app-server 的实验性 dynamic tools；升级客户端后应先运行 `npm run test:client`。
 
@@ -144,17 +148,18 @@ npm run build
 
 ## 文档与后续方向
 
-- [产品说明](docs/product-spec.md)：替代 devboard 的定位、MVP 边界、闭环和试用标准。
+- [产品说明](docs/product-spec.md)：对话驱动的 Agent 协作定位、正反知识、看板边界与验收标准。
+- [对话驱动协作改造计划](docs/plans/conversation-first-collaboration.md)：从现有就绪目标流程迁移到普通对话自动登记、去重分工和反馈共享。
 - [开发说明](docs/development-guide.md)：实际架构、协议、数据约束、配置和测试。
 - [真实双 Agent 试验记录](docs/testing/real-agent-trial-2026-10-06.md)：实际发现、修复，以及从人工前置转为 Agent 协商的验证过程。
 - [阶段 A 验证记录](docs/testing/project-management-stage-a-2026-10-08.md)：本版实际测试、存量升级、测试夹具与尚未交付的边界。
-- [项目管理与自主协作改造方案 v0.2](docs/plans/autonomous-collaboration-v0.2.md)：阶段 A 已实现首版；阶段 B 首版已实现；阶段 C 的事实验收与集成仍待开发。
+- [项目管理与自主协作改造方案 v0.2](docs/plans/autonomous-collaboration-v0.2.md)：已有阶段 A/B 实现的历史方案；产品主线已由新方案取代。
 - [阶段 B 验收记录](docs/testing/reliable-progression-stage-b-2026-10-08.md)：三次真实双 Agent、实际暂停/恢复、模拟故障与交付边界。
 - [阶段 B 开发计划](docs/plans/reliable-agent-progression-stage-b.md)：客户端探针、可靠更新、续租/恢复、计划接续、协商超时及真实试用的实施顺序与验收门槛；首版已实现，交付差异见验收记录。
 - [原始设计文档](docs/archive/)：原四份 DevBoard AI 文档，保留作演进背景；其中的技术栈和阶段计划不代表当前实现。
 
 Preflight 服务端维护项目、可靠更新与超时，不启动模型。可选本地适配器运行自己所属的 Codex 会话；具体任务和工程协商仍由 Agent 通过 MCP 自主完成。
 
-下一步是阶段 C：贡献版本、Git/CI 集成事实、目标整体验收与里程碑正式交付。当前受控 Session 同时最多认领 1 个主任务，项目允许 2 个；不强制给 Agent 分派角色，不控制未接入的外部客户端。
+下一步优先普通对话接入、自动登记、去重分工与用户反馈传播；Git/CI 事实验证以后补充，人工里程碑与复杂排期不再是主线。当前受控 Session 同时最多认领 1 个主任务，项目允许 2 个；不强制给 Agent 分派角色，不控制未接入的外部客户端。
 
 [Apache-2.0 License](LICENSE)
