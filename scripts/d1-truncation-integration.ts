@@ -42,12 +42,15 @@ try {
   const leasedChangeId = randomUUID();
   const baseTs = Date.parse('2026-01-01T00:00:00.000Z');
 
+  const milestone = randomUUID();
+  await conn.db.insert(t.milestones).values({ id: milestone, repo, project_id: projA.id, title: 'Cross-page delivery' });
   // 201 goals in Project A
   const goalRows = Array.from({ length: 201 }, (_, i) => ({
     id: i === 0 ? goalA0 : randomUUID(),
     repo,
     project_id: projA.id,
     plan_state: 'ready',
+    milestone_id: milestone,
     priority: i === 0 ? 1 : 2,
     rank: i,
     title: `Goal ${i}`,
@@ -171,6 +174,15 @@ try {
   assert.equal(snap.summary.active_changes, 1);
   assert.equal(snap.summary.completed_changes, 500);
   assert.equal(snap.summary.pending_decisions, 1);
+
+  assert.equal(snap.milestones[0]?.goal_count, 201);
+  assert.equal(snap.milestones[0]?.reported_completed_goals, 200);
+  const older = { ...decBRows[0]!, id: randomUUID(), status: 'deferred', created_at: new Date(baseTs - 1000).toISOString() };
+  await conn.db.insert(t.decisions).values(older);
+  await conn.db.insert(t.decisionImpacts).values({ decision_id: older.id, change_id: leasedChangeId });
+  const all = await service.project(alice);
+  assert(all.truncated.decisions && !all.decisions.some(d => d.id === older.id));
+  assert(all.milestones.find(m => m.id === milestone)?.risks.some(r => r.code === 'coordination_pending' && r.change_id === leasedChangeId));
 
   // 2. Direct lease verification via preflight_get_context verifies the active lease even when missing from snapshot!
   const directCtx = await service.context(alice, leasedChangeId, aliceSessionId);

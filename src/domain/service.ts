@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { and, asc, eq, gt, inArray, desc, isNull, or, sql } from 'drizzle-orm';
+import { and, asc, eq, gt, inArray, desc, isNull, isNotNull, or, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import type { Database, QueryDatabase } from '../db/client.js';
 import * as t from '../db/schema.js';
@@ -42,7 +42,7 @@ export class CollaborationService {
       db.select().from(t.workRelations).where(and(
         eq(t.workRelations.repo, actor.repo),
         or(eq(t.workRelations.from_change_id, current.id), eq(t.workRelations.to_change_id, current.id)),
-      )).orderBy(desc(t.workRelations.created_at)).limit(100),
+      )).orderBy(desc(t.workRelations.created_at)),
     ]);
     const changesById = new Map(allChanges.map(c => [c.id, c]));
     const goalsById = new Map<string, GoalSummary>(goalRows.map(g => [g.id, g]));
@@ -386,7 +386,10 @@ export class CollaborationService {
         }).where(eq(t.changes.id, change.id)).returning();
         if (change.lifecycle === 'managed' && ['completed', 'abandoned'].includes(data.status)) await db.update(t.claims).set({ released_at: this.clock().toISOString(), release_reason: data.status }).where(and(eq(t.claims.change_id, change.id), isNull(t.claims.released_at)));
         await db.update(t.sessions).set({ last_seen_at: now() }).where(eq(t.sessions.id, data.session_id));
-        await this.record(db, actor, 'change.updated', change.id, { status: data.status, source: 'agent_report', version: change.version + 1 });
+        await this.record(db, actor, 'change.updated', change.id, {
+          status: data.status, source: 'agent_report', version: change.version + 1,
+          ...(data.collaboration_effect ? { collaboration_effect: data.collaboration_effect } : {}),
+        });
         return { change: updated, status_source: 'agent_report' };
       }
       case 'preflight_publish_findings': {
@@ -665,8 +668,7 @@ export class CollaborationService {
         if (explicit) return !explicit.stale && explicit.relation === 'not_related';
         return latestFeedback.get(peerId) === 'not_related';
       };
-      const related = projectRelatedWork(change, candidates, ctx)
-        .filter(r => !isSuppressedNotRelated(r.change_id))
+      const related = projectRelatedWork(change, candidates.filter(c => !isSuppressedNotRelated(c.id)), ctx)
         .map(r => {
           const explicit = explicitPeerRelations.get(r.change_id);
           const fb = explicit ? (explicit.stale ? null : explicit.relation) : (latestFeedback.get(r.change_id) ?? null);
@@ -756,79 +758,49 @@ export class CollaborationService {
       const decisions = rawDecisions.slice(0, 200);
       const events = rawEvents.slice(0, 30);
 
-      const goalIds = goals.map(g => g.id);
+      // Compute rollups independently of the UI pages within this repeatable-read snapshot.
       const changeIdList = changes.map(c => c.id);
-      const views = await this.decisionViews(db, actor, decisions);
-
-      // Compute blockers from ALL open blocking decisions affecting these changes (never from truncated decision arrays).
-      const blockerRows = changeIdList.length
-        ? await db.selectDistinct({ change_id: t.decisionImpacts.change_id })
-          .from(t.decisionImpacts)
-          .innerJoin(t.decisions, eq(t.decisions.id, t.decisionImpacts.decision_id))
-          .where(and(
-            eq(t.decisions.repo, actor.repo),
-            inArray(t.decisionImpacts.change_id, changeIdList),
-            inArray(t.decisions.status, openDecisionStatuses),
-            eq(t.decisions.urgency, 'blocking'),
-          ))
-        : [];
-      const blockers = new Set(blockerRows.map(r => r.change_id));
-      const work = (await management.workViews(changes)).map(c => {
+      const visibleGoalIds = new Set(goals.map(g => g.id));
+      const [views, milestoneGoals, decisionFacts] = await Promise.all([
+        this.decisionViews(db, actor, decisions),
+        goalsTruncated && milestones.length ? db.select().from(t.goals).where(and(
+          eq(t.goals.repo, actor.repo), isNotNull(t.goals.milestone_id),
+          projectId ? eq(t.goals.project_id, projectId) : undefined,
+        )) : [],
+        db.select({ change_id: t.decisionImpacts.change_id, status: t.decisions.status, urgency: t.decisions.urgency })
+          .from(t.decisionImpacts).innerJoin(t.decisions, eq(t.decisions.id, t.decisionImpacts.decision_id))
+          .where(and(eq(t.decisions.repo, actor.repo), inArray(t.decisions.status, openDecisionStatuses),
+            projectId ? inArray(t.decisionImpacts.change_id, projectChangeIdsSubquery!) : undefined)),
+      ]);
+      const rollupGoals = [...goals, ...milestoneGoals.filter(g => !visibleGoalIds.has(g.id))];
+      const blockers = new Set(decisionFacts.filter(d => d.urgency === 'blocking').map(d => d.change_id));
+      const pendingDecisionChanges = new Set(decisionFacts.filter(d => ['deferred', 'needs_input'].includes(d.status)).map(d => d.change_id));
+      const projectWork = async (rows: t.Change[]) => (await management.workViews(rows)).map(c => {
         const waiting = !['completed', 'abandoned'].includes(c.status) && blockers.has(c.id);
         return { ...c, waiting_for_coordination: waiting, waiting_for_decision: waiting, status_source: 'agent_report' };
       });
-
-      // Compute goal completion & criteria coverage from complete DB facts when changes are truncated.
-      const goalWorkByGoal = new Map<string, { status: string; lifecycle: string; goal_definition_version: number; goal_criteria_indices: number[]; blocked: boolean; waiting: boolean }[]>();
-      if (changesTruncated && goalIds.length) {
-        const allGoalChanges = await db.select().from(t.changes).where(and(eq(t.changes.repo, actor.repo), inArray(t.changes.goal_id, goalIds)));
-        const allGoalChangeIds = allGoalChanges.map(c => c.id);
-        const [allGoalViews, allGoalBlockers] = allGoalChangeIds.length
-          ? await Promise.all([
-            management.workViews(allGoalChanges),
-            db.selectDistinct({ change_id: t.decisionImpacts.change_id })
-              .from(t.decisionImpacts)
-              .innerJoin(t.decisions, eq(t.decisions.id, t.decisionImpacts.decision_id))
-              .where(and(
-                eq(t.decisions.repo, actor.repo),
-                inArray(t.decisionImpacts.change_id, allGoalChangeIds),
-                inArray(t.decisions.status, openDecisionStatuses),
-                eq(t.decisions.urgency, 'blocking'),
-              )),
-          ])
-          : [[], []];
-        const allBlockerSet = new Set(allGoalBlockers.map(r => r.change_id));
-        for (const c of allGoalViews) {
-          const list = goalWorkByGoal.get(c.goal_id) ?? [];
-          list.push({
-            status: c.status,
-            lifecycle: c.lifecycle,
-            goal_definition_version: c.goal_definition_version,
-            goal_criteria_indices: c.goal_criteria_indices,
-            blocked: c.blocked_reasons.length > 0,
-            waiting: !['completed', 'abandoned'].includes(c.status) && allBlockerSet.has(c.id),
-          });
-          goalWorkByGoal.set(c.goal_id, list);
-        }
-      } else {
-        for (const c of work) {
-          const list = goalWorkByGoal.get(c.goal_id) ?? [];
-          list.push({
-            status: c.status,
-            lifecycle: c.lifecycle,
-            goal_definition_version: c.goal_definition_version,
-            goal_criteria_indices: c.goal_criteria_indices,
-            blocked: c.blocked_reasons.length > 0,
-            waiting: c.waiting_for_coordination,
-          });
-          goalWorkByGoal.set(c.goal_id, list);
+      const work = await projectWork(changes);
+      const rollupWork = [...work];
+      if (changesTruncated) {
+        // Keep SQL parameter counts bounded even when a milestone spans many tasks.
+        for (let offset = changes.length; ; offset += 500) {
+          const page = await db.select().from(t.changes).where(and(eq(t.changes.repo, actor.repo),
+            projectId ? inArray(t.changes.goal_id, projectGoalIdsSubquery!) : undefined))
+            .orderBy(desc(t.changes.updated_at), desc(t.changes.id)).offset(offset).limit(500);
+          rollupWork.push(...await projectWork(page));
+          if (page.length < 500) break;
         }
       }
-
-      const goalViews = goals.map(g => {
+      const goalWorkByGoal = new Map<string, typeof work>();
+      for (const c of rollupWork) {
+        const list = goalWorkByGoal.get(c.goal_id) ?? [];
+        list.push(c);
+        goalWorkByGoal.set(c.goal_id, list);
+      }
+      const goalViews = rollupGoals.map(g => {
         const children = goalWorkByGoal.get(g.id) ?? [];
         const covered = new Set(children.filter(c => c.status !== 'abandoned' && c.goal_definition_version === g.definition_version).flatMap(c => c.lifecycle === 'managed' ? c.goal_criteria_indices : g.acceptance.map((_, i) => i)));
-        return { ...g, uncovered_criteria: g.acceptance.map((_, i) => i).filter(i => !covered.has(i)), completed_tasks: children.filter(c => c.status === 'completed').length, task_count: children.length, progress: g.plan_state !== 'ready' ? g.plan_state : !children.length ? 'planned' : children.every(c => c.status === 'completed' && !c.blocked) && covered.size === g.acceptance.length ? 'reported_completed' : children.some(c => c.waiting) ? 'coordinating' : 'active' };
+        return { ...g, uncovered_criteria: g.acceptance.map((_, i) => i).filter(i => !covered.has(i)), completed_tasks: children.filter(c => c.status === 'completed').length, task_count: children.length, progress: g.plan_state !== 'ready' ? g.plan_state : !children.length ? 'planned' : children.every(c => c.status === 'completed' && !c.blocked_reasons.length) && covered.size === g.acceptance.length ? 'reported_completed' : children.some(c => c.waiting_for_coordination) ? 'coordinating' : 'active' };
       });
 
       const [runtimeRows, pendingStats, controls, exactSummary] = await Promise.all([
@@ -858,8 +830,7 @@ export class CollaborationService {
       const runtimeViews = runtimeRows.map(r => ({ ...r, unresponsive: ['waiting', 'running'].includes(r.state) && Date.parse(r.expires_at) <= nowMs, source: 'adapter_report', pending_updates: pendingBySession.get(r.session_id) ?? 0 }));
       const runtimeBySession = new Map(runtimeViews.map(r => [r.session_id, r]));
       const stopControls = controls.slice(0, 200).map(r => ({ session_id: r.delivery.session_id, aggregate_id: r.event.aggregate_id, version: r.event.entity_version, requested_at: r.event.created_at, observed_at: r.delivery.acked_at, outcome: r.delivery.outcome, source: 'adapter_report' }));
-      const pendingDecisionChanges = new Set(views.filter(d => ['deferred', 'needs_input'].includes(d.status)).flatMap(d => d.required_change_ids));
-      const risks = work.flatMap(c => {
+      const risks = rollupWork.flatMap(c => {
         const rt = c.claim?.session_id ? runtimeBySession.get(c.claim.session_id) : undefined;
         return [
           ...c.blocked_reasons.map(code => ({ code, goal_id: c.goal_id, change_id: c.id, observed_at: c.updated_at, source: 'project_state' })),
@@ -896,8 +867,8 @@ export class CollaborationService {
       ]) : [[], []];
       const relations = evaluateRelations(
         rawRelations,
-        new Map(changes.map(c => [c.id, c])),
-        new Map<string, GoalSummary>(goals.map(g => [g.id, g])),
+        new Map(rollupWork.map(c => [c.id, c])),
+        new Map<string, GoalSummary>(rollupGoals.map(g => [g.id, g])),
       );
       const goalOrder = new Map(goals.map((g, idx) => [g.id, idx]));
       const summary = exactSummary
@@ -932,7 +903,7 @@ export class CollaborationService {
         }),
         repo: actor.repo,
         actor: { member: actor.member, role: actor.role },
-        goals: riskGoals,
+        goals: riskGoals.slice(0, goals.length),
         changes: work,
         sessions,
         decisions: views,

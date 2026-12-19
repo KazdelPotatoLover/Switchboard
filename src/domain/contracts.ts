@@ -39,6 +39,14 @@ export const verificationSchema = z.object({
   isolated_decisions: z.array(z.object({ decision_id: id, mitigation: text, evidence: text }).strict()).max(100).optional(),
 });
 export const decisionEvidenceSchema = z.object({ goal_alignment: text, constraints_check: text, verification: text }).strict();
+export const collaborationEffectSchema = z.object({
+  extra_user_actions: z.number().int().nonnegative().max(10000).optional(),
+  avoided_work: z.array(z.object({
+    step: z.enum(['investigation', 'implementation']),
+    evidence: evidenceItemSchema,
+  }).strict()).min(1).max(10).optional(),
+}).strict().refine(d => d.extra_user_actions !== undefined || d.avoided_work !== undefined, 'Provide observed actions or avoided work');
+
 export const schemas = {
   preflight_begin_work: z.object({ ...mutation,
     project_id: id,
@@ -78,6 +86,7 @@ export const schemas = {
   preflight_report_progress: z.object({ ...mutation,
     change_id: id, session_id: id, expected_version: z.number().int().positive(),
     status: statusSchema, summary: text, likely_scope: scope.optional(),
+    collaboration_effect: collaborationEffectSchema.optional(),
     error_fingerprints: z.array(text.max(200)).max(20).optional(),
     verification: verificationSchema.optional(), lease_id: id.optional(), lease_epoch: z.number().int().positive().optional(),
     feedback: z.object({ change_id: id, relation: z.enum(['same_work', 'related_but_distinct', 'not_related', 'intentional_parallel']) }).optional(),

@@ -188,6 +188,7 @@ try {
   assert.equal(oldRanked.origin.change_status, 'completed');
   assert.equal(oldRanked.version_applicability.goal_definition_changed, true);
   assert.equal(oldRanked.correction_status, 'superseded');
+  assert.equal(rankedTop5.find(f => f.id === latestCorrection.id)?.correction_status, 'active');
   assert.equal(oldRanked.correction_chain[0]?.id, latestCorrection.id);
   assert.equal(oldRanked.use_summary.not_applicable, 1);
   assert(oldRanked.relevance_reasons.some(r => r.feature === 'scope_module'));

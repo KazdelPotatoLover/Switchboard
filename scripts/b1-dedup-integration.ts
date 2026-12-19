@@ -374,6 +374,28 @@ try {
   });
   assert(callerClaim.claim.id);
   console.log('✓ API producer/caller dependency blocks until producer completes then unblocks cleanly');
+  const shared = {
+    project_id: proj.id, title: 'Resolve renderer stalls', objective: 'Fix unstable frame timings',
+    acceptance: ['Stable render time'], likely_scope: ['renderer/ui.ts'], error_fingerprints: ['GPU_TIMEOUT'],
+  };
+  const target = await write<BeginRes>(bob, 'preflight_begin_work', { ...shared, conversation_key: randomUUID(), intent_key: randomUUID() });
+  for (let i = 0; i <= 10; i++) {
+    const peer = await write<BeginRes>(alice, 'preflight_begin_work', {
+      ...shared, conversation_key: randomUUID(), intent_key: randomUUID(),
+      ...(i < 10 ? {} : { title: 'Driver hiccup', objective: 'Investigate GPU', acceptance: ['No driver reset'] }),
+    });
+    await write(alice, 'preflight_manage_claim', {
+      operation: 'claim', change_id: peer.change.id, expected_version: peer.change.version, session_id: peer.session_id,
+    });
+    if (i < 10) await write(bob, 'preflight_record_relation', {
+      change_id: target.change.id, session_id: target.session_id, other_change_id: peer.change.id,
+      relation: 'related_but_distinct', rationale: 'Different backend',
+    });
+  }
+  await fails(bob, 'preflight_manage_claim', {
+    operation: 'claim', change_id: target.change.id, expected_version: target.change.version, session_id: target.session_id,
+  }, 'COORDINATION_REQUIRED');
+  console.log('✓ A lower-ranked active duplicate still blocks after 10 cleared peers');
   console.log('ALL B1 DEDUP & RELATION VALIDITY CHECKS PASSED');
 } finally {
   await Promise.all(clients.map(c => c.close().catch(() => undefined)));

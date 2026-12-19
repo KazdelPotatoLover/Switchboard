@@ -9,6 +9,7 @@ import { createApp } from '../src/app.js';
 import { connectDatabase } from '../src/db/client.js';
 import { migrate } from '../src/db/migrate.js';
 import * as t from '../src/db/schema.js';
+import { collaborationMetrics } from '../src/domain/metrics.js';
 import { CollaborationService } from '../src/domain/service.js';
 import type { Credential } from '../src/config.js';
 
@@ -195,6 +196,9 @@ try {
       lease_id: claimed.claim.id, lease_epoch: claimed.claim.epoch,
       expected_version: currentChange.version, status, summary: `Moved to ${status}`,
       ...(status === 'completed' ? {
+        collaboration_effect: { extra_user_actions: 0, avoided_work: [
+          { step: 'investigation', evidence: { description: 'Reused peer trace token=TEST_PLACEHOLDER' } },
+        ] },
         verification: {
           head_sha: 'a'.repeat(40), command: 'npm test', result: 'passed',
           definition_version: currentChange.definition_version, goal_definition_version: started.goal.definition_version,
@@ -207,6 +211,14 @@ try {
     });
     currentChange = res.change;
   }
+
+  const metrics = await collaborationMetrics(connection.db, repo, projA.id);
+  assert.equal(metrics.totals.requirements_with_action_counts, 1);
+  assert.equal(metrics.totals.reported_extra_user_actions, 0);
+  assert.equal(metrics.totals.reported_avoided_steps, 1);
+  assert.equal(metrics.requirements.find(r => r.goal_id === started.goal.id)?.reported_avoided_work[0]?.step, 'investigation');
+  assert(!JSON.stringify(metrics).includes('TEST_PLACEHOLDER'));
+  assert.equal((await collaborationMetrics(connection.db, repo, projB.id)).totals.reported_extra_user_actions, null);
 
   // Same conversation_key & intent_key used by bob does NOT collide with alice, and sees alice's completed work + finding, NOT Project B.
   const bobSameKey = await write<BeginWorkResult>(bob, 'preflight_begin_work', {

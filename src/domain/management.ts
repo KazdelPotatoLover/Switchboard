@@ -194,7 +194,8 @@ export class Management {
       }
     }
 
-    const matches = relatedWork(c, peerChanges, { goalsById, rootCausesByChange, activeClaimsByChange, relationsByPeer });
+    // Display limits apply to hints only. Every live peer participates in the claim check.
+    const matches = relatedWork(c, peerChanges, { goalsById, rootCausesByChange, activeClaimsByChange, relationsByPeer }, peerChanges.length);
     const blockingMatch = matches.find(m => m.high_confidence_duplicate && !clearedPeers.has(m.change_id));
     if (blockingMatch) {
       const owner = activeClaimsByChange.get(blockingMatch.change_id)?.member ?? blockingMatch.member;
@@ -205,7 +206,7 @@ export class Management {
         409,
       );
     }
-    return matches;
+    return matches.slice(0, 10);
   }
   async claim(c: t.Change, sessionId: string) {
     if (this.actor.role !== 'agent') throw new DomainError('FORBIDDEN', 'Only an agent can claim execution responsibility', 403);

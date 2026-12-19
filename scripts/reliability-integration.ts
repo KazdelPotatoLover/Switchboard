@@ -46,7 +46,7 @@ try {
   assert.deepEqual(await call(bob,'preflight_get_updates',identity(b)),first);
   await assert.rejects(call(foreign,'preflight_get_updates',identity(b)),/RUNTIME_STALE/);
   await assert.rejects(call(alice,'preflight_ack_updates',{...identity(a),updates:[{delivery_id:first.updates[0]!.delivery_id,outcome:'handled'}]}),/DELIVERY_NOT_FOUND/);
-  console.log('✓ 17 official SDK tools; empty sessions, project subscription, durable repeat delivery and owner/repository isolation');
+  console.log(`✓ ${Object.keys(descriptions).length} SDK tools, empty sessions, project subscription, durable repeat delivery and owner/repository isolation`);
   // Failure after business and audit writes must roll back the entire outbox transaction.
   await connection.client.unsafe(`CREATE FUNCTION reject_delivery() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected delivery failure'; END $$; CREATE TRIGGER reject_delivery BEFORE INSERT ON event_deliveries FOR EACH ROW EXECUTE FUNCTION reject_delivery()`);
   await assert.rejects(call(lead,'preflight_manage_goal',{goal_id:g.id,expected_version:g.version,priority:1}),/UPSTREAM_UNAVAILABLE/);

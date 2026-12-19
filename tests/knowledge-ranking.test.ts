@@ -187,6 +187,18 @@ describe('B2 relevance-ranked knowledge', () => {
     expect(rankedOld.advisory_scope).toBe('conditional_evidence');
   });
 
+  it('keeps only the newest replacement active and exposes the complete correction path', () => {
+    const goal = makeGoal();
+    const rows = ['a', 'b', 'c'].map((id, i) => makeCandidate({
+      id, kind: 'user_feedback', content: id, supersedes_id: [null, 'a', 'b'][i],
+      feedback: { basis: 'user_feedback', disposition: i ? 'superseded' : 'rejected', reason: null, conditions: 'Local', head_sha: null, report_source: 'agent_report', reported_by: 'alice' },
+    }));
+    const ranked = rankProjectKnowledge({ change: makeChange(goal.id), goal, now: new Date() }, rows, [], 10);
+    expect(ranked.find(f => f.id === 'a')?.correction_chain.map(c => c.id)).toEqual(['b', 'c']);
+    expect(ranked.find(f => f.id === 'b')?.correction_status).toBe('superseded');
+    expect(ranked.find(f => f.id === 'c')?.correction_status).toBe('active');
+  });
+
   it('distinguishes retracted, superseded, and refuted statuses', () => {
     const targetGoal = makeGoal();
     const targetChange = makeChange(targetGoal.id);

@@ -21,6 +21,7 @@ export type RelevanceReason = {
 };
 
 export type CorrectionEntry = {
+  target_id: string;
   id: string;
   relation: 'retracted' | 'superseded' | 'refuted';
   content: string;
@@ -331,23 +332,33 @@ export function rankProjectKnowledge(
 
     // Correction chain & explicit status (retracted / superseded / refuted / active).
     const sortedAmenders = [...amenders].sort((a, b) => a.finding.created_at.localeCompare(b.finding.created_at));
-    const correctionChain: CorrectionEntry[] = sortedAmenders.map(a => ({
-      id: a.finding.id,
-      relation: classifyAmendment(a, f.id),
-      content: a.finding.content,
-      conditions: a.finding.conditions ?? a.finding.feedback?.conditions ?? null,
-      reason: a.finding.feedback ? a.finding.feedback.reason : (a.finding.detail ?? null),
-      member: a.member,
-      created_at: a.finding.created_at,
-      disposition: a.finding.feedback?.disposition ?? null,
-    }));
-
+    // The disposition describes the action on the referenced record. Only
+    // direct amendments change this record's status; expose descendants for audit.
+    const correctionChain: CorrectionEntry[] = [];
+    const visited = new Set([f.id]);
+    const queue = [f.id];
+    for (const targetId of queue) {
+      for (const a of amendersByTarget.get(targetId) ?? []) {
+        const amendment = a.finding;
+        if (visited.has(amendment.id)) continue;
+        visited.add(amendment.id);
+        queue.push(amendment.id);
+        correctionChain.push({
+          id: amendment.id, target_id: targetId, relation: classifyAmendment(a, targetId),
+          content: amendment.content, conditions: amendment.conditions ?? amendment.feedback?.conditions ?? null,
+          reason: amendment.feedback ? amendment.feedback.reason : (amendment.detail ?? null),
+          member: a.member, created_at: amendment.created_at, disposition: amendment.feedback?.disposition ?? null,
+        });
+      }
+    }
+    correctionChain.sort((a, b) => a.created_at.localeCompare(b.created_at) || a.id.localeCompare(b.id));
+    const directRelations = new Set(sortedAmenders.map(a => classifyAmendment(a, f.id)));
     let correctionStatus: 'active' | 'retracted' | 'superseded' | 'refuted' = 'active';
-    if (f.feedback?.disposition === 'retracted' || correctionChain.some(c => c.relation === 'retracted')) {
+    if (f.feedback?.disposition === 'retracted' || directRelations.has('retracted')) {
       correctionStatus = 'retracted';
-    } else if (f.feedback?.disposition === 'superseded' || correctionChain.some(c => c.relation === 'superseded')) {
+    } else if (directRelations.has('superseded') || (!f.supersedes_id && f.feedback?.disposition === 'superseded')) {
       correctionStatus = 'superseded';
-    } else if (correctionChain.some(c => c.relation === 'refuted')) {
+    } else if (directRelations.has('refuted')) {
       correctionStatus = 'refuted';
     }
 

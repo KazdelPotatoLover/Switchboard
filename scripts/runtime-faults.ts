@@ -34,6 +34,9 @@ createInterface({input:process.stdin}).on('line',line=>{const m=JSON.parse(line)
   if(work)send({id:'tool-'+serial,method:'item/tool/call',params:{threadId:thread,turnId:id,callId:'claim-'+serial,tool:'preflight_manage_claim',arguments:{request_id:'00000000-0000-4000-8000-000000000001',operation:'claim',change_id:work.id,expected_version:work.version}}});
   else {send({method:'turn/completed',params:{threadId:thread,turn:{id,status:'completed',items:[]}}});active=undefined;}
  }
+ if(m.id==='tool-1' && m.result?.success && existsSync(${JSON.stringify(resolve(root,'finish-claim'))})){
+  send({method:'turn/completed',params:{threadId:thread,turn:{id:active,status:'completed',items:[]}}});active=undefined;
+ }
  if(m.method==='turn/interrupt'){send({id:m.id,result:{}});if(active){send({method:'turn/completed',params:{threadId:thread,turn:{id:active,status:'interrupted',items:[]}}});active=undefined;}}
 });process.stdin.on('end',()=>process.exit());
 `,{mode:0o700});await chmod(fake,0o700);
@@ -74,6 +77,27 @@ try {
   await assert.rejects(running,/Responsibility lease lost/);
   assert.equal((await service.project(lead,p.id)).reliability.runtimes.find(r=>r.session_id===loss.session_id)!.state,'error');
   console.log('✓ Responsibility loss interrupts inference and closes runtime as error instead of silently continuing');
+
+  // After a claim: post-turn heartbeat and initial verification succeed.
+  // Fail only at the last heartbeat before turn 2, and keep the network down.
+  const finishClaim = resolve(root, 'finish-claim');
+  await writeFile(finishClaim, 'enabled');
+  const originalContext = service.context.bind(service);
+  let probes = 0;
+  service.context = async (...args) => {
+    if (++probes >= 3) throw new Error('Injected lease verification outage');
+    return originalContext(...args);
+  };
+  const outageConfig = { ...config, heartbeatMs: 30000, journal: resolve(root, 'outage-journal.json') };
+  adapter = new AgentRuntime(outageConfig);
+  running = adapter.run();
+  await wait(async () => probes >= 4);
+  adapter.stop();
+  await running;
+  service.context = originalContext;
+  await unlink(finishClaim);
+  assert.equal(JSON.parse(await readFile(outageConfig.journal, 'utf8')).turns, 1);
+  console.log('✓ A failed pre-turn lease check prevents the second inference turn');
 
   await writeFile(resolve(root,'checkpoint-mode'),'enabled');
   const checkpointConfig={...config,journal:resolve(root,'checkpoint-journal.json')};

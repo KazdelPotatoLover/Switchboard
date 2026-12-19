@@ -178,7 +178,7 @@ export class AgentRuntime {
   private interrupted = false;
   private modelToolCalls = 0;
   private leaseVerificationState: 'none' | LeaseVerificationStatus = 'none';
-  private verifiedOwnTask?: ChangeContext['task'];
+  private verifiedContext?: ChangeContext;
   constructor(private config: RuntimeConfig) {
     for (const value of [config.maxTurns ?? 12, config.maxMinutes ?? 30, config.pollMs ?? 5000, config.heartbeatMs ?? 30000]) {
       if (!Number.isFinite(value) || value <= 0) throw new Error('Runtime budgets and intervals must be positive finite numbers');
@@ -214,7 +214,7 @@ export class AgentRuntime {
   private async verifyActiveLease(): Promise<LeaseVerificationResult | null> {
     if (!this.journal.lease || !this.journal.session_id) {
       this.leaseVerificationState = 'none';
-      this.verifiedOwnTask = undefined;
+      this.verifiedContext = undefined;
       return null;
     }
     const lease = this.journal.lease;
@@ -227,12 +227,12 @@ export class AgentRuntime {
       this.leaseVerificationState = verdict.status;
       if (verdict.status === 'closed') {
         this.journal.lease = undefined;
-        this.verifiedOwnTask = undefined;
+        this.verifiedContext = undefined;
         await this.save();
         return verdict;
       }
       if (verdict.status === 'valid' && verdict.task?.claim) {
-        this.verifiedOwnTask = verdict.task;
+        this.verifiedContext = ctx;
         if (Date.parse(verdict.task.claim.expires_at) - Date.now() < 180000) {
           await this.call('preflight_manage_claim', {
             ...this.identity(),
@@ -244,18 +244,19 @@ export class AgentRuntime {
         }
         return verdict;
       }
-      this.verifiedOwnTask = undefined;
+      this.verifiedContext = undefined;
       throw new Error(`Responsibility lease lost (${verdict.status}): ${verdict.reason ?? 'stop execution and refresh'}`);
     } catch (error) {
       if (error instanceof Error && error.message.startsWith('Responsibility lease lost')) throw error;
       if (error instanceof Error && /^CHANGE_NOT_FOUND:/i.test(error.message)) {
         this.leaseVerificationState = 'unloaded';
-        this.verifiedOwnTask = undefined;
+        this.verifiedContext = undefined;
         throw new Error(`Responsibility lease lost (unloaded): ${error.message}`);
       }
       if (isTransientTransportError(error)) {
         // Pause mutating writes until lease can be re-verified; do not continue blindly.
         this.leaseVerificationState = 'unreachable';
+        this.verifiedContext = undefined;
         await this.stopTurn();
         return { status: 'unreachable', reason: error instanceof Error ? error.message : String(error) };
       }
@@ -271,7 +272,7 @@ export class AgentRuntime {
       const response = await this.call<{ runtime: Runtime }>('preflight_manage_session', { ...this.identity(), operation: 'heartbeat', state });
       this.journal.runtime = response.runtime; await this.save();
       if (this.journal.lease) {
-        await this.verifyActiveLease();
+        return await this.verifyActiveLease();
       } else {
         const board = await this.snapshot();
         for (const task of board.changes.filter(c => c.claim?.session_id === this.journal.session_id)) {
@@ -384,7 +385,7 @@ export class AgentRuntime {
         if (change && (['completed','abandoned'].includes(change.status) || args.operation === 'release')) {
           this.journal.lease = undefined;
           this.leaseVerificationState = 'none';
-          this.verifiedOwnTask = undefined;
+          this.verifiedContext = undefined;
         }
         await this.save(); return result;
       };
@@ -415,32 +416,36 @@ export class AgentRuntime {
         }
         const board = await this.snapshot();
         const ownMap = new Map(board.changes.filter(c => c.claim?.session_id === this.journal.session_id).map(c => [c.id, c]));
-        if (this.verifiedOwnTask && this.verifiedOwnTask.claim?.session_id === this.journal.session_id && !ownMap.has(this.verifiedOwnTask.id)) {
-          ownMap.set(this.verifiedOwnTask.id, { ...this.verifiedOwnTask, waiting_for_coordination: false, waiting_for_decision: false, status_source: 'agent_report' });
+        const verified = this.verifiedContext?.task;
+        if (verified?.claim && verified.claim.session_id === this.journal.session_id && !ownMap.has(verified.id)) {
+          const waiting = Boolean(this.verifiedContext?.blocking);
+          ownMap.set(verified.id, { ...verified, waiting_for_coordination: waiting, waiting_for_decision: waiting, status_source: 'agent_report' });
         }
         const own = [...ownMap.values()];
         // Release paused/stale responsibility after the current turn actually stopped.
         for (const c of own.filter(c => c.blocked_reasons.length)) {
           await this.call('preflight_manage_claim', { ...this.identity(), operation: 'release', change_id: c.id, lease_id: c.claim!.id, lease_epoch: c.claim!.epoch });
-          this.journal.lease = undefined; this.verifiedOwnTask = undefined; this.leaseVerificationState = 'none'; await this.save();
+          this.journal.lease = undefined; this.verifiedContext = undefined; this.leaseVerificationState = 'none'; await this.save();
         }
         const queued = [...this.pending.values()];
-        if (!initial && !queued.length && !own.some(c => !c.blocked_reasons.length && (!c.waiting_for_coordination || board.decisions.some(d => d.status === 'negotiating' && d.missing_change_ids.includes(c.id)))) && !board.available_work.length && !board.goals.some(g => g.plan_state === 'ready' && g.uncovered_criteria.length)) { await this.idle(); continue; }
+        const needsReview = (id: string) => (this.verifiedContext?.task?.id === id
+          ? this.verifiedContext.pending_decisions : board.decisions)
+          .some(d => d.status === 'negotiating' && d.missing_change_ids.includes(id));
+        const actionable = own.some(c => !c.blocked_reasons.length && (!c.waiting_for_coordination || needsReview(c.id)));
+        const eligible = this.journal.lease ? actionable : actionable || board.available_work.length > 0 ||
+          board.goals.some(g => g.plan_state === 'ready' && g.uncovered_criteria.length > 0);
+        if ((!initial || this.journal.lease) && !queued.length && !eligible) { await this.idle(); continue; }
         const wasInitial = initial;
-        initial = false; this.interrupted = false; this.busy = true; await this.heartbeat('running');
+        const check = await this.heartbeat('running');
+        if (this.stopping || this.fatal) break;
+        if (check && check.status !== 'valid') {
+          await this.idle();
+          continue;
+        }
+        initial = false; this.interrupted = false; this.busy = true;
         this.processed = queued;
         const callsBefore = this.modelToolCalls;
-        let leaseContext: ChangeContext | null = null;
-        if (this.journal.lease && this.journal.session_id) {
-          try {
-            leaseContext = await this.call<ChangeContext>('preflight_get_context', {
-              change_id: this.journal.lease.change_id,
-              session_id: this.journal.session_id,
-            });
-          } catch {
-            leaseContext = null;
-          }
-        }
+        const leaseContext = this.verifiedContext;
         const prompt = buildTurnPrompt({
           initial: wasInitial,
           board,
@@ -455,7 +460,6 @@ export class AgentRuntime {
         this.busy = false; this.journal.turn_id = undefined; await this.heartbeat('waiting'); await this.save();
         if (!['completed','interrupted'].includes(turn.status)) throw new Error(`Client turn ended with ${turn.status}`);
         if (turn.status === 'completed' && isCheckpointOnlyTurn(turn)) throw new Error('Model returned only an external compaction checkpoint; no usable completion was received. Runtime stopped to prevent repeated empty turns. Check the model service and start a fresh model session after preserving the journal.');
-        const eligible = board.available_work.length > 0 || own.some(c => !c.blocked_reasons.length && !c.waiting_for_coordination) || board.goals.some(g => g.plan_state === 'ready' && g.uncovered_criteria.length);
         inactiveTurns = turn.status === 'completed' && eligible && this.modelToolCalls === callsBefore ? inactiveTurns + 1 : 0;
         if (inactiveTurns >= 2) throw new Error('No Preflight tool calls in two consecutive turns despite eligible work; stopped to prevent empty inference loops.');
         // A turn that was interrupted has not handled ordinary updates; leave those pending.
