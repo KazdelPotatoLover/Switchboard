@@ -18,6 +18,8 @@ export const goals = pgTable('goals', {
   plan_state: text('plan_state').notNull().default('ready'), priority: integer('priority').notNull().default(2), rank: integer('rank').notNull().default(0),
   due_date: text('due_date'), owner: text('owner'), kind: text('kind').notNull().default('requirement'),
   version: integer('version').notNull().default(1), definition_version: integer('definition_version').notNull().default(1),
+  origin_source: text('origin_source'), origin_member: text('origin_member'),
+  conversation_key: uuid('conversation_key'), intent_key: uuid('intent_key'),
 });
 export const sessions = pgTable('sessions', {
   ...identity(), member: text('member').notNull(), agent_type: text('agent_type').notNull(),

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import postgres from 'postgres';
 import { serve } from '@hono/node-server';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -37,7 +37,8 @@ try {
   assert.equal(upgraded[0]?.review_round, 1);
   assert.equal(upgraded[0]?.review_epoch, 1);
   assert.equal((await connection.client`SELECT status FROM decisions WHERE id = ${legacyResolved}`)[0]?.status, 'human_resolved');
-  assert.equal((await connection.client`SELECT * FROM schema_migrations`).length, 4);
+  const migrationCount = readdirSync('migrations').filter(f => /^\d+_.+\.sql$/.test(f)).length;
+  assert.equal((await connection.client`SELECT * FROM schema_migrations`).length, migrationCount);
   assert.equal((await connection.client`SELECT * FROM domain_events WHERE action = 'decision.coordination_migrated'`).length, 1);
   console.log('✓ Real legacy schema upgrades pending decisions once and preserves historical human resolutions');
 } catch (error) {

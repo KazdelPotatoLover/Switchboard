@@ -8,6 +8,7 @@ import { createApp } from '../src/app.js';
 import { connectDatabase } from '../src/db/client.js';
 import { migrate } from '../src/db/migrate.js';
 import { CollaborationService } from '../src/domain/service.js';
+import { descriptions } from '../src/mcp/server.js';
 import type * as t from '../src/db/schema.js';
 import type { Credential } from '../src/config.js';
 const url = process.env.DATABASE_URL; if (!url) throw new Error('DATABASE_URL required');
@@ -34,7 +35,7 @@ const identity = (s: Open) => ({ session_id: s.session.id, runtime_id: s.runtime
 try {
   await migrate(url, schema); await migrate(url, schema);
   for (let i=0;i<clients.length;i++) await clients[i]!.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${address.port}/mcp`), { requestInit: { headers: { Authorization: `Bearer ${secrets[i]}` } } }));
-  assert.equal((await alice.listTools()).tools.length,17);
+  assert.equal((await alice.listTools()).tools.length, Object.keys(descriptions).length);
   const { project: p } = await call<{ project: typeof t.projects.$inferSelect }>(lead,'preflight_manage_project',{ operation:'create',title:'Reliable project' });
   const a = await call<Open>(alice,'preflight_manage_session',{operation:'open',project_id:p.id,instance_id:randomUUID()});
   let b = await call<Open>(bob,'preflight_manage_session',{operation:'open',project_id:p.id,instance_id:randomUUID()});

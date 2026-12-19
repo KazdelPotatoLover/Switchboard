@@ -1,10 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { and, eq, inArray, desc, isNull, sql } from 'drizzle-orm';
+import { and, asc, eq, inArray, desc, isNull, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import type { Database, QueryDatabase } from '../db/client.js';
 import * as t from '../db/schema.js';
 import { canonical, DomainError, redact, schemas, type Action, type Actor } from './contracts.js';
-import { relatedWork } from './related.js';
+import { projectRelatedWork, relatedWork } from './related.js';
 import { Reliability, publish } from './reliability.js';
 import { Management } from './management.js';
 const now = () => new Date().toISOString();
@@ -90,6 +90,105 @@ export class CollaborationService {
     if (action === 'preflight_ack_updates') return new Reliability(db, actor, this.clock).ack(input);
     if (['preflight_manage_project', 'preflight_manage_milestone', 'preflight_manage_goal', 'preflight_manage_work', 'preflight_manage_claim'].includes(action)) return management.execute(action, input);
     switch (action) {
+      case 'preflight_begin_work': {
+        if (actor.role !== 'agent') throw new DomainError('FORBIDDEN', 'Conversation work entry requires an agent credential', 403);
+        const data = schemas.preflight_begin_work.parse(input);
+        const project = await management.project(data.project_id);
+        if (project.state !== 'active') throw new DomainError('PROJECT_ARCHIVED', 'Cannot register work in an archived project', 409);
+        const taskTitle = data.task_title ?? data.title;
+        let requestedSession: typeof t.sessions.$inferSelect | undefined;
+        if (data.session_id) {
+          [requestedSession] = await db.select().from(t.sessions).where(and(eq(t.sessions.id, data.session_id), eq(t.sessions.repo, actor.repo), eq(t.sessions.member, actor.member)));
+          if (!requestedSession) throw new DomainError('SESSION_NOT_FOUND', 'Session was not found', 404);
+        }
+        const [existingGoal] = await db.select().from(t.goals).where(and(
+          eq(t.goals.repo, actor.repo), eq(t.goals.project_id, project.id),
+          eq(t.goals.origin_member, actor.member), eq(t.goals.conversation_key, data.conversation_key), eq(t.goals.intent_key, data.intent_key),
+        ));
+        let goal: typeof t.goals.$inferSelect;
+        let change: t.Change;
+        let sessionId: string;
+        if (existingGoal) {
+          const [initialChange] = await db.select().from(t.changes).where(and(eq(t.changes.repo, actor.repo), eq(t.changes.goal_id, existingGoal.id))).orderBy(asc(t.changes.created_at), asc(t.changes.id)).limit(1);
+          const sameGoal = existingGoal.title === data.title && existingGoal.objective === data.objective && canonical(existingGoal.acceptance) === canonical(data.acceptance);
+          const sameChange = Boolean(initialChange) && initialChange!.title === taskTitle && canonical(initialChange!.likely_scope) === canonical(data.likely_scope) && canonical(initialChange!.error_fingerprints) === canonical(data.error_fingerprints);
+          if (!sameGoal || !sameChange) {
+            throw new DomainError('INTENT_CONFLICT', 'This conversation intent is already registered with different content; use preflight_update_intent to update your goal or supply a new intent_key', 409);
+          }
+          goal = existingGoal;
+          change = initialChange!;
+          if (requestedSession) {
+            sessionId = requestedSession.id;
+            await db.insert(t.changeSessions).values({ change_id: change.id, session_id: sessionId }).onConflictDoNothing();
+            await db.update(t.sessions).set({ last_seen_at: this.clock().toISOString() }).where(eq(t.sessions.id, sessionId));
+          } else {
+            const [participant] = await db.select({ session_id: t.changeSessions.session_id }).from(t.changeSessions)
+              .innerJoin(t.sessions, eq(t.sessions.id, t.changeSessions.session_id))
+              .where(and(eq(t.changeSessions.change_id, change.id), eq(t.sessions.repo, actor.repo), eq(t.sessions.member, actor.member)))
+              .orderBy(asc(t.sessions.created_at), asc(t.sessions.id)).limit(1);
+            if (participant) {
+              sessionId = participant.session_id;
+            } else {
+              const [created] = await db.insert(t.sessions).values({ id: randomUUID(), repo: actor.repo, member: actor.member, agent_type: data.agent_type, last_seen_at: this.clock().toISOString() }).returning();
+              sessionId = created!.id;
+              await db.insert(t.changeSessions).values({ change_id: change.id, session_id: sessionId }).onConflictDoNothing();
+            }
+          }
+        } else {
+          const timestamp = this.clock().toISOString();
+          const session = requestedSession ?? (await db.insert(t.sessions).values({ id: randomUUID(), repo: actor.repo, member: actor.member, agent_type: data.agent_type, last_seen_at: timestamp }).returning())[0]!;
+          sessionId = session.id;
+          const [createdGoal] = await db.insert(t.goals).values({
+            id: randomUUID(), repo: actor.repo, project_id: project.id, plan_state: 'ready',
+            title: data.title, objective: data.objective, acceptance: data.acceptance, created_by: actor.member,
+            origin_source: 'agent_report', origin_member: actor.member, conversation_key: data.conversation_key, intent_key: data.intent_key,
+          }).returning();
+          if (!createdGoal) throw new Error('Missing inserted goal');
+          goal = createdGoal;
+          const [createdChange] = await db.insert(t.changes).values({
+            id: randomUUID(), repo: actor.repo, goal_id: goal.id, title: taskTitle, created_by: actor.member,
+            status: 'probable', likely_scope: data.likely_scope, error_fingerprints: data.error_fingerprints,
+            summary: taskTitle, lifecycle: 'managed', task_acceptance: data.acceptance,
+            goal_criteria_indices: data.acceptance.map((_, i) => i), goal_definition_version: goal.definition_version,
+            updated_at: timestamp,
+          }).returning();
+          if (!createdChange) throw new Error('Missing inserted change');
+          change = createdChange;
+          await db.insert(t.changeSessions).values({ change_id: change.id, session_id: sessionId }).onConflictDoNothing();
+          await db.update(t.sessions).set({ last_seen_at: timestamp }).where(eq(t.sessions.id, sessionId));
+          await this.record(db, actor, 'goal.created', goal.id, { title: goal.title, origin_source: 'agent_report', conversation_key: data.conversation_key, intent_key: data.intent_key });
+          await this.record(db, actor, 'change.created', change.id, { goal_id: goal.id, session_id: sessionId, origin_source: 'agent_report' });
+        }
+        const projectCandidates = await db.select({ change: t.changes }).from(t.changes)
+          .innerJoin(t.goals, eq(t.goals.id, t.changes.goal_id))
+          .where(and(eq(t.changes.repo, actor.repo), eq(t.goals.project_id, project.id)));
+        const related = projectRelatedWork(change, projectCandidates.map(r => r.change));
+        const knowledge = await management.search({ project_id: project.id, limit: 20 });
+        return { goal, change, session_id: sessionId, claim: null, related_work: related, knowledge, next_action: 'review_context' };
+      }
+      case 'preflight_update_intent': {
+        if (actor.role !== 'agent') throw new DomainError('FORBIDDEN', 'Intent updates require an agent credential', 403);
+        const data = schemas.preflight_update_intent.parse(input);
+        const g = await management.goal(data.goal_id);
+        if (g.origin_source !== 'agent_report' || g.origin_member !== actor.member || !g.conversation_key || !g.intent_key) {
+          throw new DomainError('FORBIDDEN', 'You may only update your own conversation-origin goals', 403);
+        }
+        const project = await management.project(g.project_id);
+        if (project.state !== 'active') throw new DomainError('PROJECT_ARCHIVED', 'Cannot update intent in an archived project', 409);
+        management.version(g.version, data.expected_version);
+        const definitionChanged = (data.acceptance !== undefined && JSON.stringify(data.acceptance) !== JSON.stringify(g.acceptance)) || (data.objective !== undefined && data.objective !== g.objective);
+        const [goal] = await db.update(t.goals).set({
+          title: data.title ?? g.title,
+          objective: data.objective ?? g.objective,
+          acceptance: data.acceptance ?? g.acceptance,
+          plan_state: data.plan_state ?? g.plan_state,
+          version: g.version + 1,
+          definition_version: g.definition_version + (definitionChanged ? 1 : 0),
+        }).where(eq(t.goals.id, g.id)).returning();
+        if (!goal) throw new Error('Missing updated goal');
+        await this.record(db, actor, 'goal.updated', g.id, { before: g, after: goal, origin_source: 'agent_report' });
+        return { goal };
+      }
       case 'preflight_register_goal': {
         const data = schemas.preflight_register_goal.parse(input);
         const project = data.project_id ? await management.project(data.project_id) : await management.defaultProject();
