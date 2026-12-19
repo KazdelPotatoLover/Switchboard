@@ -9,6 +9,7 @@
   },
   "scripts": {
     "setup": "node scripts/setup.mjs",
+    "client:setup": "node --import tsx scripts/client-setup.ts",
     "dev": "node --env-file=.env --import tsx src/index.ts",
     "build": "tsc -p tsconfig.build.json",
     "start": "node --env-file=.env dist/src/index.js",
