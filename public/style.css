@@ -996,3 +996,170 @@ dialog select {
     max-width: 150px;
   }
 }
+
+/* Multi-user accounts UI additions */
+.auth-tabs {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+  padding: 4px;
+  background: var(--panel-alt);
+  border-radius: 9px;
+  margin-bottom: 16px;
+}
+.auth-tab {
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+  padding: 6px 8px;
+  border-radius: 6px;
+}
+.auth-tab.active {
+  background: var(--panel);
+  color: var(--text);
+  box-shadow: 0 1px 3px rgba(16, 24, 40, 0.08);
+}
+.auth-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.auth-panel label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-2);
+  margin-top: 4px;
+}
+.auth-panel input {
+  width: 100%;
+  padding: 9px 11px;
+  border: 1px solid var(--line-strong);
+  border-radius: 7px;
+  background: var(--panel);
+  color: var(--text);
+}
+.auth-panel button.primary {
+  margin-top: 10px;
+  padding: 9px 14px;
+}
+
+.pill-count.warn-pill {
+  background: var(--warn-bg);
+  color: var(--warn-text);
+  border: 1px solid var(--warn);
+}
+
+.danger-btn {
+  background: var(--bad-bg);
+  color: var(--bad-text);
+  border: 1px solid #fecdca;
+}
+.danger-btn:hover:not(:disabled) {
+  background: #fee4e2;
+}
+
+.token-reveal {
+  background: var(--warn-bg);
+  border: 1px solid var(--warn);
+  border-radius: 9px;
+  padding: 12px;
+  margin-bottom: 14px;
+}
+.token-reveal h4 {
+  margin: 0 0 6px;
+  color: var(--warn-text);
+  font-size: 13px;
+}
+.token-reveal code {
+  display: block;
+  word-break: break-all;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 8px;
+  margin: 6px 0;
+}
+
+.list-card {
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 10px 12px;
+  background: var(--panel);
+  margin-bottom: 8px;
+}
+.list-card.selected {
+  border-color: var(--brand);
+  background: var(--brand-soft);
+}
+.list-card-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.list-card-actions {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+}
+
+.inline-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--panel-alt);
+  margin-bottom: 12px;
+}
+.inline-form input,
+.inline-form select {
+  width: 100%;
+  padding: 7px 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  background: var(--panel);
+}
+.inline-form-row {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.notice-box {
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--panel-alt);
+  margin-bottom: 10px;
+  font-size: 12px;
+}
+.notice-box.warn {
+  background: var(--warn-bg);
+  border-color: var(--warn);
+  color: var(--warn-text);
+}
+
+@media (max-width: 720px) {
+  .topbar {
+    flex-wrap: wrap;
+    height: auto;
+    padding: 8px 10px;
+    gap: 6px;
+  }
+  .topbar-left,
+  .topbar-right {
+    width: 100%;
+    flex-wrap: wrap;
+  }
+  .panel-tabs {
+    overflow-x: auto;
+    max-width: 100%;
+  }
+}

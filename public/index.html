@@ -18,6 +18,8 @@
         <p class="muted">
           在编程对话中提出需求，查看各模型的工作进度、分工与反馈。
         </p>
+
+        <!-- Local file-token mode login -->
         <form id="login-form">
           <label for="token">访问令牌</label>
           <input
@@ -28,8 +30,47 @@
             placeholder="输入人类成员的访问令牌"
           />
           <button class="primary">进入画板</button>
+          <p class="small muted">访问令牌仅用于本次会话，不保存在浏览器本地。</p>
         </form>
-        <p class="small muted">访问令牌仅用于本次会话，不保存在浏览器本地。</p>
+
+        <!-- Multi-user accounts mode auth -->
+        <div id="accounts-auth" hidden>
+          <div class="auth-tabs" role="tablist" aria-label="账号操作">
+            <button type="button" class="auth-tab active" data-auth-tab="login" role="tab" aria-selected="true">登录</button>
+            <button type="button" class="auth-tab" data-auth-tab="register" role="tab" aria-selected="false">邀请注册</button>
+            <button type="button" class="auth-tab" data-auth-tab="reset" role="tab" aria-selected="false">账号恢复</button>
+          </div>
+
+          <form id="account-login-form" class="auth-panel">
+            <label for="login-username">用户名</label>
+            <input id="login-username" type="text" autocomplete="username" required maxlength="32" placeholder="例如：alice" />
+            <label for="login-password">密码</label>
+            <input id="login-password" type="password" autocomplete="current-password" required maxlength="256" placeholder="输入账号密码" />
+            <button class="primary">登录</button>
+          </form>
+
+          <form id="account-register-form" class="auth-panel" hidden>
+            <label for="reg-ticket">站点邀请票据（一次性）</label>
+            <input id="reg-ticket" type="password" autocomplete="off" required maxlength="256" placeholder="粘贴管理员提供的 pf_reg_... 票据" />
+            <label for="reg-username">用户名（小写英文/数字/_/-）</label>
+            <input id="reg-username" type="text" autocomplete="username" required minlength="3" maxlength="32" pattern="[a-zA-Z][a-zA-Z0-9_-]{2,31}" placeholder="例如：alice" />
+            <label for="reg-display-name">展示名</label>
+            <input id="reg-display-name" type="text" autocomplete="name" required maxlength="80" placeholder="例如：林明" />
+            <label for="reg-password">密码（至少 10 位，支持长口令）</label>
+            <input id="reg-password" type="password" autocomplete="new-password" required minlength="10" maxlength="256" placeholder="至少 10 位字符" />
+            <button class="primary">创建账号并进入</button>
+            <p class="small muted">票据仅能使用一次，请勿放入链接或日志。</p>
+          </form>
+
+          <form id="account-reset-form" class="auth-panel" hidden>
+            <label for="reset-ticket">账号恢复票据（15 分钟有效）</label>
+            <input id="reset-ticket" type="password" autocomplete="off" required maxlength="256" placeholder="粘贴管理员核验后发放的 pf_rst_... 票据" />
+            <label for="reset-password">新密码（至少 10 位）</label>
+            <input id="reset-password" type="password" autocomplete="new-password" required minlength="10" maxlength="256" placeholder="设置新密码" />
+            <button class="primary">重置密码</button>
+            <p class="small muted">重置后会立即吊销全部已有浏览器会话和 Agent 凭据。</p>
+          </form>
+        </div>
       </main>
     </div>
 
@@ -46,6 +87,10 @@
         </div>
         <div class="topbar-right">
           <div class="panel-tabs" role="group" aria-label="信息面板">
+            <button id="btn-projects" class="tab-btn accounts-only" data-drawer="projects" hidden>
+              项目 <span id="invites-badge" class="pill-count warn-pill" hidden>0</span>
+            </button>
+            <button id="btn-members" class="tab-btn accounts-only" data-drawer="members" hidden>成员</button>
             <button id="btn-onboarding" class="tab-btn" data-drawer="onboarding">接入</button>
             <button id="btn-findings" class="tab-btn" data-drawer="findings">
               知识 <span id="findings-badge" class="pill-count">0</span>
@@ -55,6 +100,7 @@
             </button>
           </div>
           <div class="topbar-utils">
+            <button id="btn-account" class="ghost compact-btn accounts-only" data-drawer="account" hidden></button>
             <button id="refresh" class="secondary compact-btn">刷新</button>
             <span class="conn-indicator" title="服务连接状态">
               <span id="connection-dot" class="dot"></span>

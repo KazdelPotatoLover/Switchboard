@@ -128,6 +128,17 @@ const outcomeLabels = {
 };
 
 // App state
+let authMode = "local";
+let currentUser = null;
+let csrfToken = "";
+let myProjects = { owned: [], joined: [], projects: [] };
+let myInvitations = [];
+let projectMembersData = null;
+let projectCredentialsData = null;
+let mySessionsData = null;
+let issuedTokenBanner = null;
+let activeAbortController = null;
+
 let project = null;
 let selectedProject = "";
 let findingChange = "all";
@@ -225,15 +236,59 @@ function message(text, error = false) {
   }, 4200);
 }
 
+function abortInflight() {
+  if (activeAbortController) {
+    activeAbortController.abort();
+    activeAbortController = null;
+  }
+}
+
+function activeProjectMeta() {
+  return myProjects.projects.find((p) => p.id === selectedProject) ?? null;
+}
+
+function readProjectHash() {
+  const match = location.hash.match(/^#project=([0-9a-f-]{36})$/i);
+  return match ? match[1] : "";
+}
+
+function setProjectHash(id) {
+  if (authMode !== "accounts") return;
+  const target = id ? `#project=${id}` : "";
+  if (location.hash !== target) {
+    history.replaceState(null, "", target || location.pathname + location.search);
+  }
+}
+
+function applyAuthModeUi() {
+  const isAccounts = authMode === "accounts";
+  $("login-form").hidden = isAccounts;
+  $("accounts-auth").hidden = !isAccounts;
+  document.querySelectorAll(".accounts-only").forEach((node) => {
+    node.hidden = !isAccounts;
+  });
+}
+
 function clearSession() {
+  abortInflight();
   sessionGeneration++;
   refreshRequest++;
   findingRequest++;
   loading = false;
+  currentUser = null;
+  csrfToken = "";
+  myProjects = { owned: [], joined: [], projects: [] };
+  myInvitations = [];
+  projectMembersData = null;
+  projectCredentialsData = null;
+  mySessionsData = null;
+  issuedTokenBanner = null;
   project = null;
   selectedProject = "";
   lastAtlasEtag = "";
   drawerState = null;
+  currentGraph = { placed: [], edges: [], width: 400, height: 260, nodeW: 280 };
+  nodeById = new Map();
   lastGraphSignature = "";
   hoveredNodeId = null;
   canvasSearchQuery = "";
@@ -242,29 +297,64 @@ function clearSession() {
   searchHighlightIds = new Set();
   lastBuiltFileStats = [];
   if ($("canvas-search")) $("canvas-search").value = "";
+  if ($("filter-member")) $("filter-member").value = "";
+  if ($("filter-module")) $("filter-module").value = "";
   findingChange = "all";
   findingFilter = "all";
   findingData = null;
   changeFindings = null;
+  const canvasEl = $("flow-canvas");
+  if (canvasEl) {
+    const ctx2d = canvasEl.getContext("2d");
+    if (ctx2d) ctx2d.clearRect(0, 0, canvasEl.width, canvasEl.height);
+  }
+  if ($("empty-canvas")) $("empty-canvas").replaceChildren();
+  if ($("status-bar")) $("status-bar").replaceChildren();
   if (isFull) toggleFull();
   $("manage-dialog").close();
   $("drawer-body").replaceChildren();
+  $("drawer").hidden = true;
+  document.querySelector(".stage-layout")?.classList.remove("drawer-open");
   $("workspace").hidden = true;
+  applyAuthModeUi();
+  if ($("account-login-form")) {
+    $("account-login-form").hidden = false;
+    $("account-register-form").hidden = true;
+    $("account-reset-form").hidden = true;
+    document.querySelectorAll("[data-auth-tab]").forEach((btn) => {
+      const active = btn.dataset.authTab === "login";
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-selected", active ? "true" : "false");
+    });
+  }
   $("login-screen").hidden = false;
 }
 
-async function api(path, body) {
+async function api(path, body, methodOverride) {
   const generation = sessionGeneration;
+  const method = methodOverride ?? (body !== undefined ? "POST" : "GET");
+  const headers = {};
+  if (body !== undefined) headers["Content-Type"] = "application/json";
+  if (authMode === "accounts" && csrfToken && !["GET", "HEAD", "OPTIONS"].includes(method)) {
+    headers["X-CSRF-Token"] = csrfToken;
+  }
   const response = await fetch(path, {
     credentials: "same-origin",
-    headers: body ? { "Content-Type": "application/json" } : {},
-    method: body ? "POST" : "GET",
-    body: body ? JSON.stringify(body) : undefined,
+    headers,
+    method,
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+    signal: activeAbortController?.signal,
   });
-  const payload = await response.json();
+  const text = await response.text();
+  const payload = text ? JSON.parse(text) : {};
   if (generation !== sessionGeneration) throw new Error("登录状态已更新");
   if (response.status === 401) clearSession();
-  if (!response.ok) throw new Error(payload.error?.message ?? "暂时无法连接，请稍后重试");
+  if (!response.ok) {
+    const err = new Error(payload.error?.message ?? "暂时无法连接，请稍后重试");
+    err.status = response.status;
+    err.code = payload.error?.code;
+    throw err;
+  }
   return payload.data;
 }
 
@@ -443,13 +533,21 @@ function renderCanvasNav() {
 }
 
 function renderCanvas(force = false) {
-  const sig = graphSignature(project, findingData?.findings ?? []);
+  const safeAtlas = project ?? {
+    goals: [],
+    changes: [],
+    sessions: [],
+    decisions: [],
+    projects: [],
+    collaboration: { relations: [], feedback_uses: [] },
+  };
+  const sig = graphSignature(safeAtlas, findingData?.findings ?? []) + `|mp:${myProjects.projects.length}|inv:${myInvitations.length}|repo:${activeProjectMeta()?.repo_normalized ?? ""}`;
   if (!force && sig === lastGraphSignature) {
     schedulePaint();
     return;
   }
   lastGraphSignature = sig;
-  const built = buildCollaborationGraph(project, findingData?.findings ?? [], {
+  const built = buildCollaborationGraph(safeAtlas, findingData?.findings ?? [], {
     filterModel: filterIdentity.startsWith("model:") ? filterIdentity.slice(6) : "",
     filterMember: filterIdentity.startsWith("member:") ? filterIdentity.slice(7) : "",
     filterModule,
@@ -475,38 +573,73 @@ function renderCanvas(force = false) {
 
   // Empty states over panning dot grid
   const emptyBox = $("empty-canvas");
-  if (!project.projects.length || !currentGraph.placed.length) {
+  const hasProjects = authMode === "accounts" ? myProjects.projects.length > 0 : Boolean(project?.projects?.length);
+  if (!hasProjects || !currentGraph.placed.length) {
     emptyBox.hidden = false;
     emptyBox.replaceChildren();
     const card = el("div", "empty-card");
-    if (!project.projects.length) {
-      card.append(el("h2", "", "先建一个协作项目"));
-      card.append(el("p", "", `当前凭据绑定仓库 ${project.repo}。新建项目后，回到编程对话即可开工。`));
-      const btn = el("button", "primary", "＋ 新建项目");
-      btn.addEventListener("click", () => openProjectDialog());
-      card.append(btn);
-    } else {
-      const activeProj =
-        project.projects.find((p) => p.id === selectedProject) ?? project.projects.find((p) => p.state === "active");
-      card.append(el("h2", "", "画板已就绪，等待 Agent 登记工作"));
-      card.append(
-        el(
-          "p",
-          "",
-          "在编程对话里提出需求。Agent 登记工作后，这里会显示模型、任务依赖和重叠提醒。",
-        ),
-      );
-      if (activeProj) {
-        const copyBox = el("div", "copy-box");
-        copyBox.append(el("code", "", `project_id=${activeProj.id}`));
-        const copyBtn = el("button", "secondary compact-btn", "复制项目 ID");
-        copyBtn.addEventListener("click", () => copyText(activeProj.id, "已复制项目 ID"));
-        copyBox.append(copyBtn);
-        card.append(copyBox);
+    if (!hasProjects) {
+      if (authMode === "accounts") {
+        card.append(el("h2", "", "欢迎使用 Preflight"));
+        card.append(el("p", "", "项目默认私有。创建你的第一个项目并绑定仓库，或接受同伴的项目邀请即可开始在编程对话中协作。"));
+        const actions = el("div", "list-card-actions");
+        const btn = el("button", "primary", "＋ 新建第一个私有项目");
+        btn.addEventListener("click", () => openProjectDialog());
+        actions.append(btn);
+        if (myInvitations.length) {
+          const invBtn = el("button", "secondary", `查看待处理邀请 (${myInvitations.length})`);
+          invBtn.addEventListener("click", () => openDrawer({ mode: "projects" }));
+          actions.append(invBtn);
+        }
+        card.append(actions);
+      } else {
+        card.append(el("h2", "", "先建一个协作项目"));
+        card.append(el("p", "", `当前凭据绑定仓库 ${project.repo}。新建项目后，回到编程对话即可开工。`));
+        const btn = el("button", "primary", "＋ 新建项目");
+        btn.addEventListener("click", () => openProjectDialog());
+        card.append(btn);
       }
-      const guideBtn = el("button", "secondary compact-btn", "查看 MCP 接入地址");
-      guideBtn.addEventListener("click", () => openDrawer({ mode: "onboarding" }));
-      card.append(guideBtn);
+    } else {
+      const activeProj = authMode === "accounts"
+        ? activeProjectMeta()
+        : (project.projects.find((p) => p.id === selectedProject) ?? project.projects.find((p) => p.state === "active"));
+      if (authMode === "accounts" && activeProj && !activeProj.repo_normalized) {
+        card.append(el("h2", "", "先绑定项目仓库，再接入编程客户端"));
+        card.append(
+          el(
+            "p",
+            "",
+            activeProj.role === "owner"
+              ? "仓库地址仅用于本机配对提示，不需要上传代码或 GitHub 密钥。绑定后即可签发 Agent 凭据。"
+              : "该项目尚未绑定仓库，请联系项目所有者完成仓库绑定后再签发 Agent 凭据。",
+          ),
+        );
+        if (activeProj.role === "owner") {
+          const bindBtn = el("button", "primary", "绑定 Git 仓库");
+          bindBtn.addEventListener("click", () => openProjectDialog(activeProj));
+          card.append(bindBtn);
+        }
+      } else {
+        card.append(el("h2", "", "画板已就绪，等待 Agent 登记工作"));
+        card.append(
+          el(
+            "p",
+            "",
+            "在编程对话里提出需求。Agent 登记工作后，这里会显示模型、任务依赖和重叠提醒。",
+          ),
+        );
+        if (activeProj) {
+          const copyBox = el("div", "copy-box");
+          copyBox.append(el("code", "", `project_id=${activeProj.id}`));
+          const copyBtn = el("button", "secondary compact-btn", "复制项目 ID");
+          copyBtn.addEventListener("click", () => copyText(activeProj.id, "已复制项目 ID"));
+          copyBox.append(copyBtn);
+          card.append(copyBox);
+        }
+        const guideBtn = el("button", "secondary compact-btn", authMode === "accounts" ? "接入 Agent / 签发凭据" : "查看 MCP 接入地址");
+        guideBtn.addEventListener("click", () => openDrawer({ mode: "onboarding" }));
+        card.append(guideBtn);
+      }
     }
     emptyBox.append(card);
     paintImmediate();
@@ -582,31 +715,67 @@ function renderStatusBar() {
 function renderTopbar() {
   const select = $("project-select");
   select.replaceChildren();
-  for (const [value, label] of [
-    ["", "全部项目"],
-    ...project.projects.map((p) => [p.id, `${p.title}${p.state === "archived" ? " · 已归档" : ""}`]),
-  ]) {
-    const opt = document.createElement("option");
-    opt.value = value;
-    opt.textContent = label;
-    select.append(opt);
+  if (authMode === "accounts") {
+    if (!myProjects.projects.length) {
+      const opt = document.createElement("option");
+      opt.value = "";
+      opt.textContent = "暂无项目";
+      select.append(opt);
+    } else {
+      const addGroup = (label, items) => {
+        if (!items.length) return;
+        const group = document.createElement("optgroup");
+        group.label = label;
+        for (const p of items) {
+          const opt = document.createElement("option");
+          opt.value = p.id;
+          opt.textContent = `${p.title}${p.state === "archived" ? " · 已归档" : ""}`;
+          group.append(opt);
+        }
+        select.append(group);
+      };
+      addGroup("我的项目", myProjects.owned);
+      addGroup("加入的项目", myProjects.joined);
+    }
+    select.value = selectedProject;
+    const meta = activeProjectMeta();
+    $("edit-project").disabled = !meta || meta.role !== "owner";
+    $("btn-members").disabled = !meta;
+    $("btn-onboarding").disabled = !meta;
+    $("btn-findings").disabled = !meta;
+    $("btn-activity").disabled = !meta;
+    $("btn-account").textContent = currentUser ? `${currentUser.display_name} (@${currentUser.username})` : "账号";
+    const invBadge = $("invites-badge");
+    invBadge.textContent = String(myInvitations.length);
+    invBadge.hidden = myInvitations.length === 0;
+  } else {
+    for (const [value, label] of [
+      ["", "全部项目"],
+      ...(project?.projects ?? []).map((p) => [p.id, `${p.title}${p.state === "archived" ? " · 已归档" : ""}`]),
+    ]) {
+      const opt = document.createElement("option");
+      opt.value = value;
+      opt.textContent = label;
+      select.append(opt);
+    }
+    select.value = selectedProject;
+    $("edit-project").disabled = !(project?.projects ?? []).some((p) => p.id === selectedProject);
   }
-  select.value = selectedProject;
-  $("edit-project").disabled = !project.projects.some((p) => p.id === selectedProject);
   $("findings-badge").textContent = String((findingData?.findings ?? []).length);
 
-  const r = project.reliability;
+  const r = project?.reliability;
   const hasRuntimeAlert =
-    (r?.runtimes ?? []).some((rt) => rt.unresponsive) ||
-    (r?.pending_updates ?? 0) > 0 ||
-    (r?.stop_controls ?? []).some(
-      (s) =>
-        (project.goals.some((g) => g.id === s.aggregate_id && g.version === s.version) ||
-          project.projects.some((p) => p.id === s.aggregate_id && p.version === s.version)) &&
-        s.outcome !== "stopped" &&
-        s.outcome !== "superseded",
-    ) ||
-    project.decisions.some((d) => d.status === "needs_input");
+    Boolean(project) &&
+    ((r?.runtimes ?? []).some((rt) => rt.unresponsive) ||
+      (r?.pending_updates ?? 0) > 0 ||
+      (r?.stop_controls ?? []).some(
+        (s) =>
+          (project.goals.some((g) => g.id === s.aggregate_id && g.version === s.version) ||
+            project.projects.some((p) => p.id === s.aggregate_id && p.version === s.version)) &&
+          s.outcome !== "stopped" &&
+          s.outcome !== "superseded",
+      ) ||
+      project.decisions.some((d) => d.status === "needs_input"));
   $("runtime-alert-dot").hidden = !hasRuntimeAlert;
 
   document.querySelectorAll("[data-drawer]").forEach((btn) => {
@@ -630,6 +799,12 @@ function openDrawer(next) {
   renderTopbar();
   schedulePaint();
   renderDrawer();
+  if (authMode === "accounts") {
+    if (next.mode === "members" && selectedProject) void loadProjectMembers(selectedProject);
+    if (next.mode === "onboarding" && selectedProject) void loadProjectCredentials(selectedProject);
+    if (next.mode === "account") void loadMySessions();
+    if (next.mode === "projects") void loadAccountsOverview();
+  }
 }
 
 function closeDrawer() {
@@ -795,10 +970,582 @@ function buildDecisionCard(decision) {
   return card;
 }
 
+async function loadAccountsOverview() {
+  if (authMode !== "accounts" || !currentUser) return;
+  const gen = sessionGeneration;
+  try {
+    const [projRes, invRes] = await Promise.all([
+      api("/api/v1/projects"),
+      api("/api/v1/me/invitations"),
+    ]);
+    if (gen !== sessionGeneration) return;
+    myProjects = projRes;
+    myInvitations = invRes.invitations ?? [];
+    renderTopbar();
+    if (drawerState?.mode === "projects") renderDrawer();
+  } catch (err) {
+    if (err.name !== "AbortError" && gen === sessionGeneration) message(err.message, true);
+  }
+}
+
+async function loadProjectMembers(projectId) {
+  if (authMode !== "accounts" || !projectId) return;
+  const gen = sessionGeneration;
+  projectMembersData = { loading: true, projectId };
+  if (drawerState?.mode === "members") renderDrawer();
+  try {
+    const data = await api(`/api/v1/projects/${encodeURIComponent(projectId)}/members`);
+    if (gen !== sessionGeneration || projectId !== selectedProject) return;
+    projectMembersData = { ...data, projectId, loading: false };
+    if (drawerState?.mode === "members") renderDrawer();
+  } catch (err) {
+    if (err.name !== "AbortError" && gen === sessionGeneration) {
+      projectMembersData = { error: err.message, projectId, loading: false };
+      if (drawerState?.mode === "members") renderDrawer();
+    }
+  }
+}
+
+async function loadProjectCredentials(projectId) {
+  if (authMode !== "accounts" || !projectId) return;
+  const gen = sessionGeneration;
+  projectCredentialsData = { loading: true, projectId };
+  if (drawerState?.mode === "onboarding") renderDrawer();
+  try {
+    const data = await api(`/api/v1/projects/${encodeURIComponent(projectId)}/credentials`);
+    if (gen !== sessionGeneration || projectId !== selectedProject) return;
+    projectCredentialsData = { credentials: data.credentials ?? [], projectId, loading: false };
+    if (drawerState?.mode === "onboarding") renderDrawer();
+  } catch (err) {
+    if (err.name !== "AbortError" && gen === sessionGeneration) {
+      projectCredentialsData = { error: err.message, projectId, loading: false };
+      if (drawerState?.mode === "onboarding") renderDrawer();
+    }
+  }
+}
+
+async function loadMySessions() {
+  if (authMode !== "accounts" || !currentUser) return;
+  const gen = sessionGeneration;
+  mySessionsData = { loading: true };
+  if (drawerState?.mode === "account") renderDrawer();
+  try {
+    const data = await api("/api/v1/me/sessions");
+    if (gen !== sessionGeneration) return;
+    mySessionsData = { sessions: data.sessions ?? [], loading: false };
+    if (drawerState?.mode === "account") renderDrawer();
+  } catch (err) {
+    if (err.name !== "AbortError" && gen === sessionGeneration) {
+      mySessionsData = { error: err.message, loading: false };
+      if (drawerState?.mode === "account") renderDrawer();
+    }
+  }
+}
+
+function renderProjectsDrawer(body) {
+  $("drawer-title").textContent = "项目与邀请";
+  if (myInvitations.length) {
+    const invSec = el("section", "drawer-section");
+    invSec.append(el("h3", "", `待处理邀请 (${myInvitations.length})`));
+    for (const inv of myInvitations) {
+      const card = el("div", "list-card");
+      card.append(el("strong", "", inv.project_title));
+      card.append(el("p", "small muted", `邀请人：${inv.invited_by_display_name} (@${inv.invited_by_username}) · 仓库：${inv.project_repo || "未绑定"}`));
+      card.append(el("p", "small muted", "接受后你将可读取该项目的历史摘要、共享发现与用户反馈。"));
+      const actions = el("div", "list-card-actions");
+      const acceptBtn = el("button", "primary compact-btn", "接受加入");
+      acceptBtn.addEventListener("click", async () => {
+        acceptBtn.disabled = true;
+        try {
+          await api(`/api/v1/me/invitations/${encodeURIComponent(inv.id)}/accept`, {});
+          await selectProject(inv.project_id);
+          message(`已加入项目「${inv.project_title}」`);
+        } catch (err) {
+          message(err.message, true);
+          acceptBtn.disabled = false;
+        }
+      });
+      const declineBtn = el("button", "secondary compact-btn", "拒绝");
+      declineBtn.addEventListener("click", async () => {
+        declineBtn.disabled = true;
+        try {
+          await api(`/api/v1/me/invitations/${encodeURIComponent(inv.id)}/decline`, {});
+          await loadAccountsOverview();
+          renderCanvas(true);
+          message("已拒绝邀请");
+        } catch (err) {
+          message(err.message, true);
+          declineBtn.disabled = false;
+        }
+      });
+      actions.append(acceptBtn, declineBtn);
+      card.append(actions);
+      invSec.append(card);
+    }
+    body.append(invSec);
+  }
+
+  const renderGroup = (heading, list, emptyText) => {
+    const sec = el("section", "drawer-section");
+    sec.append(el("h3", "", `${heading} (${list.length})`));
+    if (!list.length) {
+      sec.append(el("p", "small muted", emptyText));
+    }
+    for (const p of list) {
+      const card = el("div", `list-card${p.id === selectedProject ? " selected" : ""}`);
+      const head = el("div", "list-card-head");
+      head.append(el("strong", "", p.title));
+      head.append(el("span", `badge ${p.state === "active" ? "ok" : ""}`, p.state === "active" ? "进行中" : "已归档"));
+      card.append(head);
+      card.append(el("p", "small muted", `仓库：${p.repo_normalized || "未绑定"} · 成员 ${p.member_count} 人`));
+      if (p.description) card.append(el("p", "small", p.description));
+      const actions = el("div", "list-card-actions");
+      const openBtn = el("button", p.id === selectedProject ? "secondary compact-btn" : "primary compact-btn", p.id === selectedProject ? "当前画板" : "切换画板");
+      openBtn.disabled = p.id === selectedProject;
+      openBtn.addEventListener("click", () => {
+        closeDrawer();
+        void selectProject(p.id);
+      });
+      actions.append(openBtn);
+      if (p.role === "owner") {
+        const editBtn = el("button", "secondary compact-btn", "设置/绑仓");
+        editBtn.addEventListener("click", () => openProjectDialog(p));
+        actions.append(editBtn);
+      }
+      card.append(actions);
+      sec.append(card);
+    }
+    body.append(sec);
+  };
+
+  renderGroup("我的项目", myProjects.owned, "还没有自己创建的项目，点击上方「＋ 新建项目」开始。");
+  renderGroup("加入的项目", myProjects.joined, "暂未加入同伴的项目。");
+}
+
+function renderMembersDrawer(body) {
+  $("drawer-title").textContent = "项目成员与协作";
+  const meta = activeProjectMeta();
+  if (!meta) {
+    body.append(el("p", "small muted", "请先选择一个项目。"));
+    return;
+  }
+  if (!projectMembersData || projectMembersData.loading || projectMembersData.projectId !== meta.id) {
+    body.append(el("p", "small muted", "正在加载成员列表…"));
+    return;
+  }
+  if (projectMembersData.error) {
+    body.append(el("p", "small", `加载失败：${projectMembersData.error}`));
+    return;
+  }
+
+  // Pending ownership transfer acceptance banner
+  if (projectMembersData.pending_transfer_to_user_id === currentUser?.id) {
+    const box = el("div", "notice-box warn");
+    box.append(el("strong", "", "待确认：项目所有者已向你发起所有权转让"));
+    box.append(el("p", "small", "接受后你将成为该项目的唯一所有者，原所有者降为普通成员。"));
+    const acceptBtn = el("button", "primary compact-btn", "确认接受所有权");
+    acceptBtn.addEventListener("click", async () => {
+      acceptBtn.disabled = true;
+      try {
+        await api(`/api/v1/projects/${encodeURIComponent(meta.id)}/transfer/accept`, {});
+        await refresh();
+        await loadProjectMembers(meta.id);
+        message("已成为项目所有者");
+      } catch (err) {
+        message(err.message, true);
+        acceptBtn.disabled = false;
+      }
+    });
+    box.append(acceptBtn);
+    body.append(box);
+  }
+
+  if (meta.role === "owner" && meta.state === "active") {
+    const invForm = el("form", "inline-form");
+    invForm.append(el("strong", "small", "邀请已注册成员加入此项目"));
+    const row = el("div", "inline-form-row");
+    const input = document.createElement("input");
+    input.type = "text";
+    input.required = true;
+    input.placeholder = "输入对方的准确用户名（如 bob）";
+    input.maxLength = 32;
+    const btn = el("button", "primary compact-btn", "发送邀请");
+    row.append(input, btn);
+    invForm.append(row);
+    invForm.append(el("p", "small muted", "新成员接受后可以查看本项目的协作摘要、发现与历史反馈。"));
+    invForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      btn.disabled = true;
+      try {
+        await api(`/api/v1/projects/${encodeURIComponent(meta.id)}/invitations`, { username: input.value.trim() });
+        input.value = "";
+        await loadProjectMembers(meta.id);
+        message("邀请已发送，等待对方登录接受");
+      } catch (err) {
+        message(err.message, true);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+    body.append(invForm);
+  }
+
+  const sec = el("section", "drawer-section");
+  sec.append(el("h3", "", `当前成员 (${projectMembersData.members.length})`));
+  for (const m of projectMembersData.members) {
+    const card = el("div", "list-card");
+    const head = el("div", "list-card-head");
+    head.append(el("strong", "", `${m.display_name} (@${m.username})`));
+    head.append(el("span", `badge ${m.role === "owner" ? "ok" : ""}`, m.role === "owner" ? "所有者" : "成员"));
+    card.append(head);
+    const actions = el("div", "list-card-actions");
+    if (meta.role === "owner" && m.role !== "owner") {
+      const rmBtn = el("button", "danger-btn compact-btn", "移除成员");
+      rmBtn.addEventListener("click", async () => {
+        if (!confirm(`确定移除 @${m.username}？移除后其本项目 Agent 凭据和租约将立即失效。`)) return;
+        rmBtn.disabled = true;
+        try {
+          await api(`/api/v1/projects/${encodeURIComponent(meta.id)}/members/${encodeURIComponent(m.membership_id)}`, undefined, "DELETE");
+          await loadProjectMembers(meta.id);
+          await refresh();
+          message(`已移除 @${m.username} 并吊销其项目凭据`);
+        } catch (err) {
+          message(err.message, true);
+          rmBtn.disabled = false;
+        }
+      });
+      const trBtn = el("button", "secondary compact-btn", "转让所有权");
+      trBtn.addEventListener("click", async () => {
+        const pw = prompt(`将项目所有权转让给 @${m.username}，请输入你的当前密码确认：`);
+        if (!pw) return;
+        trBtn.disabled = true;
+        try {
+          await api(`/api/v1/projects/${encodeURIComponent(meta.id)}/transfer`, { target_user_id: m.user_id, password: pw });
+          await loadProjectMembers(meta.id);
+          message(`已向 @${m.username} 发起所有权转让，等待对方确认接受`);
+        } catch (err) {
+          message(err.message, true);
+          trBtn.disabled = false;
+        }
+      });
+      actions.append(trBtn, rmBtn);
+    }
+    if (m.user_id === currentUser?.id && m.role !== "owner") {
+      const leaveBtn = el("button", "danger-btn compact-btn", "退出项目");
+      leaveBtn.addEventListener("click", async () => {
+        if (!confirm(`确定退出项目「${meta.title}」？你在本项目的 Agent 凭据将立即失效。`)) return;
+        leaveBtn.disabled = true;
+        try {
+          await api(`/api/v1/projects/${encodeURIComponent(meta.id)}/leave`, {});
+          selectedProject = "";
+          setProjectHash("");
+          closeDrawer();
+          await refresh();
+          message(`已退出项目「${meta.title}」`);
+        } catch (err) {
+          message(err.message, true);
+          leaveBtn.disabled = false;
+        }
+      });
+      actions.append(leaveBtn);
+    }
+    if (actions.childElementCount) card.append(actions);
+    sec.append(card);
+  }
+  body.append(sec);
+
+  if (meta.role === "owner" && projectMembersData.invitations?.length) {
+    const pSec = el("section", "drawer-section");
+    pSec.append(el("h3", "", `待对方接受的邀请 (${projectMembersData.invitations.length})`));
+    for (const inv of projectMembersData.invitations) {
+      const card = el("div", "list-card");
+      card.append(el("strong", "", `${inv.invitee_display_name} (@${inv.invitee_username})`));
+      card.append(el("p", "small muted", `过期时间：${new Date(inv.expires_at).toLocaleString("zh-CN")}`));
+      const revBtn = el("button", "secondary compact-btn", "撤回邀请");
+      revBtn.addEventListener("click", async () => {
+        revBtn.disabled = true;
+        try {
+          await api(`/api/v1/projects/${encodeURIComponent(meta.id)}/invitations/${encodeURIComponent(inv.id)}`, undefined, "DELETE");
+          await loadProjectMembers(meta.id);
+          message("已撤回邀请");
+        } catch (err) {
+          message(err.message, true);
+          revBtn.disabled = false;
+        }
+      });
+      card.append(revBtn);
+      pSec.append(card);
+    }
+    body.append(pSec);
+  }
+}
+
+function renderAccountsOnboardingDrawer(body) {
+  $("drawer-title").textContent = "接入编程 Agent";
+  const meta = activeProjectMeta();
+  if (!meta) {
+    body.append(el("p", "small muted", "请先创建或选择一个项目。"));
+    return;
+  }
+
+  const mcpUrl = `${location.origin}/mcp`;
+  const infoSec = el("section", "drawer-section");
+  infoSec.append(el("h3", "", "项目与 MCP 地址"));
+  const urlBox = el("div", "copy-box");
+  urlBox.append(el("code", "", mcpUrl));
+  const copyUrl = el("button", "secondary compact-btn", "复制");
+  copyUrl.addEventListener("click", () => copyText(mcpUrl, "已复制 MCP 地址"));
+  urlBox.append(copyUrl);
+  infoSec.append(urlBox);
+  infoSec.append(el("p", "small muted", `项目 ID：${meta.id}`));
+  infoSec.append(el("p", "small muted", `绑定仓库：${meta.repo_normalized || "尚未绑定"}`));
+  infoSec.append(el("p", "small muted", "共享范围：仅共享工作摘要、文件路径范围、发现、失败原因与验证证据；默认不上传原始聊天、源码全文或凭据。"));
+  body.append(infoSec);
+
+  if (!meta.repo_normalized) {
+    const warn = el("div", "notice-box warn");
+    warn.append(el("strong", "", "尚未绑定仓库"));
+    warn.append(el("p", "small", meta.role === "owner" ? "绑定 Git 仓库地址后即可签发个人 Agent 凭据。" : "请等待项目所有者绑定 Git 仓库后再签发凭据。"));
+    if (meta.role === "owner") {
+      const bindBtn = el("button", "primary compact-btn", "立即绑定仓库");
+      bindBtn.addEventListener("click", () => openProjectDialog(meta));
+      warn.append(bindBtn);
+    }
+    body.append(warn);
+    return;
+  }
+
+  if (issuedTokenBanner && issuedTokenBanner.projectId === meta.id) {
+    const reveal = el("div", "token-reveal");
+    reveal.append(el("h4", "", `新凭据已签发（${issuedTokenBanner.label}）— 仅显示这一次！`));
+    reveal.append(el("code", "", issuedTokenBanner.token));
+    const setupCmd = `export PREFLIGHT_AGENT_TOKEN=${JSON.stringify(issuedTokenBanner.token)}\nnpm run client:setup -- --cwd /path/to/your-repo --server ${mcpUrl} --force`;
+    const row = el("div", "list-card-actions");
+    const copyTok = el("button", "primary compact-btn", "复制令牌");
+    copyTok.addEventListener("click", () => copyText(issuedTokenBanner.token, "已复制 Agent 令牌"));
+    const copyCmd = el("button", "secondary compact-btn", "复制配对命令");
+    copyCmd.addEventListener("click", () => copyText(setupCmd, "已复制配对命令"));
+    const dismiss = el("button", "ghost compact-btn", "我已保存，关闭提示");
+    dismiss.addEventListener("click", () => {
+      issuedTokenBanner = null;
+      renderDrawer();
+    });
+    row.append(copyTok, copyCmd, dismiss);
+    reveal.append(row);
+    body.append(reveal);
+  }
+
+  if (meta.state === "active") {
+    const form = el("form", "inline-form");
+    form.append(el("strong", "small", "为当前电脑 / 客户端签发新凭据"));
+    const labelInput = document.createElement("input");
+    labelInput.type = "text";
+    labelInput.required = true;
+    labelInput.maxLength = 80;
+    labelInput.placeholder = "客户端标签，例如：MacBook-Codex 或 Linux-Claude";
+    const row = el("div", "inline-form-row");
+    const daysSelect = document.createElement("select");
+    for (const [val, txt] of [["30", "30 天有效"], ["90", "90 天有效（建议）"], ["180", "180 天有效"]]) {
+      daysSelect.append(new Option(txt, val));
+    }
+    daysSelect.value = "90";
+    const issueBtn = el("button", "primary compact-btn", "签发凭据");
+    row.append(daysSelect, issueBtn);
+    form.append(labelInput, row);
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      issueBtn.disabled = true;
+      try {
+        const res = await api(`/api/v1/projects/${encodeURIComponent(meta.id)}/credentials`, {
+          label: labelInput.value.trim(),
+          expires_in_days: Number(daysSelect.value),
+        });
+        issuedTokenBanner = { projectId: meta.id, label: res.credential.label, token: res.token };
+        labelInput.value = "";
+        await loadProjectCredentials(meta.id);
+        renderDrawer();
+        message("已签发新 Agent 凭据，请立即保存明文令牌");
+      } catch (err) {
+        message(err.message, true);
+      } finally {
+        issueBtn.disabled = false;
+      }
+    });
+    body.append(form);
+  }
+
+  const credSec = el("section", "drawer-section");
+  const creds = projectCredentialsData?.projectId === meta.id ? (projectCredentialsData.credentials ?? []) : [];
+  credSec.append(el("h3", "", `${meta.role === "owner" ? "项目 Agent 凭据" : "我的 Agent 凭据"} (${creds.length})`));
+  if (projectCredentialsData?.loading) {
+    credSec.append(el("p", "small muted", "正在加载凭据列表…"));
+  } else if (!creds.length) {
+    credSec.append(el("p", "small muted", "暂无已签发凭据。支持为多个客户端分别签发凭据，轮换或撤销互不影响。"));
+  } else {
+    for (const c of creds) {
+      const card = el("div", "list-card");
+      const head = el("div", "list-card-head");
+      head.append(el("strong", "", `${c.label} (${c.public_id}…${c.token_last4})`));
+      head.append(el("span", `badge ${c.status === "active" ? "ok" : "bad"}`, c.status === "active" ? "有效" : c.status === "revoked" ? "已撤销" : "已过期"));
+      card.append(head);
+      card.append(el("p", "small muted", `持有人：${c.display_name} (@${c.username}) · 到期：${new Date(c.expires_at).toLocaleDateString("zh-CN")}${c.last_used_at ? ` · 最近使用：${new Date(c.last_used_at).toLocaleString("zh-CN")}` : " · 尚未使用"}`));
+      if (c.can_plan) card.append(el("span", "badge ok", "已授规划权限"));
+      if (c.status === "active") {
+        const actions = el("div", "list-card-actions");
+        if (meta.role === "owner") {
+          const planBtn = el("button", "secondary compact-btn", c.can_plan ? "收回规划权限" : "授予规划权限");
+          planBtn.addEventListener("click", async () => {
+            planBtn.disabled = true;
+            try {
+              await api(`/api/v1/projects/${encodeURIComponent(meta.id)}/credentials/${encodeURIComponent(c.id)}/planning`, { can_plan: !c.can_plan }, "PATCH");
+              await loadProjectCredentials(meta.id);
+              message(c.can_plan ? "已收回规划权限" : "已授予规划权限");
+            } catch (err) {
+              message(err.message, true);
+              planBtn.disabled = false;
+            }
+          });
+          actions.append(planBtn);
+        }
+        const revBtn = el("button", "danger-btn compact-btn", "撤销凭据");
+        revBtn.addEventListener("click", async () => {
+          if (!confirm(`确定撤销凭据「${c.label}」？该客户端会立即失活并释放当前租约。`)) return;
+          revBtn.disabled = true;
+          try {
+            await api(`/api/v1/projects/${encodeURIComponent(meta.id)}/credentials/${encodeURIComponent(c.id)}`, undefined, "DELETE");
+            await loadProjectCredentials(meta.id);
+            message("凭据已立即撤销");
+          } catch (err) {
+            message(err.message, true);
+            revBtn.disabled = false;
+          }
+        });
+        actions.append(revBtn);
+        card.append(actions);
+      }
+      credSec.append(card);
+    }
+  }
+  body.append(credSec);
+}
+
+function renderAccountDrawer(body) {
+  $("drawer-title").textContent = "账号与安全";
+  if (!currentUser) return;
+
+  const profileForm = el("form", "inline-form");
+  profileForm.append(el("strong", "small", `个人资料（用户名：@${currentUser.username}，固定不可更改）`));
+  const nameInput = document.createElement("input");
+  nameInput.id = "account-display-name";
+  nameInput.type = "text";
+  nameInput.required = true;
+  nameInput.maxLength = 80;
+  nameInput.value = currentUser.display_name;
+  const saveProfile = el("button", "primary compact-btn", "保存展示名");
+  profileForm.append(nameInput, saveProfile);
+  profileForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    saveProfile.disabled = true;
+    try {
+      const res = await api("/api/v1/me", { display_name: nameInput.value.trim() }, "PATCH");
+      currentUser = res.user;
+      renderTopbar();
+      message("展示名已更新");
+    } catch (err) {
+      message(err.message, true);
+    } finally {
+      saveProfile.disabled = false;
+    }
+  });
+  body.append(profileForm);
+
+  const pwForm = el("form", "inline-form");
+  pwForm.append(el("strong", "small", "修改密码（会自动注销其他设备会话）"));
+  const curPw = document.createElement("input");
+  curPw.type = "password";
+  curPw.required = true;
+  curPw.autocomplete = "current-password";
+  curPw.placeholder = "当前密码";
+  const newPw = document.createElement("input");
+  newPw.type = "password";
+  newPw.required = true;
+  newPw.minLength = 10;
+  newPw.autocomplete = "new-password";
+  newPw.placeholder = "新密码（至少 10 位）";
+  const savePw = el("button", "primary compact-btn", "更新密码");
+  pwForm.append(curPw, newPw, savePw);
+  pwForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    savePw.disabled = true;
+    try {
+      await api("/api/v1/me/password", { current_password: curPw.value, new_password: newPw.value });
+      curPw.value = "";
+      newPw.value = "";
+      await loadMySessions();
+      message("密码已修改，其他浏览器会话已注销");
+    } catch (err) {
+      message(err.message, true);
+    } finally {
+      savePw.disabled = false;
+    }
+  });
+  body.append(pwForm);
+
+  const sessSec = el("section", "drawer-section");
+  const sessions = mySessionsData?.sessions ?? [];
+  sessSec.append(el("h3", "", `已登录设备会话 (${sessions.length})`));
+  if (mySessionsData?.loading) {
+    sessSec.append(el("p", "small muted", "正在加载会话列表…"));
+  } else {
+    if (sessions.length > 1) {
+      const revokeAll = el("button", "secondary compact-btn", "注销其他所有设备");
+      revokeAll.style.marginBottom = "8px";
+      revokeAll.addEventListener("click", async () => {
+        revokeAll.disabled = true;
+        try {
+          await api("/api/v1/me/sessions/revoke-others", {});
+          await loadMySessions();
+          message("已注销其他设备会话");
+        } catch (err) {
+          message(err.message, true);
+          revokeAll.disabled = false;
+        }
+      });
+      sessSec.append(revokeAll);
+    }
+    for (const s of sessions) {
+      const card = el("div", "list-card");
+      const head = el("div", "list-card-head");
+      head.append(el("strong", "small", s.current ? "当前浏览器会话" : `会话 ${s.id.slice(0, 8)}`));
+      if (s.current) head.append(el("span", "badge ok", "当前"));
+      card.append(head);
+      card.append(el("p", "small muted", `最近活动：${new Date(s.last_active_at).toLocaleString("zh-CN")}`));
+      if (!s.current) {
+        const btn = el("button", "danger-btn compact-btn", "注销此会话");
+        btn.addEventListener("click", async () => {
+          btn.disabled = true;
+          try {
+            await api(`/api/v1/me/sessions/${encodeURIComponent(s.id)}`, undefined, "DELETE");
+            await loadMySessions();
+            message("已注销该会话");
+          } catch (err) {
+            message(err.message, true);
+            btn.disabled = false;
+          }
+        });
+        card.append(btn);
+      }
+      sessSec.append(card);
+    }
+  }
+  body.append(sessSec);
+}
+
 function renderDrawer() {
   const drawer = $("drawer");
   const layout = document.querySelector(".stage-layout");
-  if (!drawerState || !project) {
+  const canOpenWithoutProject = authMode === "accounts" && ["projects", "account"].includes(drawerState?.mode);
+  if (!drawerState || (!project && !canOpenWithoutProject)) {
     drawer.hidden = true;
     layout?.classList.remove("drawer-open");
     return;
@@ -808,7 +1555,23 @@ function renderDrawer() {
   const body = $("drawer-body");
   body.replaceChildren();
 
+  if (authMode === "accounts" && drawerState.mode === "projects") {
+    renderProjectsDrawer(body);
+    return;
+  }
+  if (authMode === "accounts" && drawerState.mode === "members") {
+    renderMembersDrawer(body);
+    return;
+  }
+  if (authMode === "accounts" && drawerState.mode === "account") {
+    renderAccountDrawer(body);
+    return;
+  }
   if (drawerState.mode === "onboarding") {
+    if (authMode === "accounts") {
+      renderAccountsOnboardingDrawer(body);
+      return;
+    }
     $("drawer-title").textContent = "MCP 接入信息";
     const sec = el("section", "drawer-section");
     sec.append(el("h3", "", "共享服务地址"));
@@ -1244,7 +2007,9 @@ async function refreshFindings() {
 }
 
 async function selectProject(id) {
+  abortInflight();
   selectedProject = id;
+  setProjectHash(id);
   lastAtlasEtag = "";
   findingRequest++;
   findingChange = "all";
@@ -1255,6 +2020,9 @@ async function selectProject(id) {
   searchHighlightIds = new Set();
   if ($("canvas-search")) $("canvas-search").value = "";
   changeFindings = null;
+  projectMembersData = null;
+  projectCredentialsData = null;
+  if (issuedTokenBanner && issuedTokenBanner.projectId !== id) issuedTokenBanner = null;
   fittedOnce = false;
   movedByUser = false;
   if (drawerState?.mode === "node") drawerState = null;
@@ -1265,19 +2033,158 @@ async function selectProject(id) {
 async function fetchAtlasConditional(url, ifNoneMatch) {
   const generation = sessionGeneration;
   const headers = ifNoneMatch ? { "If-None-Match": ifNoneMatch } : {};
-  const response = await fetch(url, { credentials: "same-origin", headers });
+  const response = await fetch(url, { credentials: "same-origin", headers, signal: activeAbortController?.signal });
   if (response.status === 304) {
     if (generation !== sessionGeneration) throw new Error("登录状态已更新");
     return { notModified: true, etag: response.headers.get("etag") ?? ifNoneMatch };
   }
-  const payload = await response.json();
+  const text = await response.text();
+  const payload = text ? JSON.parse(text) : {};
   if (generation !== sessionGeneration) throw new Error("登录状态已更新");
   if (response.status === 401) clearSession();
-  if (!response.ok) throw new Error(payload.error?.message ?? "暂时无法连接，请稍后重试");
+  if (!response.ok) {
+    const err = new Error(payload.error?.message ?? "暂时无法连接，请稍后重试");
+    err.status = response.status;
+    err.code = payload.error?.code;
+    throw err;
+  }
   return { notModified: false, data: payload.data, etag: response.headers.get("etag") ?? "" };
 }
 
+async function refreshAccounts(silent = false) {
+  if (silent && (loading || document.activeElement?.closest("form") || $("manage-dialog").open)) return;
+  const request = ++refreshRequest;
+  const gen = sessionGeneration;
+  const filter = findingRequest;
+  loading = true;
+  if (!silent) {
+    abortInflight();
+    activeAbortController = new AbortController();
+  }
+  try {
+    if (!currentUser || !silent) {
+      const [meRes, projRes, invRes] = await Promise.all([
+        api("/api/v1/me"),
+        api("/api/v1/projects"),
+        api("/api/v1/me/invitations"),
+      ]);
+      if (request !== refreshRequest || gen !== sessionGeneration) return;
+      currentUser = meRes.user;
+      csrfToken = meRes.csrf_token;
+      myProjects = projRes;
+      myInvitations = invRes.invitations ?? [];
+    } else {
+      const [projRes, invRes] = await Promise.all([
+        api("/api/v1/projects"),
+        api("/api/v1/me/invitations"),
+      ]);
+      if (request !== refreshRequest || gen !== sessionGeneration) return;
+      myProjects = projRes;
+      myInvitations = invRes.invitations ?? [];
+    }
+
+    // Resolve selected project (deep-link hash or fallback to first accessible project)
+    const hashId = readProjectHash();
+    const accessibleIds = new Set(myProjects.projects.map((p) => p.id));
+    if (selectedProject && !accessibleIds.has(selectedProject)) {
+      selectedProject = "";
+      lastAtlasEtag = "";
+      project = null;
+      findingData = null;
+      changeFindings = null;
+      setProjectHash("");
+      message("当前账号无权访问原项目，已回到你的可用项目列表。");
+    }
+    if (!selectedProject && hashId) {
+      if (accessibleIds.has(hashId)) {
+        selectedProject = hashId;
+      } else {
+        setProjectHash("");
+        message("链接指向的项目不存在或无权访问，已为你展示当前可用项目。");
+      }
+    }
+    if (!selectedProject && myProjects.projects.length) {
+      const preferred = myProjects.projects.find((p) => p.state === "active") ?? myProjects.projects[0];
+      selectedProject = preferred.id;
+      setProjectHash(selectedProject);
+    }
+
+    if (!selectedProject) {
+      project = null;
+      findingData = { findings: [] };
+      changeFindings = null;
+      $("workspace").hidden = false;
+      $("login-screen").hidden = true;
+      document.querySelector(".stage-layout").hidden = false;
+      $("connection").textContent = "已连接";
+      $("connection-dot").className = "dot online";
+      renderAll();
+      return;
+    }
+
+    const atlasUrl = `/api/v1/atlas?project_id=${encodeURIComponent(selectedProject)}`;
+    const scope = { scope: "project", project_id: selectedProject };
+    const useEtag = silent && lastAtlasEtag && project && !findingData?.error ? lastAtlasEtag : "";
+    let atlasResult;
+    let findings;
+    let filtered;
+    if (useEtag) {
+      atlasResult = await fetchAtlasConditional(atlasUrl, useEtag);
+      if (request !== refreshRequest || gen !== sessionGeneration) return;
+      if (atlasResult.notModified) {
+        lastAtlasEtag = atlasResult.etag;
+        $("connection").textContent = "已连接";
+        $("connection-dot").className = "dot online";
+        renderTopbar();
+        return;
+      }
+      [findings, filtered] = await Promise.all([
+        fetchFindingsData(scope),
+        findingChange === "all" ? null : fetchFindingsData({ scope: "change", change_id: findingChange }),
+      ]);
+    } else {
+      [atlasResult, findings, filtered] = await Promise.all([
+        fetchAtlasConditional(atlasUrl, ""),
+        fetchFindingsData(scope),
+        findingChange === "all" ? null : fetchFindingsData({ scope: "change", change_id: findingChange }),
+      ]);
+    }
+    if (request !== refreshRequest || gen !== sessionGeneration) return;
+    lastAtlasEtag = atlasResult.etag;
+    project = atlasResult.data;
+    findingData = findings;
+    if (filter === findingRequest) {
+      findingRequest++;
+      changeFindings = filtered;
+    }
+    $("workspace").hidden = false;
+    $("login-screen").hidden = true;
+    document.querySelector(".stage-layout").hidden = false;
+    $("connection").textContent = findings.error ? "知识读取失败" : "已连接";
+    $("connection-dot").className = findings.error ? "dot offline" : "dot online";
+    renderAll();
+  } catch (error) {
+    if (error.name === "AbortError" || request !== refreshRequest || gen !== sessionGeneration) return;
+    if (error.status === 404 && selectedProject) {
+      selectedProject = "";
+      lastAtlasEtag = "";
+      project = null;
+      setProjectHash("");
+      loading = false;
+      await refreshAccounts(false);
+      return;
+    }
+    if (error.status === 401) return;
+    $("connection").textContent = "未连接";
+    $("connection-dot").className = "dot offline";
+    if (!silent) message(error.message, true);
+  } finally {
+    if (request === refreshRequest) loading = false;
+  }
+}
+
 async function refresh(silent = false) {
+  if (authMode === "accounts") return refreshAccounts(silent);
   if (silent && (loading || document.activeElement?.closest("form") || $("manage-dialog").open)) return;
   const request = ++refreshRequest;
   const filter = findingRequest;
@@ -1347,20 +2254,40 @@ function openProjectDialog(item) {
   form.reset();
   delete form.dataset.fingerprint;
   delete form.dataset.requestId;
-  $("manage-heading").textContent = item ? "编辑项目" : "新建项目";
-  $("manage-fields").innerHTML = `
-    <label for="manage-title">项目名称</label>
-    <input id="manage-title" name="title" type="text" required maxlength="200" value="${escape(item?.title ?? "")}" placeholder="例如：核心服务重构" />
-    <label for="manage-description">项目简介（可选）</label>
-    <textarea id="manage-description" name="description" maxlength="2000" placeholder="说明协作范围">${escape(item?.description ?? "")}</textarea>
-    <label for="manage-state">状态</label>
-    <select id="manage-state" name="state">
-      <option value="active">启用</option>
-      <option value="archived">归档</option>
-    </select>
-    <p class="small muted">当前凭据绑定仓库：${escape(project.repo)}。</p>
-  `;
-  if (item?.state) $("manage-state").value = item.state;
+  $("manage-heading").textContent = item ? "编辑项目" : "新建私有项目";
+  if (authMode === "accounts") {
+    $("manage-fields").innerHTML = `
+      <label for="manage-title">项目名称</label>
+      <input id="manage-title" name="title" type="text" required maxlength="200" value="${escape(item?.title ?? "")}" placeholder="例如：核心服务重构" />
+      <label for="manage-description">项目简介（可选）</label>
+      <textarea id="manage-description" name="description" maxlength="2000" placeholder="说明协作范围">${escape(item?.description ?? "")}</textarea>
+      <label for="manage-repo">绑定 Git 仓库（可选，绑定后才可签发 Agent 凭据）</label>
+      <input id="manage-repo" name="repo" type="text" maxlength="300" value="${escape(item?.repo_normalized ?? "")}" placeholder="例如：github.com/org/repo 或 https://github.com/org/repo.git" />
+      ${item ? `
+        <label for="manage-state">状态</label>
+        <select id="manage-state" name="state">
+          <option value="active">启用</option>
+          <option value="archived">归档</option>
+        </select>
+      ` : ""}
+      <p class="small muted">不同项目可绑定同一个 Git 仓库且完全隔离。已有协作历史的项目不支持直接换仓。</p>
+    `;
+    if (item?.state && $("manage-state")) $("manage-state").value = item.state;
+  } else {
+    $("manage-fields").innerHTML = `
+      <label for="manage-title">项目名称</label>
+      <input id="manage-title" name="title" type="text" required maxlength="200" value="${escape(item?.title ?? "")}" placeholder="例如：核心服务重构" />
+      <label for="manage-description">项目简介（可选）</label>
+      <textarea id="manage-description" name="description" maxlength="2000" placeholder="说明协作范围">${escape(item?.description ?? "")}</textarea>
+      <label for="manage-state">状态</label>
+      <select id="manage-state" name="state">
+        <option value="active">启用</option>
+        <option value="archived">归档</option>
+      </select>
+      <p class="small muted">当前凭据绑定仓库：${escape(project.repo)}。</p>
+    `;
+    if (item?.state) $("manage-state").value = item.state;
+  }
   $("manage-dialog").showModal();
 }
 
@@ -1521,9 +2448,12 @@ $("drawer-close").addEventListener("click", () => closeDrawer());
 $("refresh").addEventListener("click", () => refresh());
 $("project-select").addEventListener("change", (e) => selectProject(e.target.value));
 $("new-project").addEventListener("click", () => openProjectDialog());
-$("edit-project").addEventListener("click", () =>
-  openProjectDialog(project.projects.find((p) => p.id === selectedProject)),
-);
+$("edit-project").addEventListener("click", () => {
+  const target = authMode === "accounts"
+    ? activeProjectMeta()
+    : project?.projects?.find((p) => p.id === selectedProject);
+  if (target) openProjectDialog(target);
+});
 $("close-manage").addEventListener("click", () => $("manage-dialog").close());
 $("canvas-search").addEventListener("input", (e) => {
   canvasSearchQuery = e.target.value;
@@ -1562,6 +2492,22 @@ document.querySelectorAll("[data-drawer]").forEach((btn) =>
   btn.addEventListener("click", () => openDrawer({ mode: btn.dataset.drawer })),
 );
 
+// Accounts-mode auth tab switching
+function switchAuthTab(tab) {
+  document.querySelectorAll("[data-auth-tab]").forEach((btn) => {
+    const active = btn.dataset.authTab === tab;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-selected", active ? "true" : "false");
+  });
+  $("account-login-form").hidden = tab !== "login";
+  $("account-register-form").hidden = tab !== "register";
+  $("account-reset-form").hidden = tab !== "reset";
+}
+
+document.querySelectorAll("[data-auth-tab]").forEach((btn) =>
+  btn.addEventListener("click", () => switchAuthTab(btn.dataset.authTab)),
+);
+
 $("login-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   const button = event.currentTarget.querySelector("button");
@@ -1581,11 +2527,84 @@ $("login-form").addEventListener("submit", async (event) => {
   }
 });
 
+$("account-login-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const button = event.currentTarget.querySelector("button");
+  button.disabled = true;
+  try {
+    const res = await api("/auth/login", {
+      username: $("login-username").value.trim(),
+      password: $("login-password").value,
+    });
+    sessionGeneration++;
+    currentUser = res.user;
+    csrfToken = res.csrf_token;
+    $("login-password").value = "";
+    $("message").hidden = true;
+    fittedOnce = false;
+    movedByUser = false;
+    await refresh();
+  } catch (error) {
+    message(error.message, true);
+  } finally {
+    button.disabled = false;
+  }
+});
+
+$("account-register-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const button = event.currentTarget.querySelector("button");
+  button.disabled = true;
+  try {
+    const res = await api("/auth/register", {
+      ticket: $("reg-ticket").value.trim(),
+      username: $("reg-username").value.trim(),
+      display_name: $("reg-display-name").value.trim(),
+      password: $("reg-password").value,
+    });
+    sessionGeneration++;
+    currentUser = res.user;
+    csrfToken = res.csrf_token;
+    $("reg-ticket").value = "";
+    $("reg-password").value = "";
+    $("message").hidden = true;
+    fittedOnce = false;
+    movedByUser = false;
+    await refresh();
+    message("账号创建成功，欢迎使用 Preflight！");
+  } catch (error) {
+    message(error.message, true);
+  } finally {
+    button.disabled = false;
+  }
+});
+
+$("account-reset-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const button = event.currentTarget.querySelector("button");
+  button.disabled = true;
+  try {
+    await api("/auth/reset", {
+      ticket: $("reset-ticket").value.trim(),
+      new_password: $("reset-password").value,
+    });
+    $("reset-ticket").value = "";
+    $("reset-password").value = "";
+    switchAuthTab("login");
+    message("密码已重置，旧会话和凭据已全部失效，请使用新密码登录。");
+  } catch (error) {
+    message(error.message, true);
+  } finally {
+    button.disabled = false;
+  }
+});
+
 $("logout").addEventListener("click", async () => {
   try {
     await api("/auth/logout", {});
     clearSession();
   } catch (error) {
+    clearSession();
     message(error.message, true);
   }
 });
@@ -1595,20 +2614,68 @@ $("manage-form").addEventListener("submit", async (e) => {
   const form = e.currentTarget;
   const button = form.querySelector(".primary");
   const data = new FormData(form);
-  const input = {
-    operation: managing ? "update" : "create",
-    title: data.get("title"),
-    description: data.get("description"),
-    state: data.get("state"),
-    ...(managing ? { project_id: managing.id, expected_version: managing.version } : {}),
-  };
-  const fingerprint = JSON.stringify(input);
-  if (form.dataset.fingerprint !== fingerprint || !form.dataset.requestId) {
-    form.dataset.requestId = newRequestId();
-    form.dataset.fingerprint = fingerprint;
-  }
   button.disabled = true;
   try {
+    if (authMode === "accounts") {
+      const title = String(data.get("title") ?? "").trim();
+      const description = String(data.get("description") ?? "").trim();
+      const repoRaw = String(data.get("repo") ?? "").trim();
+      if (!managing) {
+        const created = await api("/api/v1/projects", {
+          title,
+          description,
+          ...(repoRaw ? { repo: repoRaw } : {}),
+        });
+        $("manage-dialog").close();
+        fittedOnce = false;
+        movedByUser = false;
+        await selectProject(created.project.id);
+        message(repoRaw ? "私有项目已创建并绑定仓库，可前往「接入」签发 Agent 凭据。" : "私有项目已创建，请先绑定 Git 仓库再签发 Agent 凭据。");
+      } else {
+        let currentVersion = managing.version;
+        if (title !== managing.title || description !== (managing.description ?? "")) {
+          const updated = await api(
+            `/api/v1/projects/${encodeURIComponent(managing.id)}`,
+            { title, description, expected_version: currentVersion },
+            "PATCH",
+          );
+          currentVersion = updated.project.version;
+        }
+        if (repoRaw && repoRaw !== (managing.repo_normalized ?? "")) {
+          const bound = await api(`/api/v1/projects/${encodeURIComponent(managing.id)}/repository`, {
+            repo: repoRaw,
+            expected_version: currentVersion,
+          });
+          currentVersion = bound.project.version;
+        }
+        const nextState = String(data.get("state") ?? managing.state);
+        if (nextState !== managing.state) {
+          await api(`/api/v1/projects/${encodeURIComponent(managing.id)}/archive`, {
+            state: nextState,
+            expected_version: currentVersion,
+          });
+        }
+        $("manage-dialog").close();
+        fittedOnce = false;
+        movedByUser = false;
+        await refresh();
+        message("项目设置已更新。");
+      }
+      return;
+    }
+
+    const input = {
+      operation: managing ? "update" : "create",
+      title: data.get("title"),
+      description: data.get("description"),
+      state: data.get("state"),
+      ...(managing ? { project_id: managing.id, expected_version: managing.version } : {}),
+    };
+    const fingerprint = JSON.stringify(input);
+    if (form.dataset.fingerprint !== fingerprint || !form.dataset.requestId) {
+      form.dataset.requestId = newRequestId();
+      form.dataset.fingerprint = fingerprint;
+    }
     const saved = await api("/api/v1/tools/preflight_manage_project", { ...input, request_id: form.dataset.requestId });
     $("manage-dialog").close();
     fittedOnce = false;
@@ -1623,7 +2690,19 @@ $("manage-form").addEventListener("submit", async (e) => {
   }
 });
 
-void refresh(true);
+async function boot() {
+  try {
+    const res = await fetch("/auth/mode", { credentials: "same-origin" });
+    if (res.ok) {
+      const payload = await res.json();
+      if (payload?.data?.auth_mode === "accounts") authMode = "accounts";
+    }
+  } catch { /* fall back to local */ }
+  applyAuthModeUi();
+  await refresh(true);
+}
+
+void boot();
 setInterval(() => {
-  if (project && !document.hidden) void refresh(true);
+  if ((project || (authMode === "accounts" && currentUser)) && !document.hidden) void refresh(true);
 }, 10000);
