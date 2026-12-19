@@ -503,6 +503,7 @@ function closeDrawer() {
   renderTopbar();
   schedulePaint();
   $("drawer").hidden = true;
+  document.querySelector(".stage-layout")?.classList.remove("drawer-open");
 }
 
 async function copyText(text, successMsg) {
@@ -647,11 +648,14 @@ function buildDecisionCard(decision) {
 
 function renderDrawer() {
   const drawer = $("drawer");
+  const layout = document.querySelector(".stage-layout");
   if (!drawerState || !project) {
     drawer.hidden = true;
+    layout?.classList.remove("drawer-open");
     return;
   }
   drawer.hidden = false;
+  layout?.classList.add("drawer-open");
   const body = $("drawer-body");
   body.replaceChildren();
 
@@ -692,6 +696,7 @@ function renderDrawer() {
 
   if (drawerState.mode === "findings") {
     $("drawer-title").textContent = "共享知识与踩坑";
+    const sec = el("section", "drawer-section");
     const controls = el("div", "filter-row");
     const select = document.createElement("select");
     select.id = "findings-change";
@@ -722,7 +727,7 @@ function renderDrawer() {
       renderDrawer();
     });
     controls.append(select, btnAll, btnNeg);
-    body.append(controls);
+    sec.append(controls);
 
     const list = el("div", "");
     list.id = "findings";
@@ -748,7 +753,8 @@ function renderDrawer() {
         ),
       );
     }
-    body.append(list);
+    sec.append(list);
+    body.append(sec);
     return;
   }
 

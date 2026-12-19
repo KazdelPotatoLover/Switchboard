@@ -169,10 +169,24 @@ try {
   assert.match(workText, /双方已确认/);
   assert.equal(await page.locator('#drawer .overlap-file').count(), 1);
 
-  // Capture clean 2D Canvas desktop screenshots (with drawer closed and open).
+  // Verify Onboarding / Findings / Activity drawers align cleanly with .topbar-right edges.
+  for (const btnId of ['#btn-onboarding', '#btn-findings', '#btn-activity']) {
+    await page.locator(btnId).click();
+    await page.locator('#drawer').waitFor({ state: 'visible' });
+    const [topBox, drawerBox] = await Promise.all([
+      page.locator('.topbar-right').boundingBox(),
+      page.locator('#drawer').boundingBox(),
+    ]);
+    assert(topBox && drawerBox);
+    assert(Math.abs(topBox.x - drawerBox.x) <= 1, `${btnId} drawer left edge misaligned: ${topBox.x} vs ${drawerBox.x}`);
+    assert(Math.abs((topBox.x + topBox.width) - (drawerBox.x + drawerBox.width)) <= 1, `${btnId} drawer right edge misaligned`);
+  }
   await page.locator('#drawer-close').click();
   await mkdir('.preflight/screenshots', { recursive: true });
   await page.screenshot({ path: '.preflight/screenshots/canvas-desktop.png' });
+
+  await page.locator('#btn-findings').click();
+  await page.screenshot({ path: '.preflight/screenshots/canvas-findings-aligned.png' });
 
   await page.locator(`[data-node-id="work:${agyWork.change.id}"]`).dispatchEvent('click');
   await page.screenshot({ path: '.preflight/screenshots/canvas-inspector.png' });

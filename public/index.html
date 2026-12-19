@@ -45,19 +45,23 @@
           <button id="edit-project" class="secondary compact-btn" disabled>编辑</button>
         </div>
         <div class="topbar-right">
-          <button id="btn-onboarding" class="ghost compact-btn" data-drawer="onboarding">接入</button>
-          <button id="btn-findings" class="ghost compact-btn" data-drawer="findings">
-            知识 <span id="findings-badge" class="pill-count">0</span>
-          </button>
-          <button id="btn-activity" class="ghost compact-btn" data-drawer="activity">
-            动态 <span id="runtime-alert-dot" class="alert-dot" hidden></span>
-          </button>
-          <button id="refresh" class="secondary compact-btn">刷新</button>
-          <span class="conn-indicator" title="服务连接状态">
-            <span id="connection-dot" class="dot"></span>
-            <span id="connection" class="conn-text">已连接</span>
-          </span>
-          <button id="logout" class="ghost compact-btn">退出</button>
+          <div class="panel-tabs" role="group" aria-label="信息面板">
+            <button id="btn-onboarding" class="tab-btn" data-drawer="onboarding">接入</button>
+            <button id="btn-findings" class="tab-btn" data-drawer="findings">
+              知识 <span id="findings-badge" class="pill-count">0</span>
+            </button>
+            <button id="btn-activity" class="tab-btn" data-drawer="activity">
+              动态 <span id="runtime-alert-dot" class="alert-dot" hidden></span>
+            </button>
+          </div>
+          <div class="topbar-utils">
+            <button id="refresh" class="secondary compact-btn">刷新</button>
+            <span class="conn-indicator" title="服务连接状态">
+              <span id="connection-dot" class="dot"></span>
+              <span id="connection" class="conn-text">已连接</span>
+            </span>
+            <button id="logout" class="ghost compact-btn">退出</button>
+          </div>
         </div>
       </header>
 
