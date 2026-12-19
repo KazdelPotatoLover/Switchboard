@@ -72,9 +72,8 @@
             tabindex="0"
             aria-label="多 Agent 协作流程图画板（拖动平移，滚轮缩放，双击适配，方向键移动）"
           >
-            <div id="graph-canvas" class="canvas">
-              <svg id="flow-svg" xmlns="http://www.w3.org/2000/svg"></svg>
-            </div>
+            <canvas id="flow-canvas" class="flow-canvas"></canvas>
+            <div id="canvas-a11y" class="sr-only" aria-label="画板节点列表"></div>
             <div id="empty-canvas" class="empty-canvas" hidden></div>
           </div>
 

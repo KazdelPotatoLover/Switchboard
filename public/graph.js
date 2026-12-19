@@ -373,7 +373,7 @@ export function layoutCollaborationGraph({ nodes, edges }) {
   width += padX + 48;
   height += padY + 24;
 
-  // Compute smooth Bézier paths + midpoint label positions.
+  // Compute smooth Bézier paths + numeric control points + midpoint label positions.
   let sameColPairIdx = 0;
   const placedEdges = edges
     .map((e) => {
@@ -381,12 +381,10 @@ export function layoutCollaborationGraph({ nodes, edges }) {
       const b = pos.get(e.to);
       if (!a || !b) return null;
       if (a.col === b.col) {
-        // Same-column peer edge (e.g. overlap / collaborates / negotiating):
-        // connect cleanly between the upper bottom & lower top if adjacent, with horizontal offset per edge so labels never collide!
         const upper = a.y <= b.y ? a : b;
         const lower = a.y <= b.y ? b : a;
         const slot = sameColPairIdx++;
-        const xOff = (slot === 0 ? -52 : 52 + (slot - 1) * 44);
+        const xOff = slot === 0 ? -52 : 52 + (slot - 1) * 44;
         const x1 = upper.x + NODE_W / 2 + xOff;
         const y1 = upper.y + upper.height;
         const x2 = lower.x + NODE_W / 2 + xOff;
@@ -394,6 +392,7 @@ export function layoutCollaborationGraph({ nodes, edges }) {
         const midY = (y1 + y2) / 2;
         return {
           ...e,
+          x1, y1, c1x: x1, c1y: midY, c2x: x2, c2y: midY, x2, y2,
           path: `M${x1},${y1} C${x1},${midY} ${x2},${midY} ${x2},${y2}`,
           labelX: (x1 + x2) / 2,
           labelY: midY,
@@ -410,6 +409,7 @@ export function layoutCollaborationGraph({ nodes, edges }) {
       const labelShift = e.kind === 'feedback_use' ? 12 : -10;
       return {
         ...e,
+        x1, y1, c1x, c1y: y1, c2x, c2y: y2, x2, y2,
         path: `M${x1},${y1} C${c1x},${y1} ${c2x},${y2} ${x2},${y2}`,
         labelX: (x1 + x2) / 2,
         labelY: (y1 + y2) / 2 + labelShift,

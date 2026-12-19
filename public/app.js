@@ -1,12 +1,11 @@
 import {
-  TITLE_LINE_HEIGHT,
   buildCollaborationGraph,
   computeCollisions,
   isNegativeFinding,
   layoutCollaborationGraph,
 } from "/graph.js";
+import { hitTestNode, renderCanvasFrame } from "/canvas-renderer.js";
 
-const SVG_NS = "http://www.w3.org/2000/svg";
 const $ = (id) => document.getElementById(id);
 
 function newRequestId() {
@@ -149,12 +148,14 @@ let drag = null;
 let currentGraph = { placed: [], edges: [], width: 400, height: 260, nodeW: 280 };
 let nodeById = new Map();
 let lastGraphSignature = "";
-let transformRaf = 0;
+let paintRaf = 0;
 let lastZoomPct = "";
 let hoveredNodeId = null;
 let tipRaf = 0;
 let tipX = 0;
 let tipY = 0;
+let cachedWrapW = 0;
+let cachedWrapH = 0;
 
 function clampZ(z) {
   return Math.max(MIN_Z, Math.min(MAX_Z, z));
@@ -164,14 +165,6 @@ function el(tag, className, text) {
   const node = document.createElement(tag);
   if (className) node.className = className;
   if (text !== undefined && text !== null) node.textContent = String(text);
-  return node;
-}
-
-function svgEl(tag, attrs = {}) {
-  const node = document.createElementNS(SVG_NS, tag);
-  for (const [k, v] of Object.entries(attrs)) {
-    if (v !== undefined && v !== null) node.setAttribute(k, String(v));
-  }
   return node;
 }
 
@@ -240,10 +233,24 @@ async function api(path, body) {
   return payload.data;
 }
 
-function flushTransform() {
-  transformRaf = 0;
-  const canvas = $("graph-canvas");
-  canvas.style.transform = `translate3d(${tx}px, ${ty}px, 0) scale(${zoom})`;
+function paintNow() {
+  paintRaf = 0;
+  const wrapEl = $("graph-wrap");
+  const canvasEl = $("flow-canvas");
+  if (!wrapEl || !canvasEl) return;
+  const w = cachedWrapW || wrapEl.clientWidth;
+  const h = cachedWrapH || wrapEl.clientHeight;
+  renderCanvasFrame(canvasEl, {
+    graph: currentGraph,
+    tx,
+    ty,
+    zoom,
+    selectedId: drawerState?.mode === "node" ? drawerState.nodeId : null,
+    hoveredId: hoveredNodeId,
+    statusLabels,
+    viewW: w,
+    viewH: h,
+  });
   const pct = `${Math.round(zoom * 100)}%`;
   if (pct !== lastZoomPct) {
     lastZoomPct = pct;
@@ -251,16 +258,16 @@ function flushTransform() {
   }
 }
 
-function scheduleTransform() {
-  if (!transformRaf) transformRaf = requestAnimationFrame(flushTransform);
+function schedulePaint() {
+  if (!paintRaf) paintRaf = requestAnimationFrame(paintNow);
 }
 
-function applyTransformImmediate() {
-  if (transformRaf) {
-    cancelAnimationFrame(transformRaf);
-    transformRaf = 0;
+function paintImmediate() {
+  if (paintRaf) {
+    cancelAnimationFrame(paintRaf);
+    paintRaf = 0;
   }
-  flushTransform();
+  paintNow();
 }
 
 function graphSignature(atlas, findings) {
@@ -277,28 +284,25 @@ function graphSignature(atlas, findings) {
   });
 }
 
-function syncSelectionClass() {
-  const selectedId = drawerState?.mode === "node" ? drawerState.nodeId : null;
-  const prev = $("flow-svg").querySelector("g.node.selected");
-  if (prev && prev.dataset.nodeId !== selectedId) prev.classList.remove("selected");
-  if (selectedId) {
-    const next = $("flow-svg").querySelector(`g.node[data-node-id="${CSS.escape(selectedId)}"]`);
-    if (next) next.classList.add("selected");
-  }
-}
-
 function fitCanvas() {
-  const wrap = $("graph-wrap");
-  if (!wrap || !currentGraph.placed.length) return;
+  const wrapEl = $("graph-wrap");
+  if (!wrapEl) return;
+  const w = Math.max(cachedWrapW || wrapEl.clientWidth, 320);
+  const h = Math.max(cachedWrapH || wrapEl.clientHeight, 260);
+  if (!currentGraph.placed.length) {
+    zoom = 1;
+    tx = 0;
+    ty = 0;
+    paintImmediate();
+    return;
+  }
   const pad = 48;
-  const w = Math.max(wrap.clientWidth, 320);
-  const h = Math.max(wrap.clientHeight, 260);
   const z = clampZ(Math.min(1, (w - pad) / currentGraph.width, (h - pad - 48) / currentGraph.height));
   zoom = z;
   tx = Math.max(16, (w - currentGraph.width * z) / 2);
   ty = Math.max(24, (h - currentGraph.height * z) / 2);
   movedByUser = false;
-  applyTransformImmediate();
+  paintImmediate();
 }
 
 function zoomBy(factor, cx, cy) {
@@ -309,14 +313,14 @@ function zoomBy(factor, cx, cy) {
   zoom = nz;
   tx = cx - px * nz;
   ty = cy - py * nz;
-  scheduleTransform();
+  schedulePaint();
 }
 
 function revealNode(node) {
-  const wrap = $("graph-wrap");
-  if (!wrap || !node) return;
-  const w = wrap.clientWidth;
-  const h = wrap.clientHeight;
+  const wrapEl = $("graph-wrap");
+  if (!wrapEl || !node) return;
+  const w = cachedWrapW || wrapEl.clientWidth;
+  const h = cachedWrapH || wrapEl.clientHeight;
   const left = tx + node.x * zoom;
   const top = ty + node.y * zoom;
   const nw = currentGraph.nodeW * zoom;
@@ -325,30 +329,35 @@ function revealNode(node) {
     tx = (w - nw) / 2 - node.x * zoom;
     ty = (h - nh) / 2 - node.y * zoom;
     movedByUser = true;
-    scheduleTransform();
+    schedulePaint();
   }
 }
 
-function renderSvgCanvas(force = false) {
+function renderCanvas(force = false) {
   const sig = graphSignature(project, findingData?.findings ?? []);
   if (!force && sig === lastGraphSignature) {
-    syncSelectionClass();
+    schedulePaint();
     return;
   }
   lastGraphSignature = sig;
   const built = buildCollaborationGraph(project, findingData?.findings ?? []);
   currentGraph = layoutCollaborationGraph(built);
   nodeById = new Map(currentGraph.placed.map((n) => [n.id, n]));
-  const canvas = $("graph-canvas");
-  canvas.style.width = `${currentGraph.width}px`;
-  canvas.style.height = `${currentGraph.height}px`;
-  const svg = $("flow-svg");
-  svg.replaceChildren();
-  svg.setAttribute("width", String(currentGraph.width));
-  svg.setAttribute("height", String(currentGraph.height));
-  svg.setAttribute("viewBox", `0 0 ${currentGraph.width} ${currentGraph.height}`);
 
-  // Empty states over subtle grid
+  // Keep lightweight sr-only keyboard buttons synced for accessibility
+  const a11y = $("canvas-a11y");
+  a11y.replaceChildren();
+  for (const n of currentGraph.placed) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.dataset.nodeId = n.id;
+    btn.textContent = `${n.headerLeft}: ${n.label}`;
+    btn.addEventListener("focus", () => revealNode(n));
+    btn.addEventListener("click", () => selectNode(n.id));
+    a11y.append(btn);
+  }
+
+  // Empty states over panning dot grid
   const emptyBox = $("empty-canvas");
   if (!project.projects.length || !currentGraph.placed.length) {
     emptyBox.hidden = false;
@@ -384,151 +393,16 @@ function renderSvgCanvas(force = false) {
       card.append(guideBtn);
     }
     emptyBox.append(card);
+    paintImmediate();
     return;
   }
   emptyBox.hidden = true;
-
-  // Arrow markers
-  const defs = svgEl("defs");
-  for (const [id, cls] of [
-    ["arrow-default", "arrowhead"],
-    ["arrow-warn", "arrowhead-warn"],
-    ["arrow-bad", "arrowhead-bad"],
-    ["arrow-ok", "arrowhead-ok"],
-    ["arrow-brand", "arrowhead-brand"],
-  ]) {
-    const marker = svgEl("marker", {
-      id,
-      viewBox: "0 0 10 10",
-      refX: 9,
-      refY: 5,
-      markerWidth: 5,
-      markerHeight: 5,
-      orient: "auto",
-    });
-    marker.append(svgEl("path", { class: cls, d: "M0 0L10 5L0 10z" }));
-    defs.append(marker);
-  }
-  svg.append(defs);
-
-  // Edges
-  const edgeGroup = svgEl("g", { class: "edges-layer" });
-  for (const e of currentGraph.edges) {
-    const cls = ["edge", e.kind, e.status === "proposed" ? "proposed" : "", e.outcome === "refuted" ? "refuted" : ""]
-      .filter(Boolean)
-      .join(" ");
-    const markerId =
-      e.kind === "overlap" || e.kind === "negotiating"
-        ? "arrow-warn"
-        : e.kind === "pitfall_link"
-          ? "arrow-bad"
-          : e.kind === "feedback_use"
-            ? "arrow-ok"
-            : e.kind.startsWith("rel_")
-              ? "arrow-brand"
-              : "arrow-default";
-    const path = svgEl("path", {
-      class: cls,
-      d: e.path,
-      ...(e.kind !== "overlap" && e.kind !== "negotiating" ? { "marker-end": `url(#${markerId})` } : {}),
-    });
-    edgeGroup.append(path);
-
-    if (e.label) {
-      const estW = Math.max(44, e.label.length * 10 + 14);
-      const pillCls = `edge-label-bg${e.kind === "overlap" ? " overlap" : e.kind === "pitfall_link" ? " bad" : ""}`;
-      edgeGroup.append(
-        svgEl("rect", {
-          class: pillCls,
-          x: e.labelX - estW / 2,
-          y: e.labelY - 9,
-          width: estW,
-          height: 18,
-          rx: 9,
-        }),
-      );
-      const labelNode = svgEl("text", {
-        class: "edge-label-text",
-        x: e.labelX,
-        y: e.labelY + 3.5,
-        "text-anchor": "middle",
-      });
-      labelNode.textContent = e.label;
-      edgeGroup.append(labelNode);
-    }
-  }
-  svg.append(edgeGroup);
-
-  // Nodes
-  const selectedId = drawerState?.mode === "node" ? drawerState.nodeId : null;
-  const nodeGroup = svgEl("g", { class: "nodes-layer" });
-  for (const n of currentGraph.placed) {
-    const g = svgEl("g", {
-      class: [
-        "node",
-        `kind-${n.kind}`,
-        `tone-${n.tone}`,
-        n.dashed ? "dashed" : "",
-        n.hasOverlap ? "has-overlap" : "",
-        n.id === selectedId ? "selected" : "",
-      ]
-        .filter(Boolean)
-        .join(" "),
-      "data-node-id": n.id,
-      role: "button",
-      tabindex: "0",
-      "aria-label": `${n.headerLeft}: ${n.label}`,
-      transform: `translate(${n.x},${n.y})`,
-    });
-
-    g.append(svgEl("rect", { width: currentGraph.nodeW, height: n.height }));
-
-    const hl = svgEl("text", { class: "node-head-left", x: 14, y: 21 });
-    hl.textContent = n.headerLeft.length > 20 ? `${n.headerLeft.slice(0, 19)}…` : n.headerLeft;
-    g.append(hl);
-
-    const hr = svgEl("text", { class: "node-head-right", x: currentGraph.nodeW - 14, y: 21, "text-anchor": "end" });
-    hr.textContent = statusLabels[n.headerRight] ?? n.headerRight;
-    g.append(hr);
-
-    const title = svgEl("text", { class: "node-title", x: 14, y: 44 });
-    n.lines.forEach((line, i) => {
-      const tspan = svgEl("tspan", { x: 14, y: 44 + i * TITLE_LINE_HEIGHT });
-      tspan.textContent = line;
-      title.append(tspan);
-    });
-    g.append(title);
-
-    g.append(
-      svgEl("line", {
-        class: "node-divider",
-        x1: 14,
-        x2: currentGraph.nodeW - 14,
-        y1: n.height - 28,
-        y2: n.height - 28,
-      }),
-    );
-    const footer = svgEl("text", { class: "node-footer", x: 14, y: n.height - 10 });
-    footer.textContent = n.footer.length > 34 ? `${n.footer.slice(0, 33)}…` : n.footer;
-    g.append(footer);
-
-    g.addEventListener("focus", () => revealNode(n));
-    g.addEventListener("keydown", (event) => {
-      if (event.key === "Enter" || event.key === " ") {
-        event.preventDefault();
-        event.stopPropagation();
-        selectNode(n.id);
-      }
-    });
-    nodeGroup.append(g);
-  }
-  svg.append(nodeGroup);
 
   if (!fittedOnce || !movedByUser) {
     fitCanvas();
     fittedOnce = true;
   } else {
-    applyTransformImmediate();
+    paintImmediate();
   }
 }
 
@@ -609,7 +483,7 @@ function renderTopbar() {
 function selectNode(nodeId) {
   drawerState = { mode: "node", nodeId };
   renderTopbar();
-  syncSelectionClass();
+  schedulePaint();
   renderDrawer();
 }
 
@@ -620,14 +494,14 @@ function openDrawer(next) {
   }
   drawerState = next;
   renderTopbar();
-  syncSelectionClass();
+  schedulePaint();
   renderDrawer();
 }
 
 function closeDrawer() {
   drawerState = null;
   renderTopbar();
-  syncSelectionClass();
+  schedulePaint();
   $("drawer").hidden = true;
 }
 
@@ -1093,7 +967,7 @@ function renderDrawer() {
 function renderAll() {
   renderTopbar();
   renderStatusBar();
-  renderSvgCanvas();
+  renderCanvas();
   renderDrawer();
 }
 
@@ -1181,15 +1055,21 @@ function openProjectDialog(item) {
   $("manage-dialog").showModal();
 }
 
-// Canvas interactions: drag to pan, click node to inspect, wheel to zoom, hover tooltip, keyboard shortcuts
+// Canvas interactions: pure math AABB hit-testing + 120fps rAF 2D Canvas pan/zoom
 const wrap = $("graph-wrap");
 const tip = $("hover-tip");
 
+function localPoint(e) {
+  const r = wrap.getBoundingClientRect();
+  return { x: e.clientX - r.left, y: e.clientY - r.top };
+}
+
 wrap.addEventListener("pointerdown", (e) => {
   if (e.button !== 0) return;
-  if (e.target instanceof Element && e.target.closest("button")) return;
-  const nodeEl = e.target instanceof Element ? e.target.closest(".node") : null;
-  drag = { id: e.pointerId, x: e.clientX, y: e.clientY, tx, ty, moved: false, nodeId: nodeEl?.dataset.nodeId ?? null };
+  if (e.target instanceof Element && e.target.closest("button, .empty-card")) return;
+  const pt = localPoint(e);
+  const hit = hitTestNode(currentGraph, tx, ty, zoom, pt.x, pt.y);
+  drag = { id: e.pointerId, x: e.clientX, y: e.clientY, tx, ty, moved: false, nodeId: hit?.id ?? null };
   wrap.setPointerCapture(e.pointerId);
 });
 
@@ -1197,9 +1077,10 @@ wrap.addEventListener("pointermove", (e) => {
   if (drag && e.pointerId === drag.id) {
     const dx = e.clientX - drag.x;
     const dy = e.clientY - drag.y;
-    if (!drag.moved && Math.hypot(dx, dy) > 4) {
+    if (!drag.moved && Math.hypot(dx, dy) > 3) {
       drag.moved = true;
       wrap.classList.add("dragging");
+      wrap.classList.remove("hovering");
       if (hoveredNodeId) {
         hoveredNodeId = null;
         tip.hidden = true;
@@ -1209,33 +1090,32 @@ wrap.addEventListener("pointermove", (e) => {
       movedByUser = true;
       tx = drag.tx + dx;
       ty = drag.ty + dy;
-      scheduleTransform();
+      schedulePaint();
       return;
     }
   }
-  const nodeEl = e.target instanceof Element ? e.target.closest(".node") : null;
-  const nodeId = nodeEl?.dataset.nodeId ?? null;
+  const pt = localPoint(e);
+  const hit = hitTestNode(currentGraph, tx, ty, zoom, pt.x, pt.y);
+  const nodeId = hit?.id ?? null;
   if (!nodeId) {
     if (hoveredNodeId) {
       hoveredNodeId = null;
+      wrap.classList.remove("hovering");
       tip.hidden = true;
+      schedulePaint();
     }
     return;
   }
   if (nodeId !== hoveredNodeId) {
-    const node = nodeById.get(nodeId);
-    if (!node) {
-      hoveredNodeId = null;
-      tip.hidden = true;
-      return;
-    }
     hoveredNodeId = nodeId;
+    wrap.classList.add("hovering");
     tip.replaceChildren(
-      el("strong", "", node.label),
-      el("div", "tip-sub", `${node.headerLeft} · ${statusLabels[node.headerRight] ?? node.headerRight}`),
-      el("div", "tip-sub", node.footer),
+      el("strong", "", hit.label),
+      el("div", "tip-sub", `${hit.headerLeft} · ${statusLabels[hit.headerRight] ?? hit.headerRight}`),
+      el("div", "tip-sub", hit.footer),
     );
     tip.hidden = false;
+    schedulePaint();
   }
   tipX = Math.max(12, Math.min(innerWidth - 330, e.clientX + 14));
   tipY = Math.max(12, Math.min(innerHeight - 120, e.clientY + 14));
@@ -1261,15 +1141,22 @@ function endDrag(e) {
 wrap.addEventListener("pointerup", endDrag);
 wrap.addEventListener("pointercancel", endDrag);
 wrap.addEventListener("pointerleave", () => {
-  hoveredNodeId = null;
-  tip.hidden = true;
+  if (hoveredNodeId) {
+    hoveredNodeId = null;
+    wrap.classList.remove("hovering");
+    tip.hidden = true;
+    schedulePaint();
+  }
 });
 wrap.addEventListener(
   "wheel",
   (e) => {
     e.preventDefault();
-    const r = wrap.getBoundingClientRect();
-    zoomBy(e.deltaY < 0 ? 1.12 : 1 / 1.12, e.clientX - r.left, e.clientY - r.top);
+    const pt = localPoint(e);
+    // Smooth proportional zoom (trackpad pinch + mouse wheel friendly)
+    const clamped = Math.max(-180, Math.min(180, e.deltaY));
+    const factor = Math.exp(-clamped * (e.ctrlKey ? 0.008 : 0.0022));
+    zoomBy(factor, pt.x, pt.y);
   },
   { passive: false },
 );
@@ -1277,20 +1164,26 @@ wrap.addEventListener("dblclick", () => fitCanvas());
 wrap.addEventListener("keydown", (e) => {
   const step = e.shiftKey ? 140 : 60;
   switch (e.key) {
-    case "ArrowLeft": tx -= step; movedByUser = true; scheduleTransform(); break;
-    case "ArrowRight": tx += step; movedByUser = true; scheduleTransform(); break;
-    case "ArrowUp": ty -= step; movedByUser = true; scheduleTransform(); break;
-    case "ArrowDown": ty += step; movedByUser = true; scheduleTransform(); break;
-    case "+": case "=": zoomBy(1.2, wrap.clientWidth / 2, wrap.clientHeight / 2); break;
-    case "-": case "_": zoomBy(1 / 1.2, wrap.clientWidth / 2, wrap.clientHeight / 2); break;
+    case "ArrowLeft": tx -= step; movedByUser = true; schedulePaint(); break;
+    case "ArrowRight": tx += step; movedByUser = true; schedulePaint(); break;
+    case "ArrowUp": ty -= step; movedByUser = true; schedulePaint(); break;
+    case "ArrowDown": ty += step; movedByUser = true; schedulePaint(); break;
+    case "+": case "=": zoomBy(1.2, (cachedWrapW || wrap.clientWidth) / 2, (cachedWrapH || wrap.clientHeight) / 2); break;
+    case "-": case "_": zoomBy(1 / 1.2, (cachedWrapW || wrap.clientWidth) / 2, (cachedWrapH || wrap.clientHeight) / 2); break;
     case "0": fitCanvas(); break;
     default: return;
   }
   e.preventDefault();
 });
 
-new ResizeObserver(() => {
+new ResizeObserver((entries) => {
+  const entry = entries[0];
+  if (entry) {
+    cachedWrapW = Math.round(entry.contentRect.width);
+    cachedWrapH = Math.round(entry.contentRect.height);
+  }
   if (!movedByUser && currentGraph.placed.length) fitCanvas();
+  else schedulePaint();
 }).observe(wrap);
 
 function toggleFull() {

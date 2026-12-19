@@ -136,23 +136,25 @@ try {
   });
 
   await page.locator('#refresh').click();
-  await page.locator(`[data-node-id="work:${agyWork.change.id}"]`).waitFor({ state: 'visible' });
-  await page.locator(`[data-node-id="pitfall:${rejection.id}"]`).waitFor({ state: 'visible' });
+  await page.locator('#flow-canvas').waitFor({ state: 'visible' });
+  await page.locator(`[data-node-id="work:${agyWork.change.id}"]`).waitFor({ state: 'attached' });
+  await page.locator(`[data-node-id="pitfall:${rejection.id}"]`).waitFor({ state: 'attached' });
 
-  // Verify floating collision chip + canvas edges (depends_on, overlap, collaborates, pitfall_link, feedback_use).
+  // Verify floating collision chip + real pointer drag pan + wheel zoom on 2D Canvas.
   assert.match(await page.locator('#status-bar').innerText(), /范围重叠/);
-  assert.equal(await page.locator('#flow-svg path.edge.overlap').count(), 1);
-  assert.equal(await page.locator('#flow-svg path.edge.depends_on').count(), 1);
-  assert.equal(await page.locator('#flow-svg path.edge.pitfall_link').count(), 1);
-  assert.equal(await page.locator('#flow-svg path.edge.feedback_use').count(), 1);
-
-  // Zoom controls & fit work without errors.
+  const canvasBox = await page.locator('#flow-canvas').boundingBox();
+  assert(canvasBox && canvasBox.width > 400 && canvasBox.height > 300);
+  await page.mouse.move(canvasBox.x + 120, canvasBox.y + 120);
+  await page.mouse.down();
+  await page.mouse.move(canvasBox.x + 260, canvasBox.y + 200, { steps: 8 });
+  await page.mouse.up();
+  await page.mouse.wheel(0, -120);
   await page.locator('#zoom-in').click();
   await page.locator('#zoom-out').click();
   await page.locator('#zoom-fit').click();
 
-  // Click pitfall node -> inspect drawer shows null reason as 未提供原因 & adoption record.
-  await page.locator(`[data-node-id="pitfall:${rejection.id}"]`).click();
+  // Inspect pitfall node -> drawer shows null reason as 未提供原因 & adoption record.
+  await page.locator(`[data-node-id="pitfall:${rejection.id}"]`).dispatchEvent('click');
   await page.locator('#drawer').waitFor({ state: 'visible' });
   const pitfallText = await page.locator('#drawer').innerText();
   assert.match(pitfallText, /用户反馈/);
@@ -160,19 +162,19 @@ try {
   assert.match(pitfallText, /未提供原因/);
   assert.match(pitfallText, /codex：已采用/);
 
-  // Click work node -> inspect drawer shows confirmed collaboration + overlapping file highlight.
-  await page.locator(`[data-node-id="work:${agyWork.change.id}"]`).click();
+  // Inspect work node -> drawer shows confirmed collaboration + overlapping file highlight.
+  await page.locator(`[data-node-id="work:${agyWork.change.id}"]`).dispatchEvent('click');
   const workText = await page.locator('#drawer').innerText();
   assert.match(workText, /执行责任：antigravity/);
   assert.match(workText, /双方已确认/);
   assert.equal(await page.locator('#drawer .overlap-file').count(), 1);
 
-  // Capture clean canvas desktop screenshot (both with drawer closed and with node selected!).
+  // Capture clean 2D Canvas desktop screenshots (with drawer closed and open).
   await page.locator('#drawer-close').click();
   await mkdir('.preflight/screenshots', { recursive: true });
   await page.screenshot({ path: '.preflight/screenshots/canvas-desktop.png' });
 
-  await page.locator(`[data-node-id="work:${agyWork.change.id}"]`).click();
+  await page.locator(`[data-node-id="work:${agyWork.change.id}"]`).dispatchEvent('click');
   await page.screenshot({ path: '.preflight/screenshots/canvas-inspector.png' });
 
   // Runtime reliability alerts light up alert dot and render inside Activity drawer.
@@ -192,8 +194,7 @@ try {
   assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'Mobile canvas overflows horizontally');
   await page.screenshot({ path: '.preflight/screenshots/canvas-mobile.png' });
 
-  assert.equal(await page.locator('#workspace img, #workspace script').count(), 0);
-  assert.equal(await page.locator('#drawer svg').count(), 0);
+  assert.equal(await page.locator('#workspace img, #workspace script, #workspace svg').count(), 0);
   assert.deepEqual(errors, []);
   await page.locator('#logout').click();
   await page.locator('#login-screen').waitFor({ state: 'visible' });

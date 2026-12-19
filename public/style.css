@@ -316,17 +316,13 @@ select {
   cursor: grab;
   contain: layout style paint;
   background-color: var(--bg);
-  background-image:
-    linear-gradient(var(--grid-dot) 1px, transparent 1px),
-    linear-gradient(90deg, var(--grid-dot) 1px, transparent 1px);
-  background-size: 24px 24px;
   touch-action: none;
   user-select: none;
 }
-.graphwrap.dragging {
-  cursor: grabbing;
+.graphwrap.hovering {
+  cursor: pointer;
 }
-.graphwrap.dragging .node {
+.graphwrap.dragging {
   cursor: grabbing;
 }
 .graphwrap.full {
@@ -335,12 +331,10 @@ select {
   z-index: 1000;
   background-color: var(--bg);
 }
-.graphwrap .canvas {
-  position: absolute;
-  top: 0;
-  left: 0;
-  transform-origin: 0 0;
-  will-change: transform;
+.flow-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
 }
 
 /* Floating pills over canvas */
@@ -444,173 +438,6 @@ select {
 .lg-bad {
   background: var(--bad-bg);
   border-color: var(--bad);
-}
-
-/* SVG Graph Nodes & Edges */
-.edge {
-  fill: none;
-  stroke: #98a2b3;
-  stroke-width: 1.5;
-  opacity: 0.85;
-}
-.edge.goal_work {
-  stroke: #cbd5e1;
-  stroke-dasharray: 5 4;
-}
-.edge.depends_on {
-  stroke: #475467;
-  stroke-width: 1.8;
-}
-.edge.overlap {
-  stroke: var(--warn);
-  stroke-width: 2.2;
-  stroke-dasharray: 6 4;
-}
-.edge.negotiating {
-  stroke: var(--warn);
-  stroke-width: 1.8;
-  stroke-dasharray: 3 3;
-}
-.edge.rel_collaborates,
-.edge.rel_reuses {
-  stroke: var(--brand);
-  stroke-width: 1.8;
-}
-.edge.proposed {
-  stroke-dasharray: 5 4;
-}
-.edge.pitfall_link {
-  stroke: var(--bad);
-  stroke-width: 1.6;
-  stroke-dasharray: 4 3;
-}
-.edge.feedback_use {
-  stroke: var(--ok);
-  stroke-width: 1.8;
-}
-.edge.feedback_use.refuted {
-  stroke: var(--violet);
-  stroke-dasharray: 4 3;
-}
-.edge-label-bg {
-  fill: rgba(255, 255, 255, 0.94);
-  stroke: var(--line);
-  stroke-width: 1;
-}
-.edge-label-bg.overlap {
-  fill: var(--warn-bg);
-  stroke: #f6d36b;
-}
-.edge-label-bg.bad {
-  fill: var(--bad-bg);
-  stroke: #fecdca;
-}
-.edge-label-text {
-  font-size: 10px;
-  fill: var(--text-2);
-  font-weight: 500;
-  pointer-events: none;
-}
-.arrowhead {
-  fill: #667085;
-}
-.arrowhead-warn {
-  fill: var(--warn);
-}
-.arrowhead-bad {
-  fill: var(--bad);
-}
-.arrowhead-ok {
-  fill: var(--ok);
-}
-.arrowhead-brand {
-  fill: var(--brand);
-}
-
-.node {
-  cursor: pointer;
-}
-.node rect {
-  rx: 10;
-  stroke-width: 1.5;
-  shape-rendering: geometricPrecision;
-}
-.node.dashed rect {
-  stroke-dasharray: 6 4;
-}
-.node.selected rect {
-  stroke-width: 3;
-}
-.node.tone-goal rect {
-  fill: var(--panel);
-  stroke: var(--goal);
-}
-.node.tone-active rect {
-  fill: var(--info-bg);
-  stroke: var(--info);
-}
-.node.tone-violet rect {
-  fill: var(--violet-bg);
-  stroke: var(--violet);
-}
-.node.tone-ok rect {
-  fill: var(--ok-bg);
-  stroke: var(--ok);
-}
-.node.tone-warn rect {
-  fill: var(--warn-bg);
-  stroke: var(--warn);
-}
-.node.tone-bad rect {
-  fill: var(--bad-bg);
-  stroke: var(--bad);
-}
-.node.tone-muted rect {
-  fill: var(--panel-alt);
-  stroke: var(--faint);
-}
-.node text {
-  pointer-events: none;
-  fill: var(--text);
-  font-family: var(--font-ui);
-}
-.node-head-left {
-  font-size: 11px;
-  font-weight: 600;
-  fill: var(--text-2);
-}
-.node-head-right {
-  font-size: 10.5px;
-  font-weight: 600;
-  fill: var(--muted);
-}
-.node.tone-bad .node-head-left,
-.node.tone-bad .node-head-right {
-  fill: var(--bad-text);
-}
-.node.tone-ok .node-head-right {
-  fill: var(--ok-text);
-}
-.node.tone-warn .node-head-right {
-  fill: var(--warn-text);
-}
-.node-title {
-  font-size: 13px;
-  font-weight: 600;
-}
-.node-divider {
-  stroke: var(--line-strong);
-  stroke-opacity: 0.65;
-  pointer-events: none;
-}
-.node-footer {
-  font-size: 11px;
-  fill: var(--muted);
-  font-family: var(--font-mono);
-}
-.node.has-overlap .node-footer {
-  fill: var(--warn-text);
-  font-weight: 600;
 }
 
 /* Empty state floating over canvas */

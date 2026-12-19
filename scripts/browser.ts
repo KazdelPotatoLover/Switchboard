@@ -69,7 +69,8 @@ try {
   await page.locator('#token').fill(token);
   await page.getByRole('button', { name: '进入画板' }).click();
   await page.locator('#workspace').waitFor({ state: 'visible' });
-  await page.locator(`[data-node-id="work:${work.change.id}"]`).waitFor({ state: 'visible' });
+  await page.locator('#flow-canvas').waitFor({ state: 'visible' });
+  await page.locator(`[data-node-id="work:${work.change.id}"]`).waitFor({ state: 'attached' });
 
   // Observation canvas has no manual planning write controls & starts with drawer closed.
   assert.equal(await page.locator('#new-goal, #goal-dialog, #new-milestone').count(), 0);
@@ -156,21 +157,21 @@ try {
   await page.locator(`#input-gaps [data-decision="${gap.id}"][data-status=needs_input]`).waitFor();
   assert.equal(await page.locator('#drawer form').count(), 0);
 
-  // Click peer work node on canvas -> verify isolated verification evidence in Node Inspector.
-  await page.locator(`[data-node-id="work:${peer.change.id}"]`).click();
+  // Select peer work node -> verify isolated verification evidence in Node Inspector.
+  await page.locator(`[data-node-id="work:${peer.change.id}"]`).dispatchEvent('click');
   await page.locator('.verification-box').waitFor({ state: 'visible' });
   assert.match(await page.locator('#drawer').innerText(), /已报告的隔离证据/);
   assert.equal(await page.locator('#drawer img, #drawer script, #drawer svg').count(), 0);
 
-  // Escape closes drawer; XSS goal title renders safely on canvas.
+  // Escape closes drawer; XSS goal title renders safely with zero DOM injection.
   await page.keyboard.press('Escape');
   assert(await page.locator('#drawer').isHidden());
   await service.execute(actor, 'preflight_register_goal', {
     request_id: randomUUID(), title: '<img src=x onerror=alert(1)> 新的计划目标', objective: '保留历史观察', acceptance: ['通过'],
   });
   await page.locator('#refresh').click();
-  await page.locator('#flow-svg').getByText('<img src=x onerror=alert(1)>', { exact: false }).waitFor();
-  assert.equal(await page.locator('#workspace img, #workspace script').count(), 0);
+  await page.locator('#canvas-a11y').getByText('<img src=x onerror=alert(1)>', { exact: false }).waitFor({ state: 'attached' });
+  assert.equal(await page.locator('#workspace img, #workspace script, #workspace svg').count(), 0);
   assert.equal(await page.evaluate(() => localStorage.length + sessionStorage.length), 0);
 
   await mkdir('.preflight/screenshots', { recursive: true });
