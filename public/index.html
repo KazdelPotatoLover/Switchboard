@@ -3,171 +3,121 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Preflight · 协作观察台</title>
+    <title>Preflight · 协作画板</title>
     <link rel="stylesheet" href="/style.css" />
-    <script src="/app.js" defer></script>
+    <script type="module" src="/app.js"></script>
   </head>
   <body>
-    <div class="shell">
+    <div id="login-screen" class="login-screen" hidden>
+      <header class="login-header">
+        <span class="brand"><span class="brand-mark">↗</span>Preflight<span class="version">CANVAS</span></span>
+      </header>
+      <main class="login-card">
+        <div class="eyebrow">MULTI-AGENT COLLABORATION CANVAS</div>
+        <h1>各聊各的 Agent，<br />一屏看清协作流。</h1>
+        <p class="muted">
+          在 Antigravity、Codex 或 dsh 中直接提需求与反馈；画板自动连出工作流、范围撞车和踩坑死路。
+        </p>
+        <form id="login-form">
+          <label for="token">访问令牌</label>
+          <input
+            id="token"
+            type="password"
+            autocomplete="off"
+            required
+            placeholder="输入人类成员的访问令牌"
+          />
+          <button class="primary">进入画板</button>
+        </form>
+        <p class="small muted">访问令牌仅用于本次会话，不保存在浏览器本地。</p>
+      </main>
+    </div>
+
+    <div id="workspace" class="workspace" hidden>
       <header class="topbar">
-        <a class="brand" href="/" aria-label="Preflight 首页">
-          <span class="brand-mark">↗</span>Preflight<span class="version">OBSERVE</span>
-        </a>
-        <div class="connection">
-          <span id="connection-dot" class="dot"></span>
-          <span id="connection">等待连接</span>
-          <button id="logout" class="quiet" hidden>退出</button>
+        <div class="topbar-left">
+          <a class="brand" href="/" aria-label="Preflight 首页">
+            <span class="brand-mark">↗</span><span>Preflight</span>
+          </a>
+          <label class="sr-only" for="project-select">当前项目</label>
+          <select id="project-select"><option value="">全部项目</option></select>
+          <button id="new-project" class="primary compact-btn">＋ 新建项目</button>
+          <button id="edit-project" class="secondary compact-btn" disabled>编辑</button>
+        </div>
+        <div class="topbar-right">
+          <button id="btn-onboarding" class="ghost compact-btn" data-drawer="onboarding">接入</button>
+          <button id="btn-findings" class="ghost compact-btn" data-drawer="findings">
+            知识 <span id="findings-badge" class="pill-count">0</span>
+          </button>
+          <button id="btn-activity" class="ghost compact-btn" data-drawer="activity">
+            动态 <span id="runtime-alert-dot" class="alert-dot" hidden></span>
+          </button>
+          <button id="refresh" class="secondary compact-btn">刷新</button>
+          <span class="conn-indicator" title="服务连接状态">
+            <span id="connection-dot" class="dot"></span>
+            <span id="connection" class="conn-text">已连接</span>
+          </span>
+          <button id="logout" class="ghost compact-btn">退出</button>
         </div>
       </header>
-      <main>
-        <section id="login-panel" class="login" hidden>
-          <div class="eyebrow">AGENT COLLABORATION BOARD</div>
-          <h1>各聊各的 Agent，<br />一屏看清协作全貌。</h1>
-          <p class="muted">
-            直接在 Antigravity、Codex 或 dsh 中提需求与反馈；这里自动呈现谁在做什么、是否撞车、踩坑与否定结论。
-          </p>
-          <form id="login-form">
-            <label for="token">观察台访问令牌</label>
-            <input
-              id="token"
-              type="password"
-              autocomplete="off"
-              required
-              placeholder="输入人类成员的访问令牌"
-            />
-            <button class="primary">进入观察台</button>
-          </form>
-          <p class="small muted">访问令牌仅用于本次会话，不保存在浏览器本地。</p>
-        </section>
 
-        <section id="board" hidden>
-          <section class="project-bar" aria-label="项目与接入">
-            <div class="project-bar-main">
-              <div class="project-selector">
-                <label class="sr-only" for="project-select">当前项目</label>
-                <select id="project-select"><option value="">全部项目</option></select>
-                <button id="new-project" class="primary">＋ 新建项目</button>
-                <button id="edit-project" class="secondary" disabled>编辑项目</button>
-              </div>
-              <div class="project-bar-actions">
-                <span id="repo" class="repo-pill"></span>
-                <span id="updated" class="small muted"></span>
-                <button id="refresh" class="secondary">刷新</button>
-              </div>
+      <div class="stage-layout">
+        <section id="canvas-stage" class="canvas-stage" aria-label="多 Agent 协作画板">
+          <div id="status-bar" class="floating-status" hidden></div>
+
+          <div
+            id="graph-wrap"
+            class="graphwrap"
+            role="application"
+            tabindex="0"
+            aria-label="多 Agent 协作流程图画板（拖动平移，滚轮缩放，双击适配，方向键移动）"
+          >
+            <div id="graph-canvas" class="canvas">
+              <svg id="flow-svg" xmlns="http://www.w3.org/2000/svg"></svg>
             </div>
-            <p id="project-description" class="small muted project-desc" hidden></p>
-            <details id="onboarding-details" class="onboarding">
-              <summary>MCP 接入信息（一次性配置给 Antigravity / Codex / dsh）</summary>
-              <div id="onboarding-body" class="onboarding-body"></div>
-            </details>
-          </section>
-
-          <div id="metrics" class="metrics"></div>
-          <section id="collisions" class="collision-banner" aria-live="polite" hidden></section>
-
-          <div class="columns">
-            <section class="work-section">
-              <div class="toolbar">
-                <div class="filters" role="group" aria-label="筛选工作">
-                  <button class="active" data-filter="all">全部</button>
-                  <button data-filter="active">进行中</button>
-                  <button data-filter="waiting">协商中</button>
-                  <button data-filter="completed">已完成</button>
-                </div>
-                <div class="view-switch">
-                  <label class="sr-only" for="work-view">视图切换</label>
-                  <select id="work-view">
-                    <option value="list">列表视图</option>
-                    <option value="board">看板视图</option>
-                  </select>
-                </div>
-              </div>
-
-              <div id="task-board" hidden></div>
-              <div id="goals"></div>
-
-              <section class="findings-section" aria-labelledby="findings-heading">
-                <div class="section-heading">
-                  <div class="section-title-group">
-                    <h2 id="findings-heading">共享知识与踩坑</h2>
-                    <span id="finding-count" class="count">0</span>
-                  </div>
-                  <div class="filters compact" role="group" aria-label="知识类型筛选">
-                    <button class="active" data-finding-filter="all">全部</button>
-                    <button data-finding-filter="negative">否定与踩坑</button>
-                  </div>
-                </div>
-                <div class="findings-controls">
-                  <label class="sr-only" for="findings-change">查看范围</label>
-                  <select id="findings-change">
-                    <option value="all">当前范围 · 全部发现</option>
-                  </select>
-                </div>
-                <p id="findings-note" class="findings-note"></p>
-                <div id="findings" aria-live="polite"></div>
-              </section>
-            </section>
-
-            <aside>
-              <section id="relations-panel" class="side-block" hidden>
-                <div class="section-heading">
-                  <h2>工作关系与分工</h2>
-                  <span id="relation-count" class="count">0</span>
-                </div>
-                <div id="relations"></div>
-              </section>
-
-              <section class="side-block">
-                <div class="section-heading">
-                  <h2>工程协商</h2>
-                  <span id="decision-count" class="count">0</span>
-                </div>
-                <p id="coordination-summary" class="small muted"></p>
-                <div id="decisions" aria-live="polite"></div>
-                <section id="input-gaps-panel" hidden>
-                  <h3>需回原对话澄清的边界</h3>
-                  <p class="small muted">以下事项涉及需求边界或信息缺失，请在对应 Agent 对话中澄清。</p>
-                  <div id="input-gaps"></div>
-                </section>
-              </section>
-
-              <details id="runtime-details" class="side-block side-collapsible">
-                <summary>
-                  <span>同步与执行器状态</span>
-                  <span id="runtime-badge" class="badge">静默</span>
-                </summary>
-                <p id="runtime-summary" class="small muted"></p>
-                <div id="runtimes"></div>
-                <div id="stop-controls"></div>
-              </details>
-
-              <details id="events-details" class="side-block side-collapsible" open>
-                <summary><span>最近动态</span></summary>
-                <div id="events" class="activity"></div>
-              </details>
-            </aside>
+            <div id="empty-canvas" class="empty-canvas" hidden></div>
           </div>
 
-          <p class="provenance">
-            进展、声明范围、否定反馈与验证证据均来自 Agent 上报；“已报告完成”不代表代码已合并或独立 CI 通过。
-          </p>
+          <div class="canvas-controls">
+            <div class="zoom-bar" role="group" aria-label="画板缩放控制">
+              <button id="zoom-out" class="icon-btn" title="缩小 (-)" aria-label="缩小">−</button>
+              <span id="zoom-level" class="zoom-label">100%</span>
+              <button id="zoom-in" class="icon-btn" title="放大 (+)" aria-label="放大">＋</button>
+              <button id="zoom-fit" class="icon-btn" title="适配画布 (0)" aria-label="适配画布">适配</button>
+              <button id="zoom-full" class="icon-btn" title="全屏画板" aria-label="全屏画板">全屏</button>
+            </div>
+            <div class="legend" aria-label="节点图例">
+              <span><i class="lg lg-goal"></i>目标</span>
+              <span><i class="lg lg-active"></i>进行中</span>
+              <span><i class="lg lg-ok"></i>已报告完成</span>
+              <span><i class="lg lg-warn"></i>协商/撞车</span>
+              <span><i class="lg lg-bad"></i>否定/死路</span>
+            </div>
+          </div>
+
+          <div id="hover-tip" class="tooltip" hidden></div>
         </section>
 
-        <p id="message" role="status" aria-live="polite" hidden></p>
-      </main>
-      <footer>
-        Air traffic control for coding agents.<span>Preflight · Conversation-First</span>
-      </footer>
+        <aside id="drawer" class="drawer" aria-live="polite" hidden>
+          <div class="drawer-head">
+            <h2 id="drawer-title">详情</h2>
+            <button id="drawer-close" class="ghost icon-btn" aria-label="关闭抽屉">✕</button>
+          </div>
+          <div id="drawer-body" class="drawer-body"></div>
+        </aside>
+      </div>
     </div>
+
+    <p id="message" role="status" aria-live="polite" hidden></p>
 
     <dialog id="manage-dialog">
       <form id="manage-form">
-        <div class="section-heading">
+        <div class="dialog-head">
           <h2 id="manage-heading"></h2>
-          <button type="button" id="close-manage" class="quiet" aria-label="关闭项目表单">✕</button>
+          <button type="button" id="close-manage" class="ghost icon-btn" aria-label="关闭项目表单">✕</button>
         </div>
         <div id="manage-fields"></div>
-        <button class="primary">保存项目</button>
+        <button class="primary full-btn">保存项目</button>
       </form>
     </dialog>
   </body>
