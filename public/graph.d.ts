@@ -87,3 +87,9 @@ export function layoutCollaborationGraph(graph: { nodes: GraphNode[]; edges: Gra
   height: number;
   nodeW: number;
 };
+
+export function fitGraph(graph: { width: number; height: number }, width: number, height: number): {
+  zoom: number;
+  tx: number;
+  ty: number;
+};

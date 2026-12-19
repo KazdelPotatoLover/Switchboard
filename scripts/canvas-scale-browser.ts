@@ -91,6 +91,11 @@ try {
       await page.locator(`[data-node-id="hub:src/auth/shared.ts"]`).waitFor({ state: 'attached' });
       const layoutMs = Number((performance.now() - t0).toFixed(1));
 
+      if (count === 100) {
+        await page.locator('#zoom-fit').click();
+        const pct = parseInt(await page.locator('#zoom-level').innerText(), 10);
+        assert(pct > 0 && pct < 25, 'Fit should zoom below 25% for 100 works');
+      }
       // Verify hub click opens inspector with overlapping works
       await page.locator(`[data-node-id="hub:src/auth/shared.ts"]`).dispatchEvent('click');
       await page.locator('#drawer').waitFor({ state: 'visible' });

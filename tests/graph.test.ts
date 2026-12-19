@@ -2,11 +2,30 @@ import { describe, expect, it } from 'vitest';
 import {
   buildCollaborationGraph,
   computeCollisions,
+  fitGraph,
   layoutCollaborationGraph,
   wrapLines,
 } from '../public/graph.js';
 
 describe('collaboration flow canvas graph layout', () => {
+  it('fits all 100 shared-file tasks inside desktop and phone viewports', () => {
+    const changes = Array.from({ length: 100 }, (_, i) => ({
+      id: String(i), goal_id: 'g' + i, title: 'Task ' + i, created_by: 'm' + i,
+      status: 'implementing', likely_scope: ['src/shared.ts'], dependencies: [],
+    }));
+    const graph = layoutCollaborationGraph(buildCollaborationGraph({ changes }));
+    for (const [width, height] of [[390, 844], [1440, 900]] as const) {
+      const { zoom, tx, ty } = fitGraph(graph, width, height);
+      expect(zoom).toBeLessThan(0.25);
+      expect(tx).toBeGreaterThanOrEqual(0);
+      expect(ty).toBeGreaterThanOrEqual(0);
+      for (const node of graph.placed) {
+        expect(tx + (node.x + graph.nodeW) * zoom).toBeLessThanOrEqual(width);
+        expect(ty + (node.y + node.height) * zoom).toBeLessThanOrEqual(height);
+      }
+    }
+  });
+
   it('does not redraw removed dependencies from the relation history', () => {
     const graph = buildCollaborationGraph({
       changes: ['a', 'b'].map(id => ({ id, title: id, status: 'probable', dependencies: [] })),

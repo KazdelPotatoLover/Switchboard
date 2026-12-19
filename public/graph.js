@@ -737,3 +737,9 @@ export function layoutCollaborationGraph({ nodes, edges }) {
     nodeW: NODE_W,
   };
 }
+
+/** Fit the entire layout, reserving space for the canvas controls. */
+export function fitGraph(graph, width, height) {
+  const zoom = Math.min(1, Math.max(1, width - 48) / graph.width, Math.max(1, height - 96) / graph.height);
+  return { zoom, tx: (width - graph.width * zoom) / 2, ty: (height - graph.height * zoom) / 2 };
+}

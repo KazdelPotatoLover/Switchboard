@@ -2,6 +2,7 @@ import {
   buildCollaborationGraph,
   computeCollisions,
   extractModulePrefix,
+  fitGraph,
   isNegativeFinding,
   layoutCollaborationGraph,
 } from "/graph.js";
@@ -143,7 +144,7 @@ let lastAtlasEtag = "";
 let drawerState = null;
 
 // Canvas viewport state (mirrors feysh-bb DagGraph pan/zoom behavior)
-const MIN_Z = 0.25;
+let minZoom = 0.25;
 const MAX_Z = 2.4;
 let zoom = 1;
 let tx = 0;
@@ -170,7 +171,7 @@ let searchHighlightIds = new Set();
 let lastBuiltFileStats = [];
 
 function clampZ(z) {
-  return Math.max(MIN_Z, Math.min(MAX_Z, z));
+  return Math.max(minZoom, Math.min(MAX_Z, z));
 }
 
 function el(tag, className, text) {
@@ -324,8 +325,8 @@ function graphSignature(atlas, findings) {
 function fitCanvas() {
   const wrapEl = $("graph-wrap");
   if (!wrapEl) return;
-  const w = Math.max(cachedWrapW || wrapEl.clientWidth, 320);
-  const h = Math.max(cachedWrapH || wrapEl.clientHeight, 260);
+  const w = cachedWrapW || wrapEl.clientWidth;
+  const h = cachedWrapH || wrapEl.clientHeight;
   if (!currentGraph.placed.length) {
     zoom = 1;
     tx = 0;
@@ -333,11 +334,9 @@ function fitCanvas() {
     paintImmediate();
     return;
   }
-  const pad = 48;
-  const z = clampZ(Math.min(1, (w - pad) / currentGraph.width, (h - pad - 48) / currentGraph.height));
-  zoom = z;
-  tx = Math.max(16, (w - currentGraph.width * z) / 2);
-  ty = Math.max(24, (h - currentGraph.height * z) / 2);
+  if (!w || !h) return;
+  ({ zoom, tx, ty } = fitGraph(currentGraph, w, h));
+  minZoom = Math.min(0.25, zoom);
   movedByUser = false;
   paintImmediate();
 }
@@ -358,11 +357,14 @@ function revealNode(node) {
   if (!wrapEl || !node) return;
   const w = cachedWrapW || wrapEl.clientWidth;
   const h = cachedWrapH || wrapEl.clientHeight;
+  // At overview scale labels are hidden. Restore a readable scale on navigation.
+  const refocus = zoom < 0.55;
+  if (refocus) zoom = Math.min(1, Math.max(1, w - 48) / currentGraph.nodeW);
   const left = tx + node.x * zoom;
   const top = ty + node.y * zoom;
   const nw = currentGraph.nodeW * zoom;
   const nh = node.height * zoom;
-  if (left < 24 || left + nw > w - 24 || top < 48 || top + nh > h - 48) {
+  if (refocus || left < 24 || left + nw > w - 24 || top < 48 || top + nh > h - 48) {
     tx = (w - nw) / 2 - node.x * zoom;
     ty = (h - nh) / 2 - node.y * zoom;
     movedByUser = true;
