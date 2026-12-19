@@ -697,44 +697,159 @@ export class CollaborationService {
     return this.db.transaction(async db => {
       const management = new Management(db, actor, this.clock);
       if (projectId) await management.project(projectId);
-      const [allGoals, allChanges, sessions, decisions, events, projects, milestones] = await Promise.all([
-        db.select().from(t.goals).where(and(eq(t.goals.repo, actor.repo), projectId ? eq(t.goals.project_id, projectId) : undefined)).orderBy(t.goals.priority, t.goals.rank, t.goals.created_at, t.goals.id).limit(200),
-        db.select().from(t.changes).where(and(eq(t.changes.repo, actor.repo), projectId ? inArray(t.changes.goal_id, db.select({ id: t.goals.id }).from(t.goals).where(and(eq(t.goals.repo, actor.repo), eq(t.goals.project_id, projectId)))) : undefined)).orderBy(desc(t.changes.updated_at)).limit(500),
-        db.select().from(t.sessions).where(eq(t.sessions.repo, actor.repo)).limit(500),
-        db.select().from(t.decisions).where(eq(t.decisions.repo, actor.repo)).orderBy(desc(t.decisions.created_at)).limit(200),
-        db.select().from(t.events).where(and(eq(t.events.repo, actor.repo), projectId ? this.projectEventScope(db, projectId) : undefined)).orderBy(desc(t.events.created_at)).limit(30),
+      const projectGoalIdsSubquery = projectId
+        ? db.select({ id: t.goals.id }).from(t.goals).where(and(eq(t.goals.repo, actor.repo), eq(t.goals.project_id, projectId)))
+        : undefined;
+      const projectChangeIdsSubquery = projectId
+        ? db.select({ id: t.changes.id }).from(t.changes).where(and(eq(t.changes.repo, actor.repo), inArray(t.changes.goal_id, projectGoalIdsSubquery!)))
+        : undefined;
+      const projectDecisionIdsSubquery = projectId
+        ? db.select({ id: t.decisionImpacts.decision_id }).from(t.decisionImpacts).where(inArray(t.decisionImpacts.change_id, projectChangeIdsSubquery!))
+        : undefined;
+      const projectSessionScope = projectId
+        ? or(
+          inArray(t.sessions.id, db.select({ id: t.changeSessions.session_id }).from(t.changeSessions).where(inArray(t.changeSessions.change_id, projectChangeIdsSubquery!))),
+          inArray(t.sessions.id, db.select({ id: t.runtimes.session_id }).from(t.runtimes).where(and(eq(t.runtimes.repo, actor.repo), eq(t.runtimes.project_id, projectId)))),
+        )
+        : undefined;
+
+      const [rawGoals, rawChanges, rawSessions, rawDecisions, rawEvents, projects, milestones] = await Promise.all([
+        db.select().from(t.goals).where(and(eq(t.goals.repo, actor.repo), projectId ? eq(t.goals.project_id, projectId) : undefined)).orderBy(t.goals.priority, t.goals.rank, t.goals.created_at, t.goals.id).limit(201),
+        db.select().from(t.changes).where(and(eq(t.changes.repo, actor.repo), projectId ? inArray(t.changes.goal_id, projectGoalIdsSubquery!) : undefined)).orderBy(desc(t.changes.updated_at), desc(t.changes.id)).limit(501),
+        db.select().from(t.sessions).where(and(eq(t.sessions.repo, actor.repo), projectSessionScope)).limit(501),
+        db.select().from(t.decisions).where(and(eq(t.decisions.repo, actor.repo), projectId ? inArray(t.decisions.id, projectDecisionIdsSubquery!) : undefined)).orderBy(desc(t.decisions.created_at), desc(t.decisions.id)).limit(201),
+        db.select().from(t.events).where(and(eq(t.events.repo, actor.repo), projectId ? this.projectEventScope(db, projectId) : undefined)).orderBy(desc(t.events.created_at), desc(t.events.id)).limit(31),
         db.select().from(t.projects).where(eq(t.projects.repo, actor.repo)).orderBy(t.projects.created_at),
         db.select().from(t.milestones).where(eq(t.milestones.repo, actor.repo)).orderBy(t.milestones.created_at),
       ]);
-      const goals = allGoals.filter(g => !projectId || g.project_id === projectId).sort((a,b) => a.priority - b.priority || a.rank - b.rank || a.created_at.localeCompare(b.created_at) || a.id.localeCompare(b.id));
-      const goalsSet = new Set(goals.map(g => g.id));
-      const changes = allChanges.filter(c => goalsSet.has(c.goal_id));
-      const changeIds = new Set(changes.map(c => c.id));
-      const views = (await this.decisionViews(db, actor, decisions)).filter(d => !projectId || d.required_change_ids.some(id => changeIds.has(id)));
-      const blockers = new Set(views.filter(d => openDecisionStatuses.includes(d.status) && d.urgency === 'blocking').flatMap(d => d.required_change_ids));
+
+      const goalsTruncated = rawGoals.length > 200;
+      const changesTruncated = rawChanges.length > 500;
+      const sessionsTruncated = rawSessions.length > 500;
+      const decisionsTruncated = rawDecisions.length > 200;
+      const eventsTruncated = rawEvents.length > 30;
+      const truncated = {
+        goals: goalsTruncated,
+        changes: changesTruncated,
+        sessions: sessionsTruncated,
+        decisions: decisionsTruncated,
+        events: eventsTruncated,
+        any: goalsTruncated || changesTruncated || sessionsTruncated || decisionsTruncated || eventsTruncated,
+      };
+
+      const goals = rawGoals.slice(0, 200).sort((a, b) => a.priority - b.priority || a.rank - b.rank || a.created_at.localeCompare(b.created_at) || a.id.localeCompare(b.id));
+      const changes = rawChanges.slice(0, 500);
+      const sessions = rawSessions.slice(0, 500);
+      const decisions = rawDecisions.slice(0, 200);
+      const events = rawEvents.slice(0, 30);
+
+      const goalIds = goals.map(g => g.id);
+      const changeIdList = changes.map(c => c.id);
+      const views = await this.decisionViews(db, actor, decisions);
+
+      // Compute blockers from ALL open blocking decisions affecting these changes (never from truncated decision arrays).
+      const blockerRows = changeIdList.length
+        ? await db.selectDistinct({ change_id: t.decisionImpacts.change_id })
+          .from(t.decisionImpacts)
+          .innerJoin(t.decisions, eq(t.decisions.id, t.decisionImpacts.decision_id))
+          .where(and(
+            eq(t.decisions.repo, actor.repo),
+            inArray(t.decisionImpacts.change_id, changeIdList),
+            inArray(t.decisions.status, openDecisionStatuses),
+            eq(t.decisions.urgency, 'blocking'),
+          ))
+        : [];
+      const blockers = new Set(blockerRows.map(r => r.change_id));
       const work = (await management.workViews(changes)).map(c => {
         const waiting = !['completed', 'abandoned'].includes(c.status) && blockers.has(c.id);
         return { ...c, waiting_for_coordination: waiting, waiting_for_decision: waiting, status_source: 'agent_report' };
       });
+
+      // Compute goal completion & criteria coverage from complete DB facts when changes are truncated.
+      const goalWorkByGoal = new Map<string, { status: string; lifecycle: string; goal_definition_version: number; goal_criteria_indices: number[]; blocked: boolean; waiting: boolean }[]>();
+      if (changesTruncated && goalIds.length) {
+        const allGoalChanges = await db.select().from(t.changes).where(and(eq(t.changes.repo, actor.repo), inArray(t.changes.goal_id, goalIds)));
+        const allGoalChangeIds = allGoalChanges.map(c => c.id);
+        const [allGoalViews, allGoalBlockers] = allGoalChangeIds.length
+          ? await Promise.all([
+            management.workViews(allGoalChanges),
+            db.selectDistinct({ change_id: t.decisionImpacts.change_id })
+              .from(t.decisionImpacts)
+              .innerJoin(t.decisions, eq(t.decisions.id, t.decisionImpacts.decision_id))
+              .where(and(
+                eq(t.decisions.repo, actor.repo),
+                inArray(t.decisionImpacts.change_id, allGoalChangeIds),
+                inArray(t.decisions.status, openDecisionStatuses),
+                eq(t.decisions.urgency, 'blocking'),
+              )),
+          ])
+          : [[], []];
+        const allBlockerSet = new Set(allGoalBlockers.map(r => r.change_id));
+        for (const c of allGoalViews) {
+          const list = goalWorkByGoal.get(c.goal_id) ?? [];
+          list.push({
+            status: c.status,
+            lifecycle: c.lifecycle,
+            goal_definition_version: c.goal_definition_version,
+            goal_criteria_indices: c.goal_criteria_indices,
+            blocked: c.blocked_reasons.length > 0,
+            waiting: !['completed', 'abandoned'].includes(c.status) && allBlockerSet.has(c.id),
+          });
+          goalWorkByGoal.set(c.goal_id, list);
+        }
+      } else {
+        for (const c of work) {
+          const list = goalWorkByGoal.get(c.goal_id) ?? [];
+          list.push({
+            status: c.status,
+            lifecycle: c.lifecycle,
+            goal_definition_version: c.goal_definition_version,
+            goal_criteria_indices: c.goal_criteria_indices,
+            blocked: c.blocked_reasons.length > 0,
+            waiting: c.waiting_for_coordination,
+          });
+          goalWorkByGoal.set(c.goal_id, list);
+        }
+      }
+
       const goalViews = goals.map(g => {
-          const children = work.filter(c => c.goal_id === g.id);
-          const covered = new Set(children.filter(c => c.status !== 'abandoned' && c.goal_definition_version === g.definition_version).flatMap(c => c.lifecycle === 'managed' ? c.goal_criteria_indices : g.acceptance.map((_, i) => i)));
-          return { ...g, uncovered_criteria: g.acceptance.map((_,i) => i).filter(i => !covered.has(i)), completed_tasks: children.filter(c => c.status === 'completed').length, task_count: children.length, progress: g.plan_state !== 'ready' ? g.plan_state : !children.length ? 'planned' : children.every(c => c.status === 'completed' && !c.blocked_reasons.length) && covered.size === g.acceptance.length ? 'reported_completed' : children.some(c => c.waiting_for_coordination) ? 'coordinating' : 'active' };
-        });
-      const runtimeRows = await db.select().from(t.runtimes).where(and(eq(t.runtimes.repo, actor.repo), projectId ? eq(t.runtimes.project_id, projectId) : undefined));
-      const pendingStats = await db.select({ session_id: t.deliveries.session_id, count: sql<number>`count(*)::int`, oldest: sql<string | null>`min(${t.deliveries.created_at})::text` }).from(t.deliveries).innerJoin(t.coordinationEvents, eq(t.coordinationEvents.id, t.deliveries.event_id)).where(and(eq(t.deliveries.repo, actor.repo), isNull(t.deliveries.acked_at), projectId ? eq(t.coordinationEvents.project_id, projectId) : undefined)).groupBy(t.deliveries.session_id);
-      const controls = await db.select({ delivery: t.deliveries, event: t.coordinationEvents }).from(t.deliveries).innerJoin(t.coordinationEvents, eq(t.coordinationEvents.id, t.deliveries.event_id)).leftJoin(t.goals, eq(t.goals.id, t.coordinationEvents.aggregate_id)).leftJoin(t.projects, eq(t.projects.id, t.coordinationEvents.aggregate_id)).where(and(eq(t.deliveries.repo, actor.repo), projectId ? eq(t.coordinationEvents.project_id, projectId) : undefined, sql`((${t.coordinationEvents.action}='goal.updated' AND ${t.coordinationEvents.entity_version}=${t.goals.version} AND ${t.goals.plan_state} IN ('paused','cancelled','archived')) OR (${t.coordinationEvents.action}='project.updated' AND ${t.coordinationEvents.entity_version}=${t.projects.version} AND ${t.projects.state}='archived'))`)).orderBy(desc(t.deliveries.created_at),t.deliveries.id).limit(201);
-      const runtimeViews = runtimeRows.map(r => ({ ...r, unresponsive: ['waiting','running'].includes(r.state) && Date.parse(r.expires_at) <= this.clock().getTime(), source: 'adapter_report', pending_updates: pendingStats.find(u => u.session_id === r.session_id)?.count ?? 0 }));
-      const stopControls = controls.slice(0,200).map(r => ({ session_id: r.delivery.session_id, aggregate_id: r.event.aggregate_id, version: r.event.entity_version, requested_at: r.event.created_at, observed_at: r.delivery.acked_at, outcome: r.delivery.outcome, source: 'adapter_report' }));
+        const children = goalWorkByGoal.get(g.id) ?? [];
+        const covered = new Set(children.filter(c => c.status !== 'abandoned' && c.goal_definition_version === g.definition_version).flatMap(c => c.lifecycle === 'managed' ? c.goal_criteria_indices : g.acceptance.map((_, i) => i)));
+        return { ...g, uncovered_criteria: g.acceptance.map((_, i) => i).filter(i => !covered.has(i)), completed_tasks: children.filter(c => c.status === 'completed').length, task_count: children.length, progress: g.plan_state !== 'ready' ? g.plan_state : !children.length ? 'planned' : children.every(c => c.status === 'completed' && !c.blocked) && covered.size === g.acceptance.length ? 'reported_completed' : children.some(c => c.waiting) ? 'coordinating' : 'active' };
+      });
+
+      const [runtimeRows, pendingStats, controls, exactSummary] = await Promise.all([
+        db.select().from(t.runtimes).where(and(eq(t.runtimes.repo, actor.repo), projectId ? eq(t.runtimes.project_id, projectId) : undefined)),
+        db.select({ session_id: t.deliveries.session_id, count: sql<number>`count(*)::int`, oldest: sql<string | null>`min(${t.deliveries.created_at})::text` }).from(t.deliveries).innerJoin(t.coordinationEvents, eq(t.coordinationEvents.id, t.deliveries.event_id)).where(and(eq(t.deliveries.repo, actor.repo), isNull(t.deliveries.acked_at), projectId ? eq(t.coordinationEvents.project_id, projectId) : undefined)).groupBy(t.deliveries.session_id),
+        db.select({ delivery: t.deliveries, event: t.coordinationEvents }).from(t.deliveries).innerJoin(t.coordinationEvents, eq(t.coordinationEvents.id, t.deliveries.event_id)).leftJoin(t.goals, eq(t.goals.id, t.coordinationEvents.aggregate_id)).leftJoin(t.projects, eq(t.projects.id, t.coordinationEvents.aggregate_id)).where(and(eq(t.deliveries.repo, actor.repo), projectId ? eq(t.coordinationEvents.project_id, projectId) : undefined, sql`((${t.coordinationEvents.action}='goal.updated' AND ${t.coordinationEvents.entity_version}=${t.goals.version} AND ${t.goals.plan_state} IN ('paused','cancelled','archived')) OR (${t.coordinationEvents.action}='project.updated' AND ${t.coordinationEvents.entity_version}=${t.projects.version} AND ${t.projects.state}='archived'))`)).orderBy(desc(t.deliveries.created_at), t.deliveries.id).limit(201),
+        truncated.any
+          ? Promise.all([
+            db.select({ count: sql<number>`count(*)::int` }).from(t.goals).where(and(eq(t.goals.repo, actor.repo), projectId ? eq(t.goals.project_id, projectId) : undefined)),
+            db.select({
+              active: sql<number>`count(*) filter (where ${t.changes.status} not in ('completed', 'abandoned'))::int`,
+              completed: sql<number>`count(*) filter (where ${t.changes.status} = 'completed')::int`,
+            }).from(t.changes).where(and(eq(t.changes.repo, actor.repo), projectId ? inArray(t.changes.goal_id, projectGoalIdsSubquery!) : undefined)),
+            db.select({
+              pending: sql<number>`count(*) filter (where ${t.decisions.status} in ('negotiating', 'deferred', 'needs_input'))::int`,
+              negotiating: sql<number>`count(*) filter (where ${t.decisions.status} = 'negotiating')::int`,
+              deferred: sql<number>`count(*) filter (where ${t.decisions.status} = 'deferred')::int`,
+              needs_input: sql<number>`count(*) filter (where ${t.decisions.status} = 'needs_input')::int`,
+              resolved: sql<number>`count(*) filter (where ${t.decisions.status} in ('agent_resolved', 'human_resolved'))::int`,
+            }).from(t.decisions).where(and(eq(t.decisions.repo, actor.repo), projectId ? inArray(t.decisions.id, projectDecisionIdsSubquery!) : undefined)),
+          ])
+          : Promise.resolve(null),
+      ]);
+
+      const runtimeViews = runtimeRows.map(r => ({ ...r, unresponsive: ['waiting', 'running'].includes(r.state) && Date.parse(r.expires_at) <= this.clock().getTime(), source: 'adapter_report', pending_updates: pendingStats.find(u => u.session_id === r.session_id)?.count ?? 0 }));
+      const stopControls = controls.slice(0, 200).map(r => ({ session_id: r.delivery.session_id, aggregate_id: r.event.aggregate_id, version: r.event.entity_version, requested_at: r.event.created_at, observed_at: r.delivery.acked_at, outcome: r.delivery.outcome, source: 'adapter_report' }));
       const risks = work.flatMap(c => [
         ...c.blocked_reasons.map(code => ({ code, goal_id: c.goal_id, change_id: c.id, observed_at: c.updated_at, source: 'project_state' })),
         ...(c.claim_state === 'expired' ? [{ code: 'responsibility_expired', goal_id: c.goal_id, change_id: c.id, observed_at: c.updated_at, source: 'lease_record' }] : []),
         ...(runtimeViews.some(r => r.session_id === c.claim?.session_id && r.unresponsive) ? [{ code: 'executor_unresponsive', goal_id: c.goal_id, change_id: c.id, observed_at: runtimeViews.find(r => r.session_id === c.claim?.session_id)!.heartbeat_at, source: 'runtime_heartbeat' }] : []),
-        ...(views.some(d => d.required_change_ids.includes(c.id) && ['deferred','needs_input'].includes(d.status)) ? [{ code: 'coordination_pending', goal_id: c.goal_id, change_id: c.id, observed_at: c.updated_at, source: 'decision_record' }] : []),
+        ...(views.some(d => d.required_change_ids.includes(c.id) && ['deferred', 'needs_input'].includes(d.status)) ? [{ code: 'coordination_pending', goal_id: c.goal_id, change_id: c.id, observed_at: c.updated_at, source: 'decision_record' }] : []),
       ]);
       const riskGoals = goalViews.map(g => ({ ...g, risks: [...risks.filter(r => r.goal_id === g.id), ...stopControls.filter(s => s.aggregate_id === g.id && s.version === g.version && s.outcome !== 'stopped' && s.outcome !== 'superseded').map(s => ({ code: 'execution_stop_unknown', goal_id: g.id, change_id: null, observed_at: s.requested_at, source: 'unacked_plan_control' }))] }));
-      const reliability = { risks, runtimes: runtimeViews, pending_updates: pendingStats.reduce((count,s) => count+s.count,0), oldest_unacked_at: pendingStats.flatMap(s => s.oldest ? [s.oldest] : []).sort()[0] ?? null, stop_controls: stopControls, stop_controls_truncated: controls.length>200 };
-      const changeIdList = [...changeIds];
+      const reliability = { risks, runtimes: runtimeViews, pending_updates: pendingStats.reduce((count, s) => count + s.count, 0), oldest_unacked_at: pendingStats.flatMap(s => s.oldest ? [s.oldest] : []).sort()[0] ?? null, stop_controls: stopControls, stop_controls_truncated: controls.length > 200 };
       const [rawRelations, feedbackUses] = changeIdList.length ? await Promise.all([
         db.select().from(t.workRelations).where(and(eq(t.workRelations.repo, actor.repo), or(inArray(t.workRelations.from_change_id, changeIdList), inArray(t.workRelations.to_change_id, changeIdList)))).orderBy(desc(t.workRelations.created_at)).limit(200),
         db.select().from(t.findingFeedbackUses).where(and(eq(t.findingFeedbackUses.repo, actor.repo), inArray(t.findingFeedbackUses.change_id, changeIdList))).orderBy(desc(t.findingFeedbackUses.created_at)).limit(200),
@@ -744,20 +859,53 @@ export class CollaborationService {
         new Map(changes.map(c => [c.id, c])),
         new Map<string, GoalSummary>(goals.map(g => [g.id, g])),
       );
-      return { reliability, collaboration: { relations, feedback_uses: feedbackUses }, projects, selected_project_id: projectId ?? null, milestones: milestones.filter(m => !projectId || m.project_id === projectId).map(m => {
-          const items = riskGoals.filter(g => g.milestone_id === m.id);
-          return { ...m, risks: items.flatMap(g => g.risks), goal_count: items.length, reported_completed_goals: items.filter(g => g.progress === 'reported_completed').length, delivery_state: 'not_independently_verified' };
-        }), repo: actor.repo, actor: { member: actor.member, role: actor.role },
-        goals: riskGoals, changes: work, sessions, decisions: views, events,
-        available_work: work.filter(c => c.available_to_claim).sort((a,b) => goals.findIndex(g => g.id === a.goal_id) - goals.findIndex(g => g.id === b.goal_id)),
-        summary: { goals: goals.length, active_changes: changes.filter(c => !['completed', 'abandoned'].includes(c.status)).length,
+      const goalOrder = new Map(goals.map((g, idx) => [g.id, idx]));
+      const summary = exactSummary
+        ? {
+          goals: exactSummary[0][0]?.count ?? goals.length,
+          active_changes: exactSummary[1][0]?.active ?? 0,
+          pending_decisions: exactSummary[2][0]?.pending ?? 0,
+          negotiating_decisions: exactSummary[2][0]?.negotiating ?? 0,
+          deferred_decisions: exactSummary[2][0]?.deferred ?? 0,
+          needs_input_decisions: exactSummary[2][0]?.needs_input ?? 0,
+          resolved_decisions: exactSummary[2][0]?.resolved ?? 0,
+          completed_changes: exactSummary[1][0]?.completed ?? 0,
+        }
+        : {
+          goals: goals.length,
+          active_changes: changes.filter(c => !['completed', 'abandoned'].includes(c.status)).length,
           pending_decisions: views.filter(d => openDecisionStatuses.includes(d.status)).length,
           negotiating_decisions: views.filter(d => d.status === 'negotiating').length,
           deferred_decisions: views.filter(d => d.status === 'deferred').length,
           needs_input_decisions: views.filter(d => d.status === 'needs_input').length,
           resolved_decisions: views.filter(d => ['agent_resolved', 'human_resolved'].includes(d.status)).length,
-          completed_changes: changes.filter(c => c.status === 'completed').length },
-        limits: { goals: 200, changes: 500, decisions: 200, events: 30 },
+          completed_changes: changes.filter(c => c.status === 'completed').length,
+        };
+      return {
+        reliability,
+        collaboration: { relations, feedback_uses: feedbackUses },
+        projects,
+        selected_project_id: projectId ?? null,
+        milestones: milestones.filter(m => !projectId || m.project_id === projectId).map(m => {
+          const items = riskGoals.filter(g => g.milestone_id === m.id);
+          return { ...m, risks: items.flatMap(g => g.risks), goal_count: items.length, reported_completed_goals: items.filter(g => g.progress === 'reported_completed').length, delivery_state: 'not_independently_verified' };
+        }),
+        repo: actor.repo,
+        actor: { member: actor.member, role: actor.role },
+        goals: riskGoals,
+        changes: work,
+        sessions,
+        decisions: views,
+        events,
+        available_work: work.filter(c => c.available_to_claim).sort((a, b) => (goalOrder.get(a.goal_id) ?? 999999) - (goalOrder.get(b.goal_id) ?? 999999)),
+        summary,
+        limits: { goals: 200, changes: 500, sessions: 500, decisions: 200, events: 30 },
+        truncated,
+        continuation: {
+          goals_hint: goalsTruncated ? 'Snapshot truncated at 200 goals; call preflight_get_context(goal_id) for specific goals.' : null,
+          changes_hint: changesTruncated ? 'Snapshot truncated at 500 changes; call preflight_get_context(change_id, session_id) for specific tasks.' : null,
+          decisions_hint: decisionsTruncated ? 'Snapshot truncated at 200 decisions; call preflight_get_context(change_id, session_id) for task-specific blockers.' : null,
+        },
       };
     }, { isolationLevel: 'repeatable read', accessMode: 'read only' });
   }
