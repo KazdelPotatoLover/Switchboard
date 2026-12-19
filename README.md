@@ -7,7 +7,7 @@
 
 两个人分别在自己的编程客户端里说「修复登录超时」和「排查连接池耗尽」。如果两项调查发现了相同的错误指纹，Preflight 会把匹配依据交给双方 Agent，帮助它们协调分工或复用已有结果。两个人可以留在各自的对话里，省去来回转述。
 
-[快速启动](#快速启动) · [接入编程客户端](#接入编程客户端) · [MCP 工具速查](docs/mcp-tools.md) · [开发与验证](#开发与验证)
+[自托管多用户部署](#自托管多用户部署推荐) · [本机快速开发](#本机快速开发local-模式) · [接入编程客户端](#接入编程客户端) · [使用指南](docs/user-guide.md) · [MCP 工具速查](docs/mcp-tools.md) · [开发与验证](#开发与验证)
 
 ![协作画板示例，按模型查看登录服务的分工、依赖和用户反馈的采用情况](docs/assets/collaboration-board.png)
 
@@ -23,18 +23,45 @@
 | 收到反馈 | 记录用户否定的方案、原因和适用条件。更正保留历史，同伴可以说明采用或不适用的理由。 |
 | 汇报结果 | 关联提交、验证命令和验收证据。网页展示协作关系、风险与事件记录。 |
 
-网页主要用于创建项目和查看进展。日常开工无需手填目标、设置就绪状态或人工拆任务。涉及相互矛盾的用户要求时，各自的 Agent 回到原对话澄清。
+网页主要用于账号与项目管理、邀请协作成员、签发个人 Agent 凭据以及观察协作进展。日常开工无需手填目标、设置就绪状态或人工拆任务。涉及相互矛盾的用户要求时，各自的 Agent 回到原对话澄清。
 
-## 快速启动
+## 运行模式
 
-每个团队运行一套 Preflight 服务和 PostgreSQL。下面以本机开发为例，需要 Node.js 22.13+、npm 11 和 Docker Compose。
+Preflight 支持两种显式隔离的运行模式（由 `PREFLIGHT_AUTH_MODE` 控制，不静默回退）：
+
+- **`accounts`（推荐，生产多用户自托管）**：持久化多用户账号（邀请制注册、Argon2id 密码散列、PostgreSQL 浏览器会话）、默认私有项目、成员邀请与角色权限（`owner` / `member`）、每用户每项目独立 Agent 凭据，不同用户即使绑定同一 Git 仓库也严格隔离。
+- **`local`（本机快速开发/兼容模式）**：基于本地 `.preflight/auth.json` 文件令牌的单团队开发模式。
+
+## 自托管多用户部署（推荐）
+
+在独立 Linux 服务器上通过 Docker Compose 部署，支持多人共同使用，编程 Agent 继续运行在各自开发机上。完整部署、HTTPS 反向代理（Caddy / Nginx）、备份恢复和升级回滚步骤见 [生产部署指南](docs/deployment-guide.md)。
+
+```bash
+cp deploy/.env.prod.example .env.prod
+chmod 600 .env.prod
+# 编辑 .env.prod，设置 POSTGRES_PASSWORD、PREFLIGHT_PUBLIC_ORIGIN、PREFLIGHT_ALLOWED_HOSTS
+
+docker compose -f docker-compose.prod.yml --env-file .env.prod up -d --wait db
+docker compose -f docker-compose.prod.yml --env-file .env.prod --profile tools run --rm --build migrate
+docker compose -f docker-compose.prod.yml --env-file .env.prod up -d --wait app
+
+# 签发首个一次性注册邀请票据
+docker compose -f docker-compose.prod.yml --env-file .env.prod --profile tools run --rm admin \
+  invite create --note "first user" --ttl-hours 72
+```
+
+注册、创建私有项目、邀请同伴和签发 Agent 凭据的详细步骤见 [用户与协作使用指南](docs/user-guide.md)。
+
+## 本机快速开发（`local` 模式）
+
+下面以本机开发为例，需要 Node.js 24 LTS（兼容 22.13+）、npm 11 和 Docker Compose。
 
 ```bash
 git clone https://github.com/KazdelPotatoLover/preflight.git
 cd preflight
 npm ci
 
-# 将 owner/repo 替换为团队实际协作仓库的 Git 远端路径
+# 将 owner/repo 替换为团队实际协作仓库的 Git 远端路径（也支持 --mode accounts）
 npm run setup -- owner/repo
 docker compose up -d --wait
 npm run db:migrate
@@ -45,7 +72,7 @@ npm run dev
 2. 新建项目，或选用已有项目。初始化脚本默认创建 `alice` 和 `bob` 两个 Agent 身份，分别向成员提供各自的令牌。
 3. 成员在开发机上接入同一个服务和项目。本机 MCP 地址为 `http://127.0.0.1:3000/mcp`。
 
-初始化只需执行一次，已有配置会保留。请勿提交 `.env`、`.preflight/` 或分发整个令牌文件。跨机器访问时使用团队的 HTTPS 地址，配置反向代理、`PREFLIGHT_HOST`、`PREFLIGHT_ALLOWED_HOSTS` 和 `PREFLIGHT_SECURE_COOKIES=true`，保持数据库端口仅本地可达。
+初始化只需执行一次，已有配置会保留。请勿提交 `.env`、`.env.prod`、`.preflight/` 或分发整个令牌文件。
 
 ## 接入编程客户端
 
@@ -56,11 +83,11 @@ TARGET=/absolute/path/to/your-repo
 read -rsp 'Agent token: ' PREFLIGHT_AGENT_TOKEN && echo
 export PREFLIGHT_AGENT_TOKEN
 
-npm run client:setup -- --cwd "$TARGET" --server http://127.0.0.1:3000/mcp
+npm run client:setup -- --cwd "$TARGET" --server https://preflight.example.com/mcp
 npm run client:setup -- check --cwd "$TARGET"
 ```
 
-向导通过 Git 远端核对仓库，写入目标目录的 `.preflight/connection.json`、Codex 配置片段和 `AGENTS.md` 受管规则块。首次匹配多个项目时加 `--project <项目 UUID>`。重复安装加 `--force`，同一服务、仓库和成员会沿用上次选择。不同成员应使用各自的工作目录。
+向导通过服务端校验当前凭据与绑定项目，核对本地 Git 远端，写入目标目录的 `.preflight/connection.json`（含 `instance_id`、`user_id`、`membership_id`、`credential_id` 与 `repo_binding_version`）、Codex 配置片段和 `AGENTS.md` 受管规则块。`accounts` 模式下写入 `AGENTS.md` 的协作规则不包含个人身份或私有项目 ID，可在团队仓库共享；本地桥接日志强绑定当前账号/项目/凭据，切换账号或凭据时拒绝自动跨账号重放。不同成员应使用各自的工作目录。
 
 ### 选择一种连接方式
 
@@ -102,6 +129,11 @@ npm run verify
 | 命令 | 用途 |
 | --- | --- |
 | `npm run build && npm start` | 构建并启动服务 |
+| `npm run admin -- --help` | 运维 CLI（邀请/重置票据、用户启停、紧急移交） |
+| `npm run import:legacy -- --dry-run ...` | 旧版单仓库数据库显式映射导入与对账 |
+| `npm run test:accounts && npm run test:isolation-full` | 验证多用户认证、项目权限、同仓库严格隔离与可靠投递 |
+| `npm run test:accounts-ui` | Chromium 多用户登录/注册/项目/成员/凭据与切换隔离测试 |
+| `npm run test:import-drill && npm run test:security-load` | 旧库导入演练、反向代理安全边界与 10 账号并发基准 |
 | `npm run test:bridge-faults` | 检查断线补传、重复请求、会话隔离和租约释放 |
 | `npm run test:dedup && npm run test:knowledge-ranking` | 验证查重、关系变更和知识纠正 |
 | `npm run test:canvas-scale` | 验证手机和桌面上的 5、30、100 项工作 |
@@ -111,6 +143,7 @@ npm run verify
 
 ## 更多文档
 
-- [产品说明](docs/product-spec.md) · [对话驱动协作计划](docs/plans/conversation-first-collaboration.md)
+- [生产部署指南](docs/deployment-guide.md) · [用户与协作使用指南](docs/user-guide.md)
+- [产品说明](docs/product-spec.md) · [对话驱动协作计划](docs/plans/conversation-first-collaboration.md) · [多用户改造方案](docs/plans/multi-user-server.md)
 - [普通对话接入](docs/implementation/client-onboarding.md) · [本地桥接](docs/implementation/client-reliability.md) · [对话入口实现](docs/implementation/conversation-entry.md)
 - [MCP 工具与效果统计](docs/mcp-tools.md) · [开发指南](docs/development-guide.md) · [Apache-2.0 许可证](LICENSE)

@@ -1,6 +1,6 @@
 # Preflight MCP 工具速查
 
-下表对应 HTTP 接口。可用工具和参数以 `tools/list` 为准。本地桥接自行维护会话，隐藏 `preflight_manage_session`。完整字段约束见[输入定义](../src/domain/contracts.ts)。
+下表对应 HTTP 接口。可用工具和参数以 `tools/list` 为准：在 `accounts` 模式下，`/mcp` 仅接受项目级 Agent Bearer Token，且按当前凭据能力动态过滤 `tools/list`（普通 Agent 凭据不暴露项目管理工具，仅当项目 `owner` 为该凭据开启规划权限时才暴露 `preflight_manage_milestone` 与 `preflight_manage_goal`）。本地桥接自行维护会话，隐藏 `preflight_manage_session`。完整字段约束见[输入定义](../src/domain/contracts.ts)与[权限策略清单](../src/domain/permissions.ts)。
 
 | MCP 工具 | 用途 |
 | --- | --- |
@@ -37,7 +37,9 @@
 | --- | --- | --- |
 | `model_name` | 调用方上报的推理模型，供画板展示和筛选 | `GPT-5` |
 | `agent_type` | 客户端或运行环境 | `codex-app-server` |
-| `member` | 凭据绑定的成员，决定任务权限 | `alice` |
+| `member` | 凭据绑定的成员（`accounts` 模式下由服务端从 `user_id`/`membership_id` 派生用户名，用于权限与历史归属） | `alice` |
+
+在 `accounts` 模式下，MCP 响应的 `meta` 同时返回 `instance_id`、`auth_mode`、`user_id`、`username`、`membership_id`、`credential_id`、`project_id`、`repo` 和 `repo_binding_version`，供 `client:setup` 与本地桥接核验身份、防止跨账号或跨项目重放。同一用户可以同时运行多个 Agent 客户端/模型，服务端按 `session_id` 而非仅按成员名路由可靠更新，不同客户端互不吞掉对方的通知或绕过租约检查。
 
 会话保留最近上报的模型。任务在登记、认领和汇报进度时记录模型，换人认领时按新会话更新。反馈、采用记录和协商答复保留发布时的模型。旧版客户端无需提供此字段，未上报时无法确认模型身份。
 

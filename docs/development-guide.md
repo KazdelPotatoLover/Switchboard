@@ -1,7 +1,7 @@
 # Preflight 开发说明
 
-> 当前实现：0.1.0 团队 MCP MVP + v0.2 阶段 A 与阶段 B 首版。更新日期：2026-10-08。
-> 产品范围见[产品说明](product-spec.md)，安装命令见[README](../README.md)。
+> 当前实现：多用户自托管协作服务（支持 `accounts` 持久化账号模式与 `local` 文件令牌模式），包含对话驱动协作、知识排序、可靠推进与 Docker Compose 生产部署。
+> 产品范围见[产品说明](product-spec.md)，生产部署见[部署指南](deployment-guide.md)，用户流程见[使用指南](user-guide.md)，安装命令见[README](../README.md)。
 
 本文描述仓库当前实现。pnpm workspace、Next.js、Redis、Observer、SSE、Embedding 和 Policy 仍是演进候选。当前新增项目/里程碑、业务计划、独立子任务验收、依赖、主责任租约与历史检索，项目管理协议见第 13 节，可靠推进见第 14 节。
 
@@ -384,3 +384,32 @@ Project/Atlas 增加 `reliability`：每实例心跳、失联标记、未确认�
 此版没有 SSE、通用客户端调度、自动合并、Git/CI 事实校验、正式 Goal/Milestone 验收、生产审计/队列保留策略或按费用阻断。默认轮询没有自适应 idle 退避/jitter；服务异常以安全停止和后续恢复处理，尚无长期网络故障容错运行。费用无法获得时明确 unavailable；CLI 提供 tokenUsage 时只保存数值。
 
 验证入口：`test:reliability`（实际 PG+SDK）、`test:runtime-faults`（真实本地进程与明确模拟的模型 transport）、`test:management-ui`（真实 Chromium）、`test:client`、`test:agents`、`test:runtime-real`（真实 Codex 模型，使用账号额度）。后两者的结果、异常和限制见[验收记录](testing/reliable-progression-stage-b-2026-10-08.md)。
+
+## 15. 多用户自托管架构（`PREFLIGHT_AUTH_MODE=accounts`）
+
+### 15.1 模式隔离与权限策略
+
+- `src/config.ts` 的 `resolveServerConfig()` 严格区分 `accounts` 与 `local` 模式，并在 `instance_settings` 单行表持久化实例 `instance_id` 与 `auth_mode`，防止旧库或错误模式静默混跑。`accounts` 模式拒绝回退读取 `PREFLIGHT_AUTH_FILE`。
+- `src/domain/permissions.ts` 集中定义全部 23 个领域 action、22 个 MCP 工具、REST 路由与后台/客户端组件的权限与作用域策略，由 `tests/permissions.test.ts` 自动强制校验，新增 action 未登记策略会直接导致单测失败。
+
+### 15.2 账号、会话、成员与 Agent 凭据
+
+- 增量迁移 `009_multi_user_accounts.sql` 引入 `instance_settings`、`users`、`web_sessions`、`account_tickets`、`project_memberships`、`project_invitations`、`agent_credentials` 和 `audit_events`，并为 `projects` 增加 `repo_normalized`、`repo_binding_version`、`authz_version`、`created_by_user_id` 及所有权移交字段。
+- 密码散列在 `src/auth/password.ts` 使用 Node 24 原生 OpenSSL Argon2id（OWASP 参数 `m=19456, t=2, p=1`，并发上限 4，未知用户执行虚拟验证抑制计时枚举；Node 22 回退 `scrypt` 并在登录时自动升级哈希）。
+- 网页认证仅使用数据库持久化的 `HttpOnly` / `SameSite=Lax` 会话 Cookie（8 小时滑动过期、7 天绝对上限）加双提交 `X-CSRF-Token`，反向代理部署强制校验 `Host` 与 `Origin`，登录/注册/重置带滑动窗口限流。
+- `/mcp` 端点严格只接受项目级 Agent Bearer Token（SHA-256 存库，明文仅签发时返回一次），禁止接受网页 Cookie 或人类令牌；按凭据的 `can_plan` 标志过滤 `tools/list`。
+- 成员移除、主动离开、禁用账号、撤销凭据或重置密码都会在事务内递增 `projects.authz_version`（或撤销会话/凭据），同步关闭活跃 `session_runtimes` 并释放未到期 `work_claims`。
+
+### 15.3 数据库级与领域层项目隔离
+
+- 增量迁移 `010_project_scoping_isolation.sql` 为 `goals`、`sessions`、`changes`、`change_dependencies`、`work_claims`、`change_sessions`、`findings`、`decisions`、`decision_impacts`、`decision_reviews`、`relation_feedback`、`work_relations`、`finding_feedback_uses`、`domain_events`、`mutation_requests`、`session_runtimes`、`event_deliveries` 补齐 `project_id`、稳定用户/成员/凭据外键、复合 `(project_id, id)` 唯一键和同项目复合外键，从 PostgreSQL 约束层阻断跨项目引用。
+- 领域写事务以 `project_id` 作为事务级 advisory lock 键，在事务内二次复核当前 `user_id` / `membership_id` / `credential_id` 仍有效（解决并发撤权 TOCTOU），并以 `(project_id, actor_key, action, request_id)` 隔离幂等缓存。
+- 看板 ETag (`atlasFingerprint`) 纳入 `project_id`、`user_id`、`membership_id`、`authz_version` 与 `repo_binding_version`；可靠更新投递按 `session_id` 而非成员名排除触发者，确保同一用户的多个并发 Agent 客户端互不屏蔽更新。
+- 后台维护循环 `maintain()` 按单个 `project_id` 分片加锁扫描，且 `resolve_decision` 在 `accounts` 模式下仅允许当前项目 `owner` 执行并写入 `audit_events`。
+
+### 15.4 前端、客户端与生产部署
+
+- `public/index.html`、`public/style.css`、`public/app.js` 按 `/auth/mode` 自适应渲染 `accounts`（注册/登录/重置、我的项目/加入的项目、待处理邀请、成员与凭据抽屉、账号安全抽屉、深链保护与退出/切换彻底清空状态）与 `local` 模式。
+- `src/client/connection.ts`、`src/client/setup.ts`、`src/client/journal.ts`、`src/client/bridge.ts` 将连接配置与离线日志绑定完整服务端身份上下文；检测到账号、项目、凭据或 `repo_binding_version` 变化时立即中止自动重放并抛出 `JournalContextMismatchError`。
+- 生产部署文件位于 `Dockerfile`、`docker-compose.prod.yml` 与 `deploy/`（Caddy/Nginx、`.env.prod.example`、`backup.sh`、`restore.sh`），运维 CLI 为 `src/cli/admin.ts`，旧库显式迁移 CLI 为 `src/cli/import-legacy.ts`。
+- 新增多用户验证入口：`test:isolation`、`test:accounts`、`test:isolation-full`、`test:accounts-ui`、`test:import-drill`、`test:security-load`，已全部纳入 `npm run verify` 与 CI。
