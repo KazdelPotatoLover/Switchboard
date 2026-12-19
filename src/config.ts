@@ -2,17 +2,179 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { z } from 'zod';
 import type { Actor } from './domain/contracts.js';
+
+export type AuthMode = 'local' | 'accounts';
+
 export const credentialSchema = z.object({
   member: z.string().min(1).max(100), role: z.enum(['human', 'agent']), repo: z.string().min(1).max(200),
   token_hash: z.string().regex(/^[a-f0-9]{64}$/), expires_at: z.iso.datetime(),
 });
 export type Credential = z.infer<typeof credentialSchema>;
+
 export function loadCredentials(path: string): Credential[] {
   return z.array(credentialSchema).min(1).parse(JSON.parse(readFileSync(path, 'utf8')));
 }
+
 export function authenticate(token: string, credentials: Credential[]): Actor | undefined {
   if (!token || token.length > 1024) return undefined;
   const hash = createHash('sha256').update(token).digest();
   const match = credentials.find(c => Date.parse(c.expires_at) > Date.now() && timingSafeEqual(hash, Buffer.from(c.token_hash, 'hex')));
   return match ? { member: match.member, repo: match.repo, role: match.role } : undefined;
+}
+
+export type LocalServerConfig = {
+  authMode: 'local';
+  databaseUrl: string;
+  authFile: string;
+  host: string;
+  port: number;
+  allowedHosts: string[];
+  secureCookies: boolean;
+  trustProxy: boolean;
+};
+
+export type AccountsServerConfig = {
+  authMode: 'accounts';
+  databaseUrl: string;
+  publicUrl: string;
+  publicOrigin: string;
+  instanceId: string;
+  host: string;
+  port: number;
+  allowedHosts: string[];
+  secureCookies: boolean;
+  trustProxy: boolean;
+};
+
+export type ServerConfig = LocalServerConfig | AccountsServerConfig;
+
+const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function parsePort(raw: string | undefined): number {
+  const port = Number(raw ?? 3000);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error('Invalid PREFLIGHT_PORT: must be an integer between 1 and 65535');
+  }
+  return port;
+}
+
+function parseBool(raw: string | undefined, defaultValue: boolean, name: string): boolean {
+  if (raw === undefined || raw === '') return defaultValue;
+  if (raw === 'true') return true;
+  if (raw === 'false') return false;
+  throw new Error(`Invalid ${name}: expected "true" or "false"`);
+}
+
+function parseAllowedHosts(raw: string | undefined, fallback: string[]): string[] {
+  const list = (raw ? raw.split(',') : fallback).map(h => h.trim().toLowerCase()).filter(Boolean);
+  if (!list.length) throw new Error('PREFLIGHT_ALLOWED_HOSTS must contain at least one hostname');
+  for (const host of list) {
+    if (host.includes('://') || host.includes('/') || host.includes(':') || /\s/.test(host)) {
+      throw new Error(`Invalid hostname in PREFLIGHT_ALLOWED_HOSTS: "${host}" (use bare hostname without scheme or port)`);
+    }
+  }
+  return [...new Set(list)];
+}
+
+/**
+ * Strictly resolves server startup configuration.
+ * Never falls back from accounts mode to local file-token mode when configuration is missing or mixed.
+ */
+export function resolveServerConfig(env: NodeJS.ProcessEnv): ServerConfig {
+  const rawMode = env.PREFLIGHT_AUTH_MODE?.trim();
+  const isProd = env.NODE_ENV === 'production';
+
+  let authMode: AuthMode;
+  if (!rawMode) {
+    if (isProd) {
+      throw new Error('PREFLIGHT_AUTH_MODE must be explicitly set ("accounts" or "local") when NODE_ENV=production');
+    }
+    // Backwards compatibility for local dev .env created before multi-user mode.
+    if (env.PREFLIGHT_PUBLIC_URL || env.PREFLIGHT_INSTANCE_ID) {
+      throw new Error('Set PREFLIGHT_AUTH_MODE=accounts explicitly when using PREFLIGHT_PUBLIC_URL or PREFLIGHT_INSTANCE_ID');
+    }
+    authMode = 'local';
+  } else if (rawMode === 'local' || rawMode === 'accounts') {
+    authMode = rawMode;
+  } else {
+    throw new Error(`Invalid PREFLIGHT_AUTH_MODE="${rawMode}": expected "local" or "accounts"`);
+  }
+
+  const databaseUrl = env.DATABASE_URL?.trim();
+  if (!databaseUrl) {
+    throw new Error('DATABASE_URL is required');
+  }
+
+  const host = env.PREFLIGHT_HOST?.trim() || '127.0.0.1';
+  const port = parsePort(env.PREFLIGHT_PORT);
+  const trustProxy = parseBool(env.PREFLIGHT_TRUST_PROXY, false, 'PREFLIGHT_TRUST_PROXY');
+
+  if (authMode === 'local') {
+    if (env.PREFLIGHT_PUBLIC_URL?.trim() || env.PREFLIGHT_INSTANCE_ID?.trim()) {
+      throw new Error('Mixed configuration: PREFLIGHT_PUBLIC_URL and PREFLIGHT_INSTANCE_ID cannot be used in local auth mode');
+    }
+    const authFile = env.PREFLIGHT_AUTH_FILE?.trim();
+    if (!authFile) {
+      throw new Error('PREFLIGHT_AUTH_FILE is required in local auth mode (run npm run setup first)');
+    }
+    const secureCookies = parseBool(env.PREFLIGHT_SECURE_COOKIES, false, 'PREFLIGHT_SECURE_COOKIES');
+    const allowedHosts = parseAllowedHosts(env.PREFLIGHT_ALLOWED_HOSTS, ['127.0.0.1', 'localhost']);
+    return { authMode: 'local', databaseUrl, authFile, host, port, allowedHosts, secureCookies, trustProxy };
+  }
+
+  // Accounts mode: refuse any mixed file-token configuration; never fall back to local auth.
+  if (env.PREFLIGHT_AUTH_FILE?.trim()) {
+    throw new Error('Mixed configuration: PREFLIGHT_AUTH_FILE must not be set when PREFLIGHT_AUTH_MODE=accounts');
+  }
+  const publicUrlRaw = env.PREFLIGHT_PUBLIC_URL?.trim();
+  if (!publicUrlRaw) {
+    throw new Error('PREFLIGHT_PUBLIC_URL is required when PREFLIGHT_AUTH_MODE=accounts');
+  }
+  let parsedPublic: URL;
+  try {
+    parsedPublic = new URL(publicUrlRaw);
+  } catch {
+    throw new Error(`Invalid PREFLIGHT_PUBLIC_URL: "${publicUrlRaw}"`);
+  }
+  if (parsedPublic.protocol !== 'http:' && parsedPublic.protocol !== 'https:') {
+    throw new Error('PREFLIGHT_PUBLIC_URL must use http:// or https://');
+  }
+  if (parsedPublic.pathname !== '/' || parsedPublic.search || parsedPublic.hash) {
+    throw new Error('PREFLIGHT_PUBLIC_URL must be an origin without path, query, or hash (e.g. https://preflight.example.com)');
+  }
+
+  const secureCookies = parseBool(env.PREFLIGHT_SECURE_COOKIES, parsedPublic.protocol === 'https:', 'PREFLIGHT_SECURE_COOKIES');
+  if (isProd && parsedPublic.protocol !== 'https:') {
+    throw new Error('PREFLIGHT_PUBLIC_URL must use https:// when NODE_ENV=production');
+  }
+  if (isProd && !secureCookies) {
+    throw new Error('PREFLIGHT_SECURE_COOKIES must be true when NODE_ENV=production');
+  }
+  if (secureCookies && parsedPublic.protocol !== 'https:') {
+    throw new Error('PREFLIGHT_SECURE_COOKIES=true requires an https:// PREFLIGHT_PUBLIC_URL');
+  }
+
+  const instanceId = env.PREFLIGHT_INSTANCE_ID?.trim();
+  if (!instanceId || !uuidRegex.test(instanceId)) {
+    throw new Error('PREFLIGHT_INSTANCE_ID must be a valid UUID when PREFLIGHT_AUTH_MODE=accounts');
+  }
+
+  const publicHost = parsedPublic.hostname.toLowerCase();
+  const allowedHosts = parseAllowedHosts(env.PREFLIGHT_ALLOWED_HOSTS, [publicHost]);
+  if (!allowedHosts.includes(publicHost)) {
+    throw new Error(`PREFLIGHT_ALLOWED_HOSTS must include PREFLIGHT_PUBLIC_URL hostname "${publicHost}"`);
+  }
+
+  return {
+    authMode: 'accounts',
+    databaseUrl,
+    publicUrl: parsedPublic.origin,
+    publicOrigin: parsedPublic.origin,
+    instanceId: instanceId.toLowerCase(),
+    host,
+    port,
+    allowedHosts,
+    secureCookies,
+    trustProxy,
+  };
 }
