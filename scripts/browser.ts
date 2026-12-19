@@ -47,9 +47,10 @@ try {
   await page.goto(`http://127.0.0.1:${address.port}`);
   await page.locator('#login-panel').waitFor({ state: 'visible' });
   await page.locator('#token').fill(token);
-  await page.getByRole('button', { name: '连接团队' }).click();
+  await page.getByRole('button', { name: '进入观察台' }).click();
   await page.locator('#board').waitFor({ state: 'visible' });
   await page.locator('#findings[data-state=ready]').waitFor();
+  assert.equal(await page.locator('#new-goal, #goal-dialog, #new-milestone').count(), 0, 'Observation board must not render daily planning write controls');
   assert.equal(await page.locator('#findings-change').inputValue(), 'all', 'Agent consensus defaults to the repository timeline');
   assert.equal(await page.locator('.finding').count(), 1);
   assert.deepEqual(await page.locator('.work .badge').allTextContents(), ['协商中', '协商中']);
@@ -138,12 +139,8 @@ try {
   assert.match(await page.locator('#findings').innerText(), /这项工作尚未共享发现/);
   await page.locator('#findings-change').selectOption('all');
   await page.locator('#findings[data-state=ready]').waitFor();
-  await page.getByRole('button', { name: '＋ 登记目标' }).click();
-  await page.locator('#goal-title').fill('<img src=x onerror=alert(1)> 新的计划目标');
-  await page.locator('#goal-objective').fill('可以在没有 Agent 工作时保留计划');
-  await page.locator('#goal-acceptance').fill('满足验收标准');
-  await page.getByRole('button', { name: '保存目标' }).click();
-  await page.locator('#goal-dialog').waitFor({ state: 'hidden' });
+  await service.execute(actor, 'preflight_register_goal', { request_id: randomUUID(), title: '<img src=x onerror=alert(1)> 新的计划目标', objective: '保留历史目标观察能力', acceptance: ['满足验收标准'] });
+  await page.getByRole('button', { name: '刷新', exact: true }).click();
   await page.getByText('<img src=x onerror=alert(1)> 新的计划目标', { exact: true }).waitFor();
   assert.equal(await page.locator('#goals img').count(), 0);
   assert.equal(await page.evaluate(() => localStorage.length + sessionStorage.length), 0);

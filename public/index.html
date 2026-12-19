@@ -3,153 +3,172 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Preflight · 团队工作台</title>
+    <title>Preflight · 协作观察台</title>
     <link rel="stylesheet" href="/style.css" />
     <script src="/app.js" defer></script>
   </head>
   <body>
     <div class="shell">
       <header class="topbar">
-        <a class="brand" href="/" aria-label="Preflight 首页"
-          ><span class="brand-mark">↗</span>Preflight<span class="version"
-            >MVP</span
-          ></a
-        >
+        <a class="brand" href="/" aria-label="Preflight 首页">
+          <span class="brand-mark">↗</span>Preflight<span class="version">OBSERVE</span>
+        </a>
         <div class="connection">
-          <span id="connection-dot" class="dot"></span
-          ><span id="connection">等待连接</span
-          ><button id="logout" class="quiet" hidden>退出</button>
+          <span id="connection-dot" class="dot"></span>
+          <span id="connection">等待连接</span>
+          <button id="logout" class="quiet" hidden>退出</button>
         </div>
       </header>
       <main>
         <section id="login-panel" class="login" hidden>
-          <div class="eyebrow">TEAM COLLABORATION</div>
-          <h1>让每一步工作，<br />都带上团队上下文。</h1>
-          <p class="muted">Agent 共享目标、进展和发现，自行协商并交付。你可以查看协作进展、登记目标。</p>
+          <div class="eyebrow">AGENT COLLABORATION BOARD</div>
+          <h1>各聊各的 Agent，<br />一屏看清协作全貌。</h1>
+          <p class="muted">
+            直接在 Antigravity、Codex 或 dsh 中提需求与反馈；这里自动呈现谁在做什么、是否撞车、踩坑与否定结论。
+          </p>
           <form id="login-form">
-            <label for="token">工作台访问令牌</label
-            ><input
+            <label for="token">观察台访问令牌</label>
+            <input
               id="token"
               type="password"
               autocomplete="off"
               required
               placeholder="输入人类成员的访问令牌"
-            /><button class="primary">连接团队</button>
+            />
+            <button class="primary">进入观察台</button>
           </form>
-          <p class="small muted">
-            访问令牌仅用于本次登录，不保存在浏览器本地。
-          </p>
+          <p class="small muted">访问令牌仅用于本次会话，不保存在浏览器本地。</p>
         </section>
+
         <section id="board" hidden>
-          <div class="heading">
-            <div>
-              <div class="eyebrow">TEAM WORKSPACE</div>
-              <h1>项目工作台</h1>
-              <p id="repo" class="muted"></p>
+          <section class="project-bar" aria-label="项目与接入">
+            <div class="project-bar-main">
+              <div class="project-selector">
+                <label class="sr-only" for="project-select">当前项目</label>
+                <select id="project-select"><option value="">全部项目</option></select>
+                <button id="new-project" class="primary">＋ 新建项目</button>
+                <button id="edit-project" class="secondary" disabled>编辑项目</button>
+              </div>
+              <div class="project-bar-actions">
+                <span id="repo" class="repo-pill"></span>
+                <span id="updated" class="small muted"></span>
+                <button id="refresh" class="secondary">刷新</button>
+              </div>
             </div>
-            <div class="heading-actions">
-              <span id="updated" class="small muted"></span
-              ><button id="refresh" class="secondary">刷新</button
-              ><button id="new-goal" class="primary">＋ 登记目标</button>
-            </div>
-          </div>
-          <section class="planning-panel" aria-labelledby="planning-heading">
-            <div class="section-heading"><h2 id="planning-heading">项目计划</h2><div class="planning-actions"><button id="new-project" class="secondary">新建项目</button><button id="edit-project" class="secondary">编辑项目</button><button id="new-milestone" class="secondary">新建里程碑</button></div></div>
-            <label for="project-select">当前项目</label><select id="project-select"><option value="">全部项目</option></select>
-            <p id="project-description" class="small muted"></p><div id="milestones"></div>
+            <p id="project-description" class="small muted project-desc" hidden></p>
+            <details id="onboarding-details" class="onboarding">
+              <summary>MCP 接入信息（一次性配置给 Antigravity / Codex / dsh）</summary>
+              <div id="onboarding-body" class="onboarding-body"></div>
+            </details>
           </section>
-          <section class="planning-panel" aria-labelledby="runtime-heading"><h2 id="runtime-heading">自动推进状态</h2><p id="runtime-summary" class="small muted"></p><div id="runtimes"></div><div id="stop-controls"></div></section>
+
           <div id="metrics" class="metrics"></div>
+          <section id="collisions" class="collision-banner" aria-live="polite" hidden></section>
+
           <div class="columns">
             <section class="work-section">
-              <div class="section-heading">
-                <h2>目标与工作</h2>
-                <span class="small muted">由团队 Agent 持续更新</span>
+              <div class="toolbar">
+                <div class="filters" role="group" aria-label="筛选工作">
+                  <button class="active" data-filter="all">全部</button>
+                  <button data-filter="active">进行中</button>
+                  <button data-filter="waiting">协商中</button>
+                  <button data-filter="completed">已完成</button>
+                </div>
+                <div class="view-switch">
+                  <label class="sr-only" for="work-view">视图切换</label>
+                  <select id="work-view">
+                    <option value="list">列表视图</option>
+                    <option value="board">看板视图</option>
+                  </select>
+                </div>
               </div>
-              <div class="filters" role="group" aria-label="筛选工作">
-                <button class="active" data-filter="all">全部</button
-                ><button data-filter="active">进行中</button
-                ><button data-filter="waiting">协商中</button
-                ><button data-filter="completed">已完成</button>
-              </div>
-              <div class="planning-actions"><label for="plan-filter">目标状态</label><select id="plan-filter"><option value="all">全部计划</option><option value="backlog">待办</option><option value="ready">就绪</option><option value="paused">暂停</option><option value="cancelled">取消</option><option value="archived">归档</option></select><label for="work-view">任务视图</label><select id="work-view"><option value="list">列表</option><option value="board">看板</option></select></div>
-              <div id="task-board" hidden></div><div id="goals"></div>
+
+              <div id="task-board" hidden></div>
+              <div id="goals"></div>
+
               <section class="findings-section" aria-labelledby="findings-heading">
                 <div class="section-heading">
-                  <h2 id="findings-heading">团队发现</h2>
-                  <span id="finding-count" class="count">0</span>
+                  <div class="section-title-group">
+                    <h2 id="findings-heading">共享知识与踩坑</h2>
+                    <span id="finding-count" class="count">0</span>
+                  </div>
+                  <div class="filters compact" role="group" aria-label="知识类型筛选">
+                    <button class="active" data-finding-filter="all">全部</button>
+                    <button data-finding-filter="negative">否定与踩坑</button>
+                  </div>
                 </div>
                 <div class="findings-controls">
-                  <label for="findings-change">查看范围</label>
+                  <label class="sr-only" for="findings-change">查看范围</label>
                   <select id="findings-change">
-                    <option value="">请选择查看范围</option>
+                    <option value="all">当前范围 · 全部发现</option>
                   </select>
                 </div>
                 <p id="findings-note" class="findings-note"></p>
                 <div id="findings" aria-live="polite"></div>
               </section>
             </section>
+
             <aside>
-              <div class="section-heading">
-                <h2>协作进展</h2>
-                <span id="decision-count" class="count">0</span>
-              </div>
-              <p id="coordination-summary" class="small muted"></p>
-              <div id="decisions" aria-live="polite"></div>
-              <section id="input-gaps-panel" hidden>
-                <h2>目标信息缺口</h2>
-                <p class="small muted">仅需补充目标或变更边界的事项。</p>
-                <div id="input-gaps"></div>
+              <section id="relations-panel" class="side-block" hidden>
+                <div class="section-heading">
+                  <h2>工作关系与分工</h2>
+                  <span id="relation-count" class="count">0</span>
+                </div>
+                <div id="relations"></div>
               </section>
-              <div class="section-heading activity-heading">
-                <h2>最近动态</h2>
-              </div>
-              <div id="events" class="activity"></div>
+
+              <section class="side-block">
+                <div class="section-heading">
+                  <h2>工程协商</h2>
+                  <span id="decision-count" class="count">0</span>
+                </div>
+                <p id="coordination-summary" class="small muted"></p>
+                <div id="decisions" aria-live="polite"></div>
+                <section id="input-gaps-panel" hidden>
+                  <h3>需回原对话澄清的边界</h3>
+                  <p class="small muted">以下事项涉及需求边界或信息缺失，请在对应 Agent 对话中澄清。</p>
+                  <div id="input-gaps"></div>
+                </section>
+              </section>
+
+              <details id="runtime-details" class="side-block side-collapsible">
+                <summary>
+                  <span>同步与执行器状态</span>
+                  <span id="runtime-badge" class="badge">静默</span>
+                </summary>
+                <p id="runtime-summary" class="small muted"></p>
+                <div id="runtimes"></div>
+                <div id="stop-controls"></div>
+              </details>
+
+              <details id="events-details" class="side-block side-collapsible" open>
+                <summary><span>最近动态</span></summary>
+                <div id="events" class="activity"></div>
+              </details>
             </aside>
           </div>
+
           <p class="provenance">
-            进展、预估范围和验证由 Agent 上报。完成表示已报告通过验收，尚不代表
-            Git 合并或独立 CI 验证。
+            进展、声明范围、否定反馈与验证证据均来自 Agent 上报；“已报告完成”不代表代码已合并或独立 CI 通过。
           </p>
         </section>
+
         <p id="message" role="status" aria-live="polite" hidden></p>
       </main>
       <footer>
-        Air traffic control for coding agents.<span>Preflight / 0.1</span>
+        Air traffic control for coding agents.<span>Preflight · Conversation-First</span>
       </footer>
     </div>
-    <dialog id="goal-dialog">
-      <form id="goal-form">
+
+    <dialog id="manage-dialog">
+      <form id="manage-form">
         <div class="section-heading">
-          <h2 id="goal-dialog-title">登记团队目标</h2>
-          <button type="button" id="close-goal" class="quiet" aria-label="关闭">
-            ✕
-          </button>
+          <h2 id="manage-heading"></h2>
+          <button type="button" id="close-manage" class="quiet" aria-label="关闭项目表单">✕</button>
         </div>
-        <label for="goal-project">所属项目</label><select id="goal-project" name="project_id" required></select><label for="goal-state">计划状态</label><select id="goal-state" name="plan_state"><option value="backlog">待办</option><option value="ready">就绪</option><option value="paused">暂停</option><option value="cancelled">取消</option><option value="archived">归档</option></select><label for="goal-priority">优先级</label><select id="goal-priority" name="priority"><option value="1">最高</option><option value="2" selected>高</option><option value="3">普通</option><option value="4">低</option></select><label for="goal-owner">业务责任人</label><input id="goal-owner" name="owner" maxlength="100" /><label for="goal-date">计划日期</label><input id="goal-date" name="due_date" type="date" /><label for="goal-milestone">里程碑</label><select id="goal-milestone" name="milestone_id"></select><label for="goal-kind">需求类型</label><select id="goal-kind" name="kind"><option value="requirement">需求</option><option value="bug">缺陷</option></select><label for="goal-title">目标名称</label
-        ><input
-          id="goal-title"
-          name="title"
-          maxlength="200"
-          required
-          placeholder="例如：修复登录偶发超时"
-        /><label for="goal-objective">期望达到什么结果</label
-        ><textarea
-          id="goal-objective"
-          name="objective"
-          maxlength="2000"
-          required
-        ></textarea
-        ><label for="goal-acceptance">验收条件（每行一条）</label
-        ><textarea
-          id="goal-acceptance"
-          name="acceptance"
-          required
-          placeholder="公共接口保持兼容&#10;相关测试通过"
-        ></textarea
-        ><button class="primary">保存目标</button>
+        <div id="manage-fields"></div>
+        <button class="primary">保存项目</button>
       </form>
     </dialog>
-    <dialog id="manage-dialog"><form id="manage-form"><div class="section-heading"><h2 id="manage-heading"></h2><button type="button" id="close-manage" class="quiet" aria-label="关闭管理表单">✕</button></div><div id="manage-fields"></div><button class="primary">保存</button></form></dialog>
   </body>
 </html>
