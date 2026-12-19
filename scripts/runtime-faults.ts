@@ -24,7 +24,7 @@ import {existsSync} from 'node:fs';
 const send=x=>process.stdout.write(JSON.stringify(x)+'\\n');let serial=0,active,thread='fault-thread';
 createInterface({input:process.stdin}).on('line',line=>{const m=JSON.parse(line);
  if(m.method==='initialize')send({id:m.id,result:{}});
- if(m.method==='thread/start'||m.method==='thread/resume')send({id:m.id,result:{thread:{id:thread}}});
+ if(m.method==='thread/start'||m.method==='thread/resume')send({id:m.id,result:{thread:{id:thread},model:"fixture-model"}});
  if(m.method==='turn/start'){
   const id='turn-'+(++serial);active=id;send({id:m.id,result:{turn:{id,status:'inProgress'}}});
   const text=m.params.input[0].text,board=JSON.parse(text.split('Snapshot:\\n')[1].split('\\nPending updates')[0]);
@@ -51,6 +51,7 @@ try {
   adapter=new AgentRuntime(config);running=adapter.run();
   await wait(async()=>Boolean((await service.project(lead,p.id)).changes[0]?.claim));
   let board=await service.project(lead,p.id);const sessionId=board.changes[0]!.claim!.session_id,leaseId=board.changes[0]!.claim!.id;
+  assert.equal(board.changes[0]?.model_name, 'fixture-model');
   await connection.client`UPDATE work_claims SET expires_at=now()+interval '2 seconds' WHERE id=${leaseId}`;
   await wait(async()=>Date.parse((await service.project(lead,p.id)).changes[0]!.claim?.expires_at??'0')>Date.now()+300000);
   console.log('✓ Simulated long inference does not block real SDK heartbeat and lease renewal');

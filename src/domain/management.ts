@@ -91,7 +91,7 @@ export class Management {
       if (!s) throw new DomainError('SESSION_NOT_FOUND', 'Your session was not found', 404);
       return s;
     }
-    const [s] = await this.db.insert(t.sessions).values({ id: randomUUID(), repo: this.actor.repo, member: this.actor.member, agent_type: agentType, last_seen_at: this.time() }).returning();
+    const [s] = await this.db.insert(t.sessions).values({ id: randomUUID(), repo: this.actor.repo, member: this.actor.member, agent_type: agentType, model_name: this.actor.model_name, last_seen_at: this.time() }).returning();
     return s!;
   }
   private async claimedDuplicates(ids: string[]) {
@@ -233,7 +233,7 @@ export class Management {
     }
     const [lease] = await this.db.insert(t.claims).values({ id: randomUUID(), repo: this.actor.repo, change_id: c.id, session_id: sessionId, member: this.actor.member,
       epoch: c.claim_epoch + 1, expires_at: new Date(this.clock().getTime() + 600000).toISOString() }).returning();
-    const [change] = await this.db.update(t.changes).set({ claim_epoch: c.claim_epoch + 1, version: c.version + 1, updated_at: this.time() }).where(eq(t.changes.id, c.id)).returning();
+    const [change] = await this.db.update(t.changes).set({ model_name: this.actor.model_name ?? null, claim_epoch: c.claim_epoch + 1, version: c.version + 1, updated_at: this.time() }).where(eq(t.changes.id, c.id)).returning();
     await this.db.insert(t.changeSessions).values({ change_id: c.id, session_id: sessionId }).onConflictDoNothing();
     if (c.claim_epoch > 0) {
       const affected = await this.db.select({ decision: t.decisions }).from(t.decisionImpacts).innerJoin(t.decisions, eq(t.decisions.id, t.decisionImpacts.decision_id)).where(and(eq(t.decisionImpacts.change_id, c.id), eq(t.decisions.repo, this.actor.repo), eq(t.decisions.status, 'negotiating')));

@@ -27,6 +27,7 @@ async function main() {
     cwd,
     token,
     clientId: flags['client-id'],
+    modelName: flags.model ?? process.env.PREFLIGHT_MODEL_NAME,
     heartbeatMs: flags['heartbeat-ms'] ? Number(flags['heartbeat-ms']) : undefined,
     inactivityTimeoutMs: flags['idle-ms'] ? Number(flags['idle-ms']) : undefined,
   });

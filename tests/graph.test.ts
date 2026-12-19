@@ -8,6 +8,18 @@ import {
 } from '../public/graph.js';
 
 describe('collaboration flow canvas graph layout', () => {
+  it('shows model names independently of harness, owner, and other sessions', () => {
+    const changes = [
+      { id: 'a', title: 'One', model_name: 'Model X', created_by: 'codex', claim: { member: 'alice' }, lifecycle: 'managed' },
+      { id: 'b', title: 'Two', model_name: 'Model Y', created_by: 'codex' },
+      { id: 'c', title: 'Three', agent_type: 'harness', created_by: 'codex' },
+    ];
+    const graph = buildCollaborationGraph({ changes });
+    expect(graph.nodes.map(n => n.headerLeft)).toEqual(['Model X 负责', 'Model Y', '模型未上报']);
+    const matched = buildCollaborationGraph({ changes }, [], { filterModel: 'Model Y' });
+    expect(matched.nodes.map(n => n.entityId)).toEqual(['b']);
+  });
+
   it('fits all 100 shared-file tasks inside desktop and phone viewports', () => {
     const changes = Array.from({ length: 100 }, (_, i) => ({
       id: String(i), goal_id: 'g' + i, title: 'Task ' + i, created_by: 'm' + i,

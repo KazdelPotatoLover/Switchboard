@@ -1,3 +1,4 @@
+import { modelNameSchema } from '../domain/contracts.js';
 import { spawn, execFile, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { promisify } from 'node:util';
@@ -26,6 +27,10 @@ export async function workspacePermissions(cwd: string): Promise<Record<string, 
 }
 export class CodexClient {
   private process: ChildProcessWithoutNullStreams;
+  modelName?: string;
+  private rememberModel(response: Record<string, unknown>) {
+    this.modelName = modelNameSchema.safeParse(response.model).data;
+  }
   get pid() { return this.process.pid; }
   private failure?: Error;
   private serial = 0;
@@ -88,9 +93,12 @@ export class CodexClient {
   async start(cwd: string, tools: ToolSpec[] = [], instructions = '') {
     const r = await this.request('thread/start', { cwd, approvalPolicy: 'never', ...await workspacePermissions(cwd), developerInstructions: instructions,
       dynamicTools: tools.map(t => ({ ...t, description: t.description ?? t.name, type: 'function' })) });
+    this.rememberModel(r);
     return (r.thread as { id: string }).id;
   }
-  async resume(threadId: string, cwd: string) { await this.request('thread/resume', { threadId, cwd, approvalPolicy: 'never', ...await workspacePermissions(cwd) }); }
+  async resume(threadId: string, cwd: string) {
+    this.rememberModel(await this.request('thread/resume', { threadId, cwd, approvalPolicy: 'never', ...await workspacePermissions(cwd) }));
+  }
   async begin(threadId: string, text: string) {
     const r = await this.request('turn/start', { threadId, input: [{ type: 'text', text }] }); return (r.turn as Turn).id;
   }

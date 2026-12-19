@@ -167,7 +167,19 @@ export class CollaborationService {
         if (existing.request_hash !== hash) throw new DomainError('IDEMPOTENCY_CONFLICT', 'Request ID was already used with different input', 409);
         return existing.response;
       }
-      const result = await this.perform(db, actor, action, redact(parsed));
+      // Attribution is scoped to this write. It never selects a member or authorizes a session.
+      const input = redact(parsed);
+      let model = actor.role === 'agent' && 'model_name' in input ? input.model_name : undefined;
+      if (actor.role === 'agent' && 'session_id' in input && input.session_id) {
+        const owned = and(eq(t.sessions.id, input.session_id), eq(t.sessions.repo, actor.repo), eq(t.sessions.member, actor.member));
+        if (model) {
+          await db.update(t.sessions).set({ model_name: model }).where(owned);
+        } else {
+          const [session] = await db.select({ model: t.sessions.model_name }).from(t.sessions).where(owned);
+          model = session?.model ?? undefined;
+        }
+      }
+      const result = await this.perform(db, { ...actor, model_name: model }, action, input);
       await db.insert(t.mutations).values({ id: randomUUID(), repo: actor.repo, actor: actorKey, action, request_id: requestId, request_hash: hash, response: result });
       return result;
     });
@@ -217,24 +229,32 @@ export class CollaborationService {
             if (participant) {
               sessionId = participant.session_id;
             } else {
-              const [created] = await db.insert(t.sessions).values({ id: randomUUID(), repo: actor.repo, member: actor.member, agent_type: data.agent_type, last_seen_at: this.clock().toISOString() }).returning();
+              const [created] = await db.insert(t.sessions).values({ id: randomUUID(), repo: actor.repo, member: actor.member, agent_type: data.agent_type, model_name: actor.model_name, last_seen_at: this.clock().toISOString() }).returning();
               sessionId = created!.id;
               await db.insert(t.changeSessions).values({ change_id: change.id, session_id: sessionId }).onConflictDoNothing();
             }
           }
+          if (actor.model_name) {
+            await db.update(t.sessions).set({ model_name: actor.model_name }).where(eq(t.sessions.id, sessionId));
+            if (change.claim_epoch === 0 && change.model_name !== actor.model_name) {
+              const [updated] = await db.update(t.changes).set({ model_name: actor.model_name }).where(eq(t.changes.id, change.id)).returning();
+              change = updated!;
+              await this.record(db, actor, 'change.model_updated', change.id, { session_id: sessionId });
+            }
+          }
         } else {
           const timestamp = this.clock().toISOString();
-          const session = requestedSession ?? (await db.insert(t.sessions).values({ id: randomUUID(), repo: actor.repo, member: actor.member, agent_type: data.agent_type, last_seen_at: timestamp }).returning())[0]!;
+          const session = requestedSession ?? (await db.insert(t.sessions).values({ id: randomUUID(), repo: actor.repo, member: actor.member, agent_type: data.agent_type, model_name: actor.model_name, last_seen_at: timestamp }).returning())[0]!;
           sessionId = session.id;
           const [createdGoal] = await db.insert(t.goals).values({
             id: randomUUID(), repo: actor.repo, project_id: project.id, plan_state: 'ready',
-            title: data.title, objective: data.objective, acceptance: data.acceptance, created_by: actor.member,
+            title: data.title, objective: data.objective, acceptance: data.acceptance, created_by: actor.member, model_name: actor.model_name,
             origin_source: 'agent_report', origin_member: actor.member, conversation_key: data.conversation_key, intent_key: data.intent_key,
           }).returning();
           if (!createdGoal) throw new Error('Missing inserted goal');
           goal = createdGoal;
           const [createdChange] = await db.insert(t.changes).values({
-            id: randomUUID(), repo: actor.repo, goal_id: goal.id, title: taskTitle, created_by: actor.member,
+            id: randomUUID(), repo: actor.repo, goal_id: goal.id, title: taskTitle, created_by: actor.member, model_name: actor.model_name,
             status: 'probable', likely_scope: data.likely_scope, error_fingerprints: data.error_fingerprints,
             summary: taskTitle, lifecycle: 'managed', task_acceptance: data.acceptance,
             goal_criteria_indices: data.acceptance.map((_, i) => i), goal_definition_version: goal.definition_version,
@@ -284,7 +304,7 @@ export class CollaborationService {
         if (data.milestone_id) await management.milestone(data.milestone_id, project.id);
         const [goal] = await db.insert(t.goals).values({ id: randomUUID(), repo: actor.repo, project_id: project.id, milestone_id: data.milestone_id,
           plan_state: data.plan_state ?? (data.project_id ? 'backlog' : 'ready'), priority: data.priority, owner: data.owner, due_date: data.due_date, kind: data.kind, title: data.title,
-          objective: data.objective, acceptance: data.acceptance, created_by: actor.member }).returning();
+          objective: data.objective, acceptance: data.acceptance, created_by: actor.member, model_name: actor.model_name }).returning();
         if (!goal) throw new Error('Missing inserted goal');
         await this.record(db, actor, 'goal.created', goal.id, { title: goal.title });
         return { goal };
@@ -302,7 +322,7 @@ export class CollaborationService {
           [session] = await db.select().from(t.sessions).where(and(eq(t.sessions.id, data.session_id), eq(t.sessions.repo, actor.repo), eq(t.sessions.member, actor.member)));
           if (!session) throw new DomainError('SESSION_NOT_FOUND', 'Session was not found', 404);
         } else {
-          [session] = await db.insert(t.sessions).values({ id: randomUUID(), repo: actor.repo, member: actor.member, agent_type: data.agent_type }).returning();
+          [session] = await db.insert(t.sessions).values({ id: randomUUID(), repo: actor.repo, member: actor.member, agent_type: data.agent_type, model_name: actor.model_name }).returning();
         }
         if (!session) throw new Error('Missing session');
         let change;
@@ -312,7 +332,7 @@ export class CollaborationService {
           if (change.goal_id !== goal.id || ['completed', 'abandoned'].includes(change.status)) throw new DomainError('CONFLICT', 'Can only join active work under this goal', 409);
         } else {
           [change] = await db.insert(t.changes).values({ id: randomUUID(), repo: actor.repo, goal_id: goal.id,
-            title: data.title, created_by: actor.member, status: 'probable', likely_scope: data.likely_scope,
+            title: data.title, created_by: actor.member, model_name: actor.model_name, status: 'probable', likely_scope: data.likely_scope,
             error_fingerprints: data.error_fingerprints, branch: data.branch, summary: data.title,
             lifecycle: data.mode ? 'managed' : 'legacy', task_acceptance: data.task_acceptance ?? [], goal_criteria_indices: data.goal_criteria_indices ?? [], goal_definition_version: goal.definition_version }).returning();
         }
@@ -378,7 +398,7 @@ export class CollaborationService {
           await this.change(db, actor, data.feedback.change_id);
           await db.insert(t.feedback).values({ id: randomUUID(), repo: actor.repo, from_change_id: change.id, to_change_id: data.feedback.change_id, member: actor.member, relation: data.feedback.relation });
         }
-        const [updated] = await db.update(t.changes).set({ status: data.status, summary: data.summary,
+        const [updated] = await db.update(t.changes).set({ status: data.status, summary: data.summary, model_name: actor.model_name,
           likely_scope: data.likely_scope ?? change.likely_scope,
           error_fingerprints: data.error_fingerprints ?? change.error_fingerprints,
           verification: data.verification ? { ...data.verification, source: 'agent_report' as const } : null,
@@ -400,7 +420,7 @@ export class CollaborationService {
           if (f.kind === 'failed_attempt' && (!f.conditions || !f.evidence.length)) throw new DomainError('VALIDATION_ERROR', 'Failed attempts require conditions and evidence');
           await this.validateFindingReferences(db, actor, goal.project_id, f);
         }
-        const findings = await db.insert(t.findings).values(data.findings.map(f => ({ ...f, id: randomUUID(), repo: actor.repo, change_id: data.change_id, session_id: data.session_id }))).returning();
+        const findings = await db.insert(t.findings).values(data.findings.map(f => ({ ...f, model_name: actor.model_name, id: randomUUID(), repo: actor.repo, change_id: data.change_id, session_id: data.session_id }))).returning();
         await db.update(t.sessions).set({ last_seen_at: now() }).where(eq(t.sessions.id, data.session_id));
         await this.record(db, actor, 'findings.published', data.change_id, { count: findings.length });
         return { findings };
@@ -424,7 +444,7 @@ export class CollaborationService {
           report_source: 'agent_report',
           reported_by: actor.member,
         };
-        const [finding] = await db.insert(t.findings).values({
+        const [finding] = await db.insert(t.findings).values({ model_name: actor.model_name,
           id: randomUUID(), repo: actor.repo, change_id: data.change_id, session_id: data.session_id,
           kind, content: data.content, confidence, detail: data.reason, conditions: data.conditions,
           evidence: data.evidence, refutes_id: data.refutes_id, supersedes_id: data.supersedes_id, feedback: feedbackMeta,
@@ -446,7 +466,7 @@ export class CollaborationService {
         if (!refRow || refRow.project_id !== changeGoal.project_id) {
           throw new DomainError('FINDING_NOT_FOUND', 'Finding was not found in this project', 404);
         }
-        const [feedback_use] = await db.insert(t.findingFeedbackUses).values({
+        const [feedback_use] = await db.insert(t.findingFeedbackUses).values({ model_name: actor.model_name,
           id: randomUUID(), repo: actor.repo, change_id: data.change_id, session_id: data.session_id,
           finding_id: data.finding_id, member: actor.member, outcome: data.outcome,
           rationale: data.rationale, evidence: data.evidence, report_source: 'agent_report',
@@ -528,7 +548,7 @@ export class CollaborationService {
             status = 'proposed';
           }
         }
-        const [relation] = await db.insert(t.workRelations).values({
+        const [relation] = await db.insert(t.workRelations).values({ model_name: actor.model_name,
           id: randomUUID(), repo: actor.repo, from_change_id: change.id, to_change_id: other.id,
           member: actor.member, relation: data.relation, rationale: data.rationale,
           evidence: data.evidence, status, report_source: 'agent_report',
@@ -600,7 +620,7 @@ export class CollaborationService {
         if (data.option_id && !decision.options.some(o => o.id === data.option_id)) throw new DomainError('VALIDATION_ERROR', 'Option does not belong to this decision');
         const reviews = await db.select().from(t.decisionReviews).where(and(eq(t.decisionReviews.repo, actor.repo), eq(t.decisionReviews.decision_id, decision.id), eq(t.decisionReviews.review_epoch, decision.review_epoch), eq(t.decisionReviews.review_round, decision.review_round)));
         if (reviews.some(r => r.change_id === data.change_id)) throw new DomainError('REVIEW_ALREADY_RECORDED', 'This change already reviewed the current round', 409);
-        const [review] = await db.insert(t.decisionReviews).values({ id: randomUUID(), repo: actor.repo, decision_id: decision.id,
+        const [review] = await db.insert(t.decisionReviews).values({ model_name: actor.model_name, id: randomUUID(), repo: actor.repo, decision_id: decision.id,
           review_epoch: decision.review_epoch, review_round: decision.review_round, change_id: data.change_id, session_id: data.session_id,
           member: actor.member, stance: data.stance, option_id: data.option_id, rationale: data.rationale, evidence: data.evidence }).returning();
         if (!review) throw new Error('Missing review');

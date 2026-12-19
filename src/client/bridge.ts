@@ -4,7 +4,7 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { CallToolRequestSchema, ListToolsRequestSchema, type Tool } from '@modelcontextprotocol/sdk/types.js';
-import { canonical } from '../domain/contracts.js';
+import { canonical, modelNameSchema } from '../domain/contracts.js';
 import { readConnection, sanitizeSecret, type ConnectionConfig } from './connection.js';
 import {
   SAFE_OUTBOX_TOOLS,
@@ -33,6 +33,7 @@ export type BridgeOptions = {
   cwd: string;
   token: string;
   clientId?: string;
+  modelName?: string;
   heartbeatMs?: number;
   inactivityTimeoutMs?: number;
   leaseRenewThresholdMs?: number;
@@ -68,6 +69,7 @@ export class PreflightStdioBridge {
 
   constructor(private options: BridgeOptions) {
     this.connection = readConnection(options.cwd);
+    if (options.modelName !== undefined) options.modelName = modelNameSchema.parse(options.modelName);
     if (!options.token.trim()) {
       throw new Error(`Missing token in environment variable ${this.connection.token_env_var}`);
     }
@@ -129,7 +131,7 @@ export class PreflightStdioBridge {
     for (const clientId of [...this.backlog]) {
       let previous: PreflightStdioBridge | undefined;
       try {
-        previous = new PreflightStdioBridge({ ...this.options, clientId });
+        previous = new PreflightStdioBridge({ ...this.options, clientId, modelName: undefined });
         if (pendingOutbox(previous.journal).length) {
           const client = await previous.connectUpstream();
           const result = await previous.replayPending(client);
@@ -175,6 +177,7 @@ export class PreflightStdioBridge {
         project_id: this.connection.project_id,
         instance_id: instanceId,
         agent_type: 'stdio-bridge',
+        model_name: this.options.modelName,
         capabilities: BRIDGE_CAPABILITIES,
       });
       if (opened.isError) throw new Error(`Failed to open runtime session: ${this.parseErrorCode(opened)}`);
@@ -366,7 +369,11 @@ export class PreflightStdioBridge {
     this.lifecycle.touch();
     const requestId = typeof rawArgs.request_id === 'string' ? rawArgs.request_id : randomUUID();
     const isSafe = SAFE_OUTBOX_TOOLS.has(name);
-    const business = READ_TOOLS.has(name) ? rawArgs : { ...rawArgs, request_id: requestId };
+    // Persist the chosen model with the original operation, including offline writes.
+    const business = READ_TOOLS.has(name) ? rawArgs : {
+      ...(this.options.modelName ? { model_name: this.options.modelName } : {}),
+      ...rawArgs, request_id: requestId,
+    };
     const existing = isSafe && this.journal.outbox.find(e => e.tool === name && e.request_id === requestId);
     if (existing && canonical(existing.args) !== canonical(stripRuntimeArgs(business))) {
       return { isError: true, content: [{ type: 'text', text: JSON.stringify({ error: { code: 'IDEMPOTENCY_CONFLICT', message: 'Request ID reused with different input' } }) }] };

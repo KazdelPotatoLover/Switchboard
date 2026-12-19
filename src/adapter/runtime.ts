@@ -202,7 +202,12 @@ export class AgentRuntime {
   }
   private async call<T>(name: string, args: Record<string, unknown> = {}, requestId?: string): Promise<T> {
     const read = ['preflight_get_project','preflight_get_context','preflight_search_findings','preflight_get_updates'].includes(name);
-    const result = await this.mcp.callTool({ name, arguments: { ...args, ...(read ? {} : { request_id: requestId ?? randomUUID() }) } });
+    const reportedModel = this.codex?.modelName;
+    const result = await this.mcp.callTool({ name, arguments: {
+      ...args,
+      ...(!read && reportedModel ? { model_name: reportedModel } : {}),
+      ...(read ? {} : { request_id: requestId ?? randomUUID() }),
+    } });
     if (result.isError) {
       const content = result.content as { type: string; text?: string }[];
       const error = JSON.parse(content[0]?.text ?? '{}').error as { code: string; message: string };

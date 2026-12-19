@@ -26,7 +26,7 @@ function makeChange(overrides: Partial<Change> = {}): Change {
     goal_criteria_indices: [0],
     definition_version: 1,
     goal_definition_version: 1,
-    claim_epoch: 0,
+    model_name: null, claim_epoch: 0,
     ...overrides,
   };
 }

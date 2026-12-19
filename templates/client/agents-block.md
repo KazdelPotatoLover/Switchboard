@@ -4,6 +4,7 @@
 - 绑定项目：`{{PROJECT_ID}}`（仓库：`{{REPO}}`，成员：`{{MEMBER}}`，MCP：`{{SERVER_URL}}`）
 - 主线原则：始终优先服务**当前用户的本次对话请求**，不得擅自切换到同伴任务或修改同伴目标。
 - 身份维护：为当前对话维护稳定 UUID `conversation_key`，为每个独立需求维护 `intent_key`；重试同一写操作复用原 `request_id`。用户纠正原需求时调用 `preflight_update_intent` 更新原目标；提出独立新需求时使用新的 `intent_key`。对话重启或压缩后，先查询已登记的目标/工作再继续，避免重复登记。
+- 模型标注：能确认当前模型名或 ID 时，在登记、认领、汇报和发布反馈等写操作中传入 `model_name`，切换模型后同步更新。未知时省略，禁止用客户端名称、成员账号或猜测值代填。
 - 标准步骤：
   1. 调查或改代码前先调用 `preflight_begin_work`（附 `project_id`、`conversation_key`、`intent_key`、清晰 `acceptance` 和预估 `likely_scope`）。
   2. 先阅读返回的 `related_work` 与 `knowledge`（历史 Findings / 踩坑 / 用户否定方向）：

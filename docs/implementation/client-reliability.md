@@ -19,6 +19,10 @@ npm --silent --prefix /absolute/path/to/preflight run client:bridge -- --cwd /ab
 
 启动参数还包括 `--client-id <UUID>`、`--heartbeat-ms 25000` 和 `--idle-ms 600000`。诊断写入 stderr。
 
+## 模型标注
+
+客户端能提供实际模型名时，优先在每次写工具调用中传入 `model_name`。固定使用单个模型的桥接进程可以用 `--model "模型名"` 指定默认值，或由父进程传入 `PREFLIGHT_MODEL_NAME`。优先级为单次调用、命令行参数、环境变量。这些设置只用于展示，不会修改推理配置。离线补传沿用原始请求记录的模型。
+
 ## 多对话与重启
 
 日志位于目标仓库的 `.preflight/bridge-journals/<client_id>.json`，权限为 `0600`。同一台机器上，桥接用独立锁文件防止多个进程同时写同一份日志。不要删除运行中实例的锁文件。

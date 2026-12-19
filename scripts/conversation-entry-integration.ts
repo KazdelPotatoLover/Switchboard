@@ -121,7 +121,7 @@ try {
     acceptance: ['Login succeeds under load', 'Unit tests pass'],
     likely_scope: ['src/auth/login.ts'],
     error_fingerprints: ['LOGIN_POOL_TIMEOUT'],
-    agent_type: 'codex',
+    agent_type: 'codex', model_name: 'model-planner',
   };
   const started = await call<BeginWorkResult>(alice, 'preflight_begin_work', beginPayload);
   assert.equal(started.goal.plan_state, 'ready');
@@ -130,6 +130,8 @@ try {
   assert.equal(started.goal.conversation_key, convA);
   assert.equal(started.goal.intent_key, intentA);
   assert.equal(started.change.lifecycle, 'managed');
+  assert.equal(started.goal.model_name, 'model-planner');
+  assert.equal(started.change.model_name, 'model-planner');
   assert.equal(started.change.status, 'probable');
   assert.deepEqual(started.change.goal_criteria_indices, [0, 1]);
   assert.equal(started.claim, null);
@@ -171,8 +173,9 @@ try {
   });
   assert.equal(ctx.goal.id, started.goal.id);
   const claimed = await write<ClaimResult>(alice, 'preflight_manage_claim', {
-    operation: 'claim', change_id: started.change.id, expected_version: started.change.version, session_id: started.session_id,
+    operation: 'claim', model_name: 'model-builder', change_id: started.change.id, expected_version: started.change.version, session_id: started.session_id,
   });
+  assert.equal(claimed.change.model_name, 'model-builder');
   await write(alice, 'preflight_publish_findings', {
     change_id: started.change.id, session_id: started.session_id,
     findings: [{ kind: 'root_cause', content: 'Pool client leaked on rejected auth retry', confidence: 0.95 }],
@@ -196,6 +199,7 @@ try {
       lease_id: claimed.claim.id, lease_epoch: claimed.claim.epoch,
       expected_version: currentChange.version, status, summary: `Moved to ${status}`,
       ...(status === 'completed' ? {
+        model_name: 'model-reviewer',
         collaboration_effect: { extra_user_actions: 0, avoided_work: [
           { step: 'investigation', evidence: { description: 'Reused peer trace token=TEST_PLACEHOLDER' } },
         ] },
@@ -211,6 +215,16 @@ try {
     });
     currentChange = res.change;
   }
+
+  const attribution = await service.project({ repo, role: 'human', member: 'lead' }, projA.id);
+  const session = attribution.sessions.find(s => s.id === started.session_id);
+  assert.equal(session?.model_name, 'model-reviewer');
+  assert.equal(session?.member, 'alice');
+  assert.equal(session?.agent_type, 'codex');
+  assert.equal(attribution.changes.find(c => c.id === started.change.id)?.model_name, 'model-reviewer');
+  const records = await service.readFindings({ repo, role: 'human', member: 'lead' }, { scope: 'change', change_id: started.change.id });
+  assert.equal(records.findings[0]?.model_name, 'model-builder');
+  console.log('✓ Model changes preserve the original goal, historical finding, member and harness attribution');
 
   const metrics = await collaborationMetrics(connection.db, repo, projA.id);
   assert.equal(metrics.totals.requirements_with_action_counts, 1);

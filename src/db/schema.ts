@@ -12,6 +12,7 @@ export const milestones = pgTable('milestones', {
   due_date: text('due_date'), state: text('state').notNull().default('planned'), version: integer('version').notNull().default(1),
 });
 export const goals = pgTable('goals', {
+  model_name: text('model_name'),
   ...identity(), title: text('title').notNull(), objective: text('objective').notNull(),
   acceptance: jsonb('acceptance').$type<string[]>().notNull(), created_by: text('created_by').notNull(),
   project_id: uuid('project_id').notNull().references(() => projects.id), milestone_id: uuid('milestone_id').references(() => milestones.id),
@@ -22,10 +23,12 @@ export const goals = pgTable('goals', {
   conversation_key: uuid('conversation_key'), intent_key: uuid('intent_key'),
 });
 export const sessions = pgTable('sessions', {
+  model_name: text('model_name'),
   ...identity(), member: text('member').notNull(), agent_type: text('agent_type').notNull(),
   last_seen_at: timestamp('last_seen_at', { withTimezone: true, mode: 'string' }).notNull().defaultNow(),
 });
 export const changes = pgTable('changes', {
+  model_name: text('model_name'),
   ...identity(), goal_id: uuid('goal_id').notNull().references(() => goals.id), title: text('title').notNull(),
   status: text('status').notNull(), created_by: text('created_by').notNull(), version: integer('version').notNull().default(1),
   likely_scope: jsonb('likely_scope').$type<string[]>().notNull(),
@@ -49,6 +52,7 @@ export const changeSessions = pgTable('change_sessions', {
   change_id: uuid('change_id').notNull().references(() => changes.id), session_id: uuid('session_id').notNull().references(() => sessions.id),
 }, t => [primaryKey({ columns: [t.change_id, t.session_id] })]);
 export const findings = pgTable('findings', {
+  model_name: text('model_name'),
   ...identity(), change_id: uuid('change_id').notNull().references(() => changes.id),
   session_id: uuid('session_id').notNull().references(() => sessions.id),
   kind: text('kind').notNull(), content: text('content').notNull(), confidence: jsonb('confidence').$type<number>().notNull(),
@@ -67,6 +71,7 @@ export const decisions = pgTable('decisions', {
   resolved_at: timestamp('resolved_at', { withTimezone: true, mode: 'string' }), version: integer('version').notNull().default(1),
 });
 export const decisionReviews = pgTable('decision_reviews', {
+  model_name: text('model_name'),
   ...identity(), decision_id: uuid('decision_id').notNull().references(() => decisions.id),
   review_epoch: integer('review_epoch').notNull(), review_round: integer('review_round').notNull(),
   change_id: uuid('change_id').notNull().references(() => changes.id), session_id: uuid('session_id').notNull().references(() => sessions.id),
@@ -81,6 +86,7 @@ export const feedback = pgTable('relation_feedback', {
   to_change_id: uuid('to_change_id').notNull().references(() => changes.id), member: text('member').notNull(), relation: text('relation').notNull(),
 });
 export const workRelations = pgTable('work_relations', {
+  model_name: text('model_name'),
   ...identity(), from_change_id: uuid('from_change_id').notNull().references(() => changes.id),
   to_change_id: uuid('to_change_id').notNull().references(() => changes.id), member: text('member').notNull(),
   relation: text('relation').notNull(), rationale: text('rationale').notNull(),
@@ -91,6 +97,7 @@ export const workRelations = pgTable('work_relations', {
   supersedes_id: uuid('supersedes_id'),
 });
 export const findingFeedbackUses = pgTable('finding_feedback_uses', {
+  model_name: text('model_name'),
   ...identity(), change_id: uuid('change_id').notNull().references(() => changes.id),
   session_id: uuid('session_id').notNull().references(() => sessions.id),
   finding_id: uuid('finding_id').notNull().references(() => findings.id),

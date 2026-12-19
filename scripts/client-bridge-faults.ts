@@ -88,7 +88,7 @@ async function spawnBridgeClient(opts: { cwd: string; tokenEnv: string; token: s
     command: process.execPath,
     args: [
       '--import', 'tsx', 'scripts/client-bridge.ts',
-      '--cwd', opts.cwd,
+      '--cwd', opts.cwd, '--model', 'bridge-fixture',
       ...(opts.clientId ? ['--client-id', opts.clientId] : []),
       ...(opts.idleMs ? ['--idle-ms', String(opts.idleMs)] : []),
       ...(opts.heartbeatMs ? ['--heartbeat-ms', String(opts.heartbeatMs)] : []),
@@ -136,6 +136,7 @@ try {
     likely_scope: ['src/auth.ts'],
   });
   assert.equal(requests.filter(n => n === 'preflight_begin_work').length, 1);
+  assert.equal((await service.project(human, proj.id)).changes.find(c => c.id === workA.change.id)?.model_name, 'bridge-fixture');
   const feedback = await call<{ finding: { content: string } }>(a.client, 'preflight_record_feedback', {
     change_id: workA.change.id, session_id: workA.session_id,
     content: 'Reject token=TEST_PLACEHOLDER', reason: null, conditions: 'Local', basis: 'user_feedback', disposition: 'rejected',
@@ -262,6 +263,7 @@ try {
   await next.client.listTools();
   const recovered = await service.project(human, proj.id);
   assert.equal(recovered.goals.filter(g => g.title === 'Offline restart').length, 1);
+  assert.equal(recovered.goals.find(g => g.title === 'Offline restart')?.model_name, 'bridge-fixture');
   assert.equal(recovered.collaboration.relations.length, 0);
   console.log('✓ Single dispatch, exclusive ownership, peer delivery, idle start_work release and anonymous restart recovery');
 } finally {

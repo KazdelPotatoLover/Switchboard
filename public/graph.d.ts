@@ -62,7 +62,9 @@ export interface PlacedEdge extends GraphEdge {
   path: string;
 }
 
+export function modelLabel(record?: { model_name?: string | null }): string;
 export interface BuildGraphOptions {
+  filterModel?: string;
   filterMember?: string;
   filterModule?: string;
   selectedNodeId?: string | null;

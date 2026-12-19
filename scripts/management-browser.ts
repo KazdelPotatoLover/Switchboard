@@ -68,7 +68,7 @@ try {
   const p = (await service.project(human)).projects[0];
   assert(p);
   assert.equal(await page.locator('#project-select').inputValue(), p.id);
-  assert.match(await page.locator('#empty-canvas').innerText(), /Antigravity/);
+  assert.match(await page.locator('#empty-canvas').innerText(), /编程对话/);
 
   // Quoted XSS attribute escaping + version conflict preserves typed input.
   await page.locator('#edit-project').click();
@@ -87,17 +87,17 @@ try {
   // Three Agents collaborating via conversation entry!
   const agyWork = await service.execute(alice, 'preflight_begin_work', {
     request_id: randomUUID(), project_id: p.id, conversation_key: randomUUID(), intent_key: randomUUID(),
-    title: '重构登录连接池与超时', objective: '避免高并发登录超时', acceptance: ['压测 < 2s'],
+    model_name: 'Gemini 2.5 Pro', title: '重构登录连接池与超时', objective: '避免高并发登录超时', acceptance: ['压测 < 2s'],
     likely_scope: ['src/auth/login.ts', 'src/db/pool.ts'],
   }) as BeginRes;
   const codexWork = await service.execute(bob, 'preflight_begin_work', {
     request_id: randomUUID(), project_id: p.id, conversation_key: randomUUID(), intent_key: randomUUID(),
-    title: '接入 SSO 刷新与埋点', objective: '记录登录延迟并支持无感续期', acceptance: ['埋点上报准确'],
+    model_name: 'GPT-5', title: '接入 SSO 刷新与埋点', objective: '记录登录延迟并支持无感续期', acceptance: ['埋点上报准确'],
     likely_scope: ['src/auth/login.ts', 'src/metrics.ts'],
   }) as BeginRes;
   const dshWork = await service.execute(carol, 'preflight_begin_work', {
     request_id: randomUUID(), project_id: p.id, conversation_key: randomUUID(), intent_key: randomUUID(),
-    title: '补充登录回归测试夹具', objective: '覆盖超时与续期场景', acceptance: ['单测全绿'],
+    model_name: 'Claude Sonnet 4', title: '补充登录回归测试夹具', objective: '覆盖超时与续期场景', acceptance: ['单测全绿'],
     likely_scope: ['tests/auth.test.ts'],
   }) as BeginRes;
 
@@ -140,6 +140,15 @@ try {
   await page.locator(`[data-node-id="work:${agyWork.change.id}"]`).waitFor({ state: 'attached' });
   await page.locator(`[data-node-id="pitfall:${rejection.id}"]`).waitFor({ state: 'attached' });
 
+  const workLabel = await page.locator(`[data-node-id="work:${agyWork.change.id}"]`).textContent();
+  assert.match(workLabel ?? '', /Gemini 2.5 Pro 负责/);
+  assert(!workLabel?.includes('antigravity'));
+  assert.match(await page.locator(`[data-node-id="pitfall:${rejection.id}"]`).textContent() ?? '', /Gemini 2.5 Pro/);
+  await page.locator('#filter-member').selectOption('model:GPT-5');
+  assert.equal(await page.locator('#canvas-a11y button[data-node-id^="work:"]').count(), 1);
+  await page.locator('#clear-filters').click();
+  await page.locator(`[data-node-id="work:${agyWork.change.id}"]`).waitFor({ state: 'attached' });
+
   // Verify floating collision chip + real pointer drag pan + wheel zoom on 2D Canvas.
   assert.match(await page.locator('#status-bar').innerText(), /范围重叠/);
   const canvasBox = await page.locator('#flow-canvas').boundingBox();
@@ -168,12 +177,13 @@ try {
   assert.match(pitfallText, /用户反馈/);
   assert.match(pitfallText, /已否定/);
   assert.match(pitfallText, /未提供原因/);
-  assert.match(pitfallText, /codex：已采用/);
+  assert.match(pitfallText, /GPT-5：已采用/);
 
   // Inspect work node -> drawer shows confirmed collaboration + overlapping file highlight.
   await page.locator(`[data-node-id="work:${agyWork.change.id}"]`).dispatchEvent('click');
   const workText = await page.locator('#drawer').innerText();
-  assert.match(workText, /执行责任：antigravity/);
+  assert.match(workText, /Gemini 2.5 Pro/);
+  assert.match(workText, /负责成员：antigravity/);
   assert.match(workText, /双方已确认/);
   assert.equal(await page.locator('#drawer .overlap-file').count(), 1);
 

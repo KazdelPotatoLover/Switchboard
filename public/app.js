@@ -5,6 +5,7 @@ import {
   fitGraph,
   isNegativeFinding,
   layoutCollaborationGraph,
+  modelLabel,
 } from "/graph.js";
 import { hitTestNode, renderCanvasFrame } from "/canvas-renderer.js";
 
@@ -68,6 +69,7 @@ const eventLabels = {
   "claim.renewed": "续期了执行责任",
   "claim.released": "释放了执行责任",
   "claim.expired": "执行租约已过期",
+  "change.model_updated": "更新了工作模型",
   "change.created": "开始了工作",
   "change.joined": "加入了工作",
   "change.updated": "更新了进展",
@@ -165,7 +167,7 @@ let tipY = 0;
 let cachedWrapW = 0;
 let cachedWrapH = 0;
 let canvasSearchQuery = "";
-let filterMember = "";
+let filterIdentity = "";
 let filterModule = "";
 let searchHighlightIds = new Set();
 let lastBuiltFileStats = [];
@@ -235,7 +237,7 @@ function clearSession() {
   lastGraphSignature = "";
   hoveredNodeId = null;
   canvasSearchQuery = "";
-  filterMember = "";
+  filterIdentity = "";
   filterModule = "";
   searchHighlightIds = new Set();
   lastBuiltFileStats = [];
@@ -305,15 +307,15 @@ function paintImmediate() {
 }
 
 function graphSignature(atlas, findings) {
-  const neg = (findings ?? []).filter(isNegativeFinding).map((f) => `${f.id}:${f.kind}:${f.feedback?.disposition ?? ""}`);
+  const neg = (findings ?? []).filter(isNegativeFinding).map((f) => `${f.id}:${f.model_name}:${f.kind}:${f.feedback?.disposition ?? ""}`);
   return JSON.stringify({
     p: atlas?.projects?.length ?? 0,
     sp: selectedProject,
-    fm: filterMember,
+    fm: filterIdentity,
     fmod: filterModule,
     sel: drawerState?.mode === "node" ? drawerState.nodeId : "",
-    g: (atlas?.goals ?? []).map((g) => `${g.id}:${g.version}:${g.progress}:${g.plan_state}`),
-    c: (atlas?.changes ?? []).map((c) => `${c.id}:${c.version}:${c.status}:${c.claim?.member ?? ""}:${c.claim_state ?? ""}:${c.waiting_for_coordination ? 1 : 0}:${(c.likely_scope ?? []).join(",")}`),
+    g: (atlas?.goals ?? []).map((g) => `${g.id}:${g.model_name}:${g.version}:${g.progress}:${g.plan_state}`),
+    c: (atlas?.changes ?? []).map((c) => `${c.id}:${c.model_name}:${c.version}:${c.status}:${c.claim?.member ?? ""}:${c.claim_state ?? ""}:${c.waiting_for_coordination ? 1 : 0}:${(c.likely_scope ?? []).join(",")}`),
     r: (atlas?.collaboration?.relations ?? []).map((r) => `${r.id}:${r.status}:${r.stale ? 1 : 0}`),
     blockers: (atlas?.changes ?? []).map((c) => c.blocked_reasons),
     u: (atlas?.collaboration?.feedback_uses ?? []).map((u) => `${u.id}:${u.outcome}`),
@@ -380,6 +382,9 @@ function updateSearchHighlights(jumpToFirst = false) {
       const hay = [
         n.label,
         n.headerLeft,
+        n.ref?.claim?.member,
+        n.ref?.created_by,
+        n.ref?.member,
         n.footer,
         ...(n.ref?.likely_scope ?? []),
         n.ref?.file ?? "",
@@ -397,7 +402,7 @@ function updateSearchHighlights(jumpToFirst = false) {
       }
     }
   }
-  $("clear-filters").hidden = !canvasSearchQuery && !filterMember && !filterModule;
+  $("clear-filters").hidden = !canvasSearchQuery && !filterIdentity && !filterModule;
   schedulePaint();
 }
 
@@ -411,17 +416,17 @@ function renderCanvasNav() {
   const members = [...new Set(project.changes.flatMap((c) => [c.claim?.member, c.created_by]).filter(Boolean))].sort();
   const modules = [...new Set(project.changes.flatMap((c) => (c.likely_scope ?? []).map(extractModulePrefix)))].sort();
 
-  const memSel = $("filter-member");
-  const prevMem = filterMember;
-  memSel.replaceChildren();
-  for (const [val, label] of [["", "全部成员"], ...members.map((m) => [m, m])]) {
-    const opt = document.createElement("option");
-    opt.value = val;
-    opt.textContent = label;
-    memSel.append(opt);
+  const models = [...new Set(project.changes.map(modelLabel))].sort();
+  const identitySel = $("filter-member");
+  identitySel.replaceChildren(new Option("全部模型", ""));
+  for (const [key, label, values] of [["model", "模型", models], ["member", "成员账号", members]]) {
+    const group = document.createElement("optgroup");
+    group.label = label;
+    for (const value of values) group.append(new Option(value, key + ":" + value));
+    identitySel.append(group);
   }
-  filterMember = members.includes(prevMem) ? prevMem : "";
-  memSel.value = filterMember;
+  identitySel.value = filterIdentity;
+  if (identitySel.selectedIndex < 0) identitySel.value = filterIdentity = "";
 
   const modSel = $("filter-module");
   const prevMod = filterModule;
@@ -434,7 +439,7 @@ function renderCanvasNav() {
   }
   filterModule = modules.includes(prevMod) ? prevMod : "";
   modSel.value = filterModule;
-  $("clear-filters").hidden = !canvasSearchQuery && !filterMember && !filterModule;
+  $("clear-filters").hidden = !canvasSearchQuery && !filterIdentity && !filterModule;
 }
 
 function renderCanvas(force = false) {
@@ -445,7 +450,8 @@ function renderCanvas(force = false) {
   }
   lastGraphSignature = sig;
   const built = buildCollaborationGraph(project, findingData?.findings ?? [], {
-    filterMember,
+    filterModel: filterIdentity.startsWith("model:") ? filterIdentity.slice(6) : "",
+    filterMember: filterIdentity.startsWith("member:") ? filterIdentity.slice(7) : "",
     filterModule,
     selectedNodeId: drawerState?.mode === "node" ? drawerState.nodeId : null,
   });
@@ -475,7 +481,7 @@ function renderCanvas(force = false) {
     const card = el("div", "empty-card");
     if (!project.projects.length) {
       card.append(el("h2", "", "先建一个协作项目"));
-      card.append(el("p", "", `当前凭据绑定仓库 ${project.repo}。新建项目后，直接回到 Antigravity / Codex / dsh 对话开工即可。`));
+      card.append(el("p", "", `当前凭据绑定仓库 ${project.repo}。新建项目后，回到编程对话即可开工。`));
       const btn = el("button", "primary", "＋ 新建项目");
       btn.addEventListener("click", () => openProjectDialog());
       card.append(btn);
@@ -487,7 +493,7 @@ function renderCanvas(force = false) {
         el(
           "p",
           "",
-          "不需要在网页填目标或设 ready。直接在你的 Antigravity、Codex 或 dsh 对话里提需求，工作流和碰撞提醒会自动长在这里。",
+          "在编程对话里提出需求。Agent 登记工作后，这里会显示模型、任务依赖和重叠提醒。",
         ),
       );
       if (activeProj) {
@@ -663,7 +669,7 @@ function buildFindingCard(finding, expanded = false) {
     tags.append(el("span", "badge warn", statusLabels[finding.feedback.disposition] ?? finding.feedback.disposition));
   }
   const timeStr = new Date(finding.created_at).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" });
-  top.append(tags, el("span", "finding-brief-meta", `${finding.member} · ${timeStr}`));
+  top.append(tags, el("span", "finding-brief-meta", `${modelLabel(finding)} · ${timeStr}`));
   const preview = el("p", "finding-preview", finding.content);
   summary.append(top, preview);
   card.append(summary);
@@ -699,17 +705,18 @@ function buildFindingCard(finding, expanded = false) {
       el(
         "p",
         "small",
-        `采用记录：${finding.uses.map((u) => `${u.member}：${outcomeLabels[u.outcome] ?? u.outcome}（${u.rationale}）`).join("；")}`,
+        `采用记录：${finding.uses.map((u) => `${modelLabel(u)}：${outcomeLabels[u.outcome] ?? u.outcome}（${u.rationale}）`).join("；")}`,
       ),
     );
   }
 
   const meta = el("div", "finding-source");
   meta.append(el("strong", "", finding.change_title));
-  meta.append(el("span", "", `${finding.member} · ${finding.agent_type}`));
+  meta.append(el("span", "", `${modelLabel(finding)} · 成员 ${finding.member}`));
   meta.append(el("time", "", new Date(finding.created_at).toLocaleString("zh-CN")));
   const dl = document.createElement("dl");
   for (const [k, v] of [
+    ["客户端", finding.agent_type],
     ["Finding", finding.id],
     ["Change", finding.change_id],
     ["Session", finding.session_id],
@@ -736,7 +743,7 @@ function buildDecisionCard(decision) {
   const required = decision.required_change_ids ?? decision.affected_change_ids ?? [];
   card.append(el("p", "small muted", `第 ${decision.review_round ?? 1}/${decision.round_limit ?? 3} 轮 · ${reviews.length}/${required.length} 项已答复`));
   if (reviews.length) {
-    card.append(el("p", "small", `已答复：${reviews.map((r) => `${r.member}（${r.stance === "accept" ? "同意" : "异议"}）`).join("；")}`));
+    card.append(el("p", "small", `已答复：${reviews.map((r) => `${modelLabel(r)}（${r.stance === "accept" ? "同意" : "异议"}）`).join("；")}`));
   }
   if (missing.length) {
     card.append(el("p", "small muted", `待答复：${missing.map(workLabel).join("；")}`));
@@ -773,7 +780,7 @@ function buildDecisionCard(decision) {
   for (const r of reviews) {
     const box = el("div", "coordination-review");
     const opt = decision.options.find((o) => o.id === r.option_id);
-    box.append(el("h4", "", `${r.member} · ${r.stance === "accept" ? "同意" : "异议"}${opt ? ` · ${opt.label}` : ""}`));
+    box.append(el("h4", "", `${modelLabel(r)} · ${r.stance === "accept" ? "同意" : "异议"}${opt ? ` · ${opt.label}` : ""}`));
     box.append(el("p", "small prewrap", r.rationale));
     for (const [k, label] of [
       ["goal_alignment", "目标一致性"],
@@ -829,7 +836,7 @@ function renderDrawer() {
       el(
         "p",
         "small muted",
-        "把 MCP 地址与各自 Agent Token 配给 Antigravity / Codex / dsh 后，日常只需直接在原对话里提需求与反馈，无需回网页填表。",
+        "在编程客户端配置 MCP 地址和各自的 Agent 令牌。客户端通过 model_name 上报模型名，未上报时画板会注明。",
       ),
     );
     body.append(sec);
@@ -937,13 +944,13 @@ function renderDrawer() {
     const rtList = el("div", "");
     rtList.id = "runtimes";
     for (const rt of r?.runtimes ?? []) {
-      const member = project.sessions.find((s) => s.id === rt.session_id)?.member ?? rt.session_id.slice(0, 8);
+      const session = project.sessions.find((s) => s.id === rt.session_id);
       const state = rt.unresponsive
         ? "心跳中断，执行状态未知"
         : ({ waiting: "等待工作", running: "正在执行", stopped: "已停止", error: "运行异常", budget_exhausted: "达到预算" })[
             rt.state
           ] ?? rt.state;
-      rtList.append(el("p", `small${rt.unresponsive ? " blocked" : ""}`, `${member} · ${state}（${rt.pending_updates} 条待确认）`));
+      rtList.append(el("p", `small${rt.unresponsive ? " blocked" : ""}`, `${modelLabel(session)} · ${session?.member ?? rt.session_id.slice(0, 8)} · ${state}（${rt.pending_updates} 条待确认）`));
     }
     if (!(r?.runtimes ?? []).length) rtList.append(el("p", "small muted", "当前无后台执行器，直接通过 HTTP MCP 协作。"));
     rtSec.append(rtList);
@@ -956,10 +963,10 @@ function renderDrawer() {
         project.projects.some((p) => p.id === s.aggregate_id && p.version === s.version),
     );
     for (const s of stops) {
-      const member = project.sessions.find((row) => row.id === s.session_id)?.member ?? s.session_id.slice(0, 8);
+      const session = project.sessions.find((row) => row.id === s.session_id);
       const outcomeText =
         s.outcome === "stopped" ? "适配器报告已停止" : s.outcome === "superseded" ? "旧意图已被替代" : "执行停止尚未确认";
-      stopList.append(el("p", `small${s.outcome === "stopped" ? " muted" : " blocked"}`, `停止同步 · ${member}：${outcomeText}`));
+      stopList.append(el("p", `small${s.outcome === "stopped" ? " muted" : " blocked"}`, `停止同步 · ${modelLabel(session)} · ${s.session_id.slice(0, 8)}：${outcomeText}`));
     }
     rtSec.append(stopList);
     body.append(rtSec);
@@ -969,7 +976,7 @@ function renderDrawer() {
     evSec.append(el("h3", "", "最近动态"));
     for (const e of project.events.slice(0, 15)) {
       const row = el("div", "event-row");
-      row.append(document.createTextNode(`${e.actor} ${eventLabels[e.action] ?? e.action}`));
+      row.append(document.createTextNode(`${e.data?.model_name ?? e.actor} ${eventLabels[e.action] ?? e.action}`));
       row.append(el("time", "", new Date(e.created_at).toLocaleString("zh-CN")));
       evSec.append(row);
     }
@@ -990,9 +997,10 @@ function renderDrawer() {
     $("drawer-title").textContent = g.title;
     const sec = el("section", "drawer-section");
     const badges = el("div", "badge-row");
-    badges.append(el("span", "badge", g.origin_source === "agent_report" ? `对话发起 · ${g.origin_member ?? g.created_by}` : g.created_by));
+    badges.append(el("span", "badge", g.origin_source === "agent_report" ? `对话发起 · ${modelLabel(g)}` : g.model_name || g.created_by));
     badges.append(el("span", `badge ${g.progress}`, statusLabels[g.progress] ?? g.progress));
     sec.append(badges);
+    if (g.origin_member) sec.append(el("p", "small muted", `发起成员：${g.origin_member}`));
     sec.append(el("p", "prewrap", g.objective));
     sec.append(el("h3", "", `验收条件（${g.acceptance.length} 项）`));
     const ul = el("ul", "criteria-list");
@@ -1031,7 +1039,7 @@ function renderDrawer() {
       });
       rRow.append(jumpBtn, el("span", `badge ${work.status}`, statusLabels[work.status] ?? work.status));
       item.append(rRow);
-      item.append(el("p", "small muted", `${work.claim?.member ?? work.created_by} · ${work.id.slice(0, 8)}`));
+      item.append(el("p", "small muted", `${modelLabel(work)} · ${work.id.slice(0, 8)}`));
       sec.append(item);
     }
     body.append(sec);
@@ -1054,17 +1062,13 @@ function renderDrawer() {
   const badges = el("div", "badge-row");
   const statusKey = c.waiting_for_coordination ?? c.waiting_for_decision ? "waiting" : c.status;
   badges.append(el("span", `badge ${statusKey}`, statusLabels[statusKey] ?? statusKey));
-  badges.append(
-    el(
-      "span",
-      "badge",
-      c.lifecycle === "managed"
-        ? `执行责任：${c.claim?.member ?? (c.claim_state === "expired" ? "租约已过期" : "未认领")}`
-        : `发起：${c.created_by}`,
-    ),
-  );
+  badges.append(el("span", "badge", modelLabel(c)));
+  if (c.lifecycle === "managed" && !c.claim && !["completed", "abandoned"].includes(c.status)) {
+    badges.append(el("span", "badge", c.claim_state === "expired" ? "租约已过期" : "未认领"));
+  }
   badges.append(el("span", "small muted", `${c.id.slice(0, 8)} · v${c.version}`));
   headSec.append(badges);
+  headSec.append(el("p", "small muted", c.claim ? `负责成员：${c.claim.member} · 发起成员：${c.created_by}` : `发起成员：${c.created_by}`));
   if (g) headSec.append(el("p", "small muted", `所属目标：${g.title}`));
   headSec.append(el("p", "prewrap", c.summary));
   if (c.blocked_reasons?.length) {
@@ -1112,7 +1116,7 @@ function renderDrawer() {
       });
       peerRow.append(peerBtn);
       item.append(peerRow);
-      item.append(el("p", "small muted", `${r.rationale}（${r.member} · Agent 上报）`));
+      item.append(el("p", "small muted", `${r.rationale}（${modelLabel(r)} · Agent 上报）`));
       if (r.evidence?.length) {
         item.append(
           el(
@@ -1150,7 +1154,7 @@ function renderDrawer() {
       const item = el("div", "relation-item");
       const uRow = el("div", "badge-row");
       uRow.append(el("span", `badge ${u.outcome === "adopted" ? "ok" : u.outcome === "refuted" ? "warn" : ""}`, outcomeLabels[u.outcome] ?? u.outcome));
-      uRow.append(el("span", "small muted", `${u.member} · Finding ${u.finding_id.slice(0, 8)}`));
+      uRow.append(el("span", "small muted", `${modelLabel(u)} · Finding ${u.finding_id.slice(0, 8)}`));
       item.append(uRow);
       item.append(el("p", "small", u.rationale));
       useSec.append(item);
@@ -1246,7 +1250,7 @@ async function selectProject(id) {
   findingChange = "all";
   findingFilter = "all";
   canvasSearchQuery = "";
-  filterMember = "";
+  filterIdentity = "";
   filterModule = "";
   searchHighlightIds = new Set();
   if ($("canvas-search")) $("canvas-search").value = "";
@@ -1532,7 +1536,7 @@ $("canvas-search").addEventListener("keydown", (e) => {
   }
 });
 $("filter-member").addEventListener("change", (e) => {
-  filterMember = e.target.value;
+  filterIdentity = e.target.value;
   movedByUser = false;
   renderCanvas(true);
   renderStatusBar();
@@ -1545,7 +1549,7 @@ $("filter-module").addEventListener("change", (e) => {
 });
 $("clear-filters").addEventListener("click", () => {
   canvasSearchQuery = "";
-  filterMember = "";
+  filterIdentity = "";
   filterModule = "";
   $("canvas-search").value = "";
   $("filter-member").value = "";

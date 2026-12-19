@@ -23,6 +23,7 @@ function makeGoal(overrides: Partial<typeof t.goals.$inferSelect> = {}): typeof 
     version: 1,
     definition_version: 1,
     origin_source: 'agent_report',
+    model_name: null,
     origin_member: 'alice',
     conversation_key: null,
     intent_key: null,
@@ -52,7 +53,7 @@ function makeChange(goalId: string, overrides: Partial<t.Change> = {}): t.Change
     goal_criteria_indices: [0],
     definition_version: 1,
     goal_definition_version: 1,
-    claim_epoch: 0,
+    model_name: null, claim_epoch: 0,
     ...overrides,
   };
 }
@@ -83,7 +84,7 @@ function makeCandidate(
       evidence: [],
       refutes_id: null,
       supersedes_id: null,
-      feedback: null,
+      model_name: null, feedback: null,
       ...findingOverrides,
     },
   };

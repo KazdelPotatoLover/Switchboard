@@ -134,6 +134,10 @@ function shortFileName(file) {
   return parts.length > 2 ? parts.slice(-2).join('/') : file;
 }
 
+export function modelLabel(record) {
+  return record?.model_name?.trim() || '模型未上报';
+}
+
 export function buildCollaborationGraph(atlas, findings = [], options = {}) {
   const allGoals = atlas?.goals ?? [];
   const allChanges = atlas?.changes ?? [];
@@ -142,19 +146,20 @@ export function buildCollaborationGraph(atlas, findings = [], options = {}) {
   const decisions = atlas?.decisions ?? [];
 
   const filterMember = options?.filterMember || '';
+  const filterModel = options?.filterModel || '';
   const filterModule = options?.filterModule || '';
   const selectedNodeId = options?.selectedNodeId || null;
 
   // Optional member/module filtering: keep matching works plus their direct dependency neighbors.
   let changes = allChanges;
-  if (filterMember || filterModule) {
+  if (filterMember || filterModel || filterModule) {
     const directMatch = new Set();
     for (const c of allChanges) {
       const owner = c.claim?.member ?? c.created_by;
       const memberOk = !filterMember || owner === filterMember || c.created_by === filterMember;
       const moduleOk =
         !filterModule || (c.likely_scope ?? []).some((p) => extractModulePrefix(p) === filterModule);
-      if (memberOk && moduleOk) directMatch.add(c.id);
+      if (memberOk && moduleOk && (!filterModel || modelLabel(c) === filterModel)) directMatch.add(c.id);
     }
     const keep = new Set(directMatch);
     for (const c of allChanges) {
@@ -168,7 +173,7 @@ export function buildCollaborationGraph(atlas, findings = [], options = {}) {
   }
 
   const visibleGoalIds = new Set(changes.map((c) => c.goal_id));
-  const goals = filterMember || filterModule ? allGoals.filter((g) => visibleGoalIds.has(g.id)) : allGoals;
+  const goals = filterMember || filterModel || filterModule ? allGoals.filter((g) => visibleGoalIds.has(g.id)) : allGoals;
   const freshRelations = allRelations.filter((r) => !r.stale);
 
   const openDecisionPairs = new Set();
@@ -269,7 +274,7 @@ export function buildCollaborationGraph(atlas, findings = [], options = {}) {
       continue;
     }
     const id = `goal:${g.id}`;
-    const origin = g.origin_source === 'agent_report' ? `对话 · ${g.origin_member ?? g.created_by}` : g.created_by;
+    const origin = g.origin_source === 'agent_report' ? `对话 · ${modelLabel(g)}` : g.model_name || g.created_by;
     const status = g.progress ?? g.plan_state ?? 'ready';
     nodes.set(id, {
       id,
@@ -311,15 +316,11 @@ export function buildCollaborationGraph(atlas, findings = [], options = {}) {
             : c.status === 'verifying'
               ? 'violet'
               : 'active';
-    const owner = c.claim?.member ?? c.created_by;
-    const claimHint =
-      c.lifecycle === 'managed'
-        ? c.claim
-          ? `${owner} 负责`
-          : c.claim_state === 'expired'
-            ? `${owner} · 租约过期`
-            : `${owner} · 未认领`
-        : owner;
+    let claimHint = modelLabel(c);
+    if (c.lifecycle === 'managed' && !['completed', 'abandoned'].includes(c.status)) {
+      if (c.claim) claimHint += ' 负责';
+      else claimHint += c.claim_state === 'expired' ? ' · 租约过期' : ' · 未认领';
+    }
     nodes.set(id, {
       id,
       entityId: c.id,
@@ -502,7 +503,7 @@ export function buildCollaborationGraph(atlas, findings = [], options = {}) {
   for (const f of negativeFindings.slice(0, 12)) {
     const id = `pitfall:${f.id}`;
     const basis = f.feedback?.basis ?? (f.kind === 'user_feedback' ? 'user_feedback' : 'test_failure');
-    const headerLeft = basis === 'user_feedback' ? `用户否定 · ${f.member}` : basis === 'test_failure' ? `失败尝试 · ${f.member}` : `待核实 · ${f.member}`;
+    const headerLeft = basis === 'user_feedback' ? `用户否定 · ${modelLabel(f)}` : basis === 'test_failure' ? `失败尝试 · ${modelLabel(f)}` : `待核实 · ${modelLabel(f)}`;
     const disposition = f.feedback?.disposition ?? 'failed';
     nodes.set(id, {
       id,

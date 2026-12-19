@@ -7,7 +7,7 @@ import { DomainError, schemas, type Actor } from './contracts.js';
 /** Audit, outbox and recipients are inserted in the caller's business transaction. */
 export async function publish(db: QueryDatabase, actor: Actor, action: string, aggregateId: string, data: Record<string, unknown>, clock: () => Date) {
   const id = randomUUID(), at = clock().toISOString();
-  await db.insert(t.events).values({ id, repo: actor.repo, actor: actor.member, action, aggregate_id: aggregateId, data, created_at: at });
+  await db.insert(t.events).values({ id, repo: actor.repo, actor: actor.member, action, aggregate_id: aggregateId, data: actor.model_name ? { ...data, model_name: actor.model_name } : data, created_at: at });
   if (action === 'claim.renewed' || action === 'runtime.heartbeat') return;
   const [project] = await db.select().from(t.projects).where(and(eq(t.projects.id, aggregateId), eq(t.projects.repo, actor.repo)));
   const [goal] = await db.select().from(t.goals).where(and(eq(t.goals.id, aggregateId), eq(t.goals.repo, actor.repo)));
@@ -64,7 +64,7 @@ export class Reliability {
       if (!d.project_id || !d.instance_id || d.session_id) throw new DomainError('VALIDATION_ERROR', 'Open requires project_id and instance_id without session_id');
       const [project] = await this.db.select().from(t.projects).where(and(eq(t.projects.repo, this.actor.repo), eq(t.projects.id, d.project_id)));
       if (!project || project.state !== 'active') throw new DomainError('PROJECT_NOT_FOUND', 'Active project not found', 404);
-      const [session] = await this.db.insert(t.sessions).values({ id: randomUUID(), repo: this.actor.repo, member: this.actor.member, agent_type: d.agent_type, last_seen_at: this.time() }).returning();
+      const [session] = await this.db.insert(t.sessions).values({ id: randomUUID(), repo: this.actor.repo, member: this.actor.member, agent_type: d.agent_type, model_name: this.actor.model_name, last_seen_at: this.time() }).returning();
       const [runtime] = await this.db.insert(t.runtimes).values({ session_id: session!.id, repo: this.actor.repo, project_id: project.id, instance_id: d.instance_id, epoch: 1, version: 1, state: 'waiting', heartbeat_at: this.time(), expires_at: this.expiry(), capabilities: d.capabilities ?? {} }).returning();
       await publish(this.db, this.actor, 'runtime.opened', session!.id, {}, this.clock);
       return { session, runtime, initial_snapshot_required: true };

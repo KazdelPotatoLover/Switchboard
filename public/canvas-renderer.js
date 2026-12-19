@@ -114,6 +114,18 @@ export function hitTestNode(graph, tx, ty, zoom, screenX, screenY) {
   return null;
 }
 
+function fitHeader(ctx, label, width) {
+  if (ctx.measureText(label).width <= width) return label;
+  const chars = Array.from(label);
+  let lo = 0, hi = chars.length;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    if (ctx.measureText(chars.slice(0, mid).join("") + "…").width <= width) lo = mid;
+    else hi = mid - 1;
+  }
+  return chars.slice(0, lo).join("") + "…";
+}
+
 export function renderCanvasFrame(canvas, state) {
   const { graph, tx, ty, zoom, selectedId, hoveredId, highlightIds, statusLabels, viewW, viewH } = state;
   if (!canvas || viewW <= 0 || viewH <= 0) return;
@@ -229,19 +241,19 @@ export function renderCanvasFrame(canvas, state) {
     }
 
     ctx.textBaseline = "alphabetic";
-    // Header left
-    ctx.textAlign = "left";
-    ctx.font = `600 11px ${FONT_UI}`;
-    ctx.fillStyle = tone.headLeft;
-    const rawHeaderLeft = n.kind === "hub" ? `◈ ${n.headerLeft}` : n.headerLeft;
-    const hl = rawHeaderLeft.length > 20 ? `${rawHeaderLeft.slice(0, 19)}…` : rawHeaderLeft;
-    ctx.fillText(hl, n.x + 14, n.y + 21);
-
-    // Header right (status)
+    // Reserve the measured status width so full model IDs fit when space permits.
     ctx.textAlign = "right";
     ctx.font = `600 10.5px ${FONT_UI}`;
     ctx.fillStyle = tone.headRight;
-    ctx.fillText(statusLabels[n.headerRight] ?? n.headerRight, n.x + nodeW - 14, n.y + 21);
+    const status = statusLabels[n.headerRight] ?? n.headerRight;
+    const available = nodeW - 38 - ctx.measureText(status).width;
+    ctx.fillText(status, n.x + nodeW - 14, n.y + 21);
+
+    ctx.textAlign = "left";
+    ctx.font = `600 11px ${FONT_UI}`;
+    ctx.fillStyle = tone.headLeft;
+    const label = n.kind === "hub" ? `◈ ${n.headerLeft}` : n.headerLeft;
+    ctx.fillText(fitHeader(ctx, label, available), n.x + 14, n.y + 21);
 
     // Title lines
     ctx.textAlign = "left";

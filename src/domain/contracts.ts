@@ -6,7 +6,9 @@ const scope = z.array(z.string().trim().min(1).max(300).refine(p =>
   !p.startsWith('/') && !p.includes('..') && !/(^|\/)\.env($|\.)|\.pem$/i.test(p),
 'Use repository-relative, non-sensitive paths')).max(100);
 const runtime = { runtime_id: id.optional(), runtime_epoch: z.number().int().positive().optional() };
-const mutation = { request_id: id, ...runtime };
+export const modelNameSchema = z.string().trim().min(1).max(100).regex(/^[^\r\n\t]+$/)
+  .describe('Actual model name or ID reported by the client. Omit when unknown. Never use the harness or member name.');
+const mutation = { request_id: id, model_name: modelNameSchema.optional(), ...runtime };
 export const statusSchema = z.enum(['probable', 'implementing', 'verifying', 'completed', 'abandoned']);
 export const evidenceItemSchema = z.object({
   description: text,
@@ -166,7 +168,7 @@ export const schemas = {
   }).strict(),
 };
 export type Action = keyof typeof schemas;
-export type Actor = { member: string; role: 'human' | 'agent'; repo: string };
+export type Actor = { member: string; role: 'human' | 'agent'; repo: string; model_name?: string };
 export type Verification = z.infer<typeof verificationSchema> & { source: 'agent_report' };
 export class DomainError extends Error {
   constructor(public code: string, message: string, public status: 400 | 401 | 403 | 404 | 409 | 413 | 503 = 400) {

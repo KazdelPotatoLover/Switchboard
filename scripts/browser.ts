@@ -87,7 +87,9 @@ try {
   await page.locator('.finding-summary').click();
   assert.equal(await page.locator('.finding-content').textContent(), unsafeFinding);
   assert.match(await page.locator('.finding-card').innerText(), /置信度 42%/);
-  assert((await page.locator('.finding-source').innerText()).includes(`browser-agent · ${unsafeAgentType}`));
+  const source = await page.locator('.finding-source').innerText();
+  assert(source.includes('模型未上报 · 成员 browser-agent'));
+  assert(source.includes(unsafeAgentType));
   assert((await page.locator('.finding-source dd').allTextContents()).includes(work.change.id));
   assert((await page.locator('.finding-source dd').allTextContents()).includes(work.session_id));
   assert.equal(await page.locator('#drawer img, #drawer script, #drawer svg').count(), 0);
@@ -111,7 +113,7 @@ try {
   await page.locator('#btn-activity').click();
   await page.locator('#refresh').click();
   const coordination = page.locator(`[data-decision="${decision.id}"]`);
-  await page.getByText('已答复：browser-agent（同意）', { exact: true }).waitFor();
+  await page.getByText('已答复：模型未上报（同意）', { exact: true }).waitFor();
   assert.match(await coordination.innerText(), /待答复：验证兼容边界/);
   await coordination.locator('summary').first().click();
   assert((await coordination.innerText()).includes(unsafeEvidence));
