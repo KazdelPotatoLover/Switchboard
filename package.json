@@ -15,10 +15,18 @@
     "build": "tsc -p tsconfig.build.json",
     "start": "node --env-file=.env dist/src/index.js",
     "db:migrate": "node --env-file=.env --import tsx src/db/migrate.ts",
+    "admin": "node --env-file=.env --import tsx src/cli/admin.ts",
+    "import:legacy": "node --env-file=.env --import tsx src/cli/import-legacy.ts",
     "lint": "eslint src tests scripts",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:integration": "node --env-file=.env --import tsx scripts/integration.ts",
+    "test:isolation": "node --env-file=.env --import tsx scripts/multi-user-isolation.ts",
+    "test:accounts": "node --env-file=.env --import tsx scripts/multi-user-accounts-b.ts",
+    "test:isolation-full": "node --env-file=.env --import tsx scripts/multi-user-isolation-c.ts",
+    "test:accounts-ui": "node --env-file=.env --import tsx scripts/multi-user-browser.ts",
+    "test:import-drill": "node --env-file=.env --import tsx scripts/legacy-import-drill.ts",
+    "test:security-load": "node --env-file=.env --import tsx scripts/multi-user-security-load.ts",
     "test:knowledge": "node --env-file=.env --import tsx scripts/knowledge-coordination-integration.ts",
     "test:management": "node --env-file=.env --import tsx scripts/management-integration.ts",
     "test:conversation": "node --env-file=.env --import tsx scripts/conversation-entry-integration.ts",
@@ -38,7 +46,7 @@
     "test:runtime-faults": "node --env-file=.env --import tsx scripts/runtime-faults.ts",
     "test:runtime-real": "node --env-file=.env --import tsx scripts/runtime-control-real.ts",
     "metrics:report": "node --env-file=.env --import tsx scripts/collaboration-metrics.ts",
-    "verify": "npm run typecheck && npm run lint && npm test && npm run build && npm run test:integration && npm run test:management && npm run test:knowledge && npm run test:conversation && npm run test:onboarding && npm run test:bridge-faults && npm run test:dedup && npm run test:knowledge-ranking && npm run test:truncation && npm run test:perf && npm run test:reliability && npm run test:runtime-faults && npm run test:ui && npm run test:management-ui && npm run test:canvas-scale"
+    "verify": "npm run typecheck && npm run lint && npm test && npm run build && npm run test:integration && npm run test:isolation && npm run test:accounts && npm run test:isolation-full && npm run test:import-drill && npm run test:security-load && npm run test:management && npm run test:knowledge && npm run test:conversation && npm run test:onboarding && npm run test:bridge-faults && npm run test:dedup && npm run test:knowledge-ranking && npm run test:truncation && npm run test:perf && npm run test:reliability && npm run test:runtime-faults && npm run test:ui && npm run test:accounts-ui && npm run test:management-ui && npm run test:canvas-scale"
   },
   "dependencies": {
     "@hono/node-server": "2.1.3",

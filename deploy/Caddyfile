@@ -1,0 +1,54 @@
+{
+  # Structured access logs excluding secrets (Authorization, Cookie, query string).
+  servers {
+    timeouts {
+      read_body 30s
+      read_header 10s
+      write 120s
+      idle 120s
+    }
+  }
+}
+
+{$PREFLIGHT_DOMAIN} {
+  encode zstd gzip
+
+  # Privacy-preserving access logging: redact sensitive headers and drop query strings.
+  log {
+    output stdout
+    format filter {
+      wrap json
+      fields {
+        request>headers>Authorization delete
+        request>headers>Cookie delete
+        request>headers>X-Csrf-Token delete
+        request>uri query_delete
+        resp_headers>Set-Cookie delete
+      }
+    }
+  }
+
+  header {
+    Strict-Transport-Security "max-age=31536000; includeSubDomains"
+    X-Content-Type-Options "nosniff"
+    Referrer-Policy "no-referrer"
+    -Server
+  }
+
+  # Block external access to internal readiness endpoint if desired; keep /health available for uptime probes.
+  @internalReady path /ready
+  respond @internalReady 404
+
+  reverse_proxy app:3000 {
+    # Overwrite any client-supplied forwarding headers so the app only trusts Caddy.
+    header_up Host {host}
+    header_up X-Forwarded-Host {host}
+    header_up X-Forwarded-Proto {scheme}
+    header_up X-Real-IP {remote_host}
+    header_up X-Forwarded-For {remote_host}
+    transport http {
+      read_timeout 120s
+      write_timeout 120s
+    }
+  }
+}

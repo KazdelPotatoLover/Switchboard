@@ -1,0 +1,12 @@
+.git
+.gitignore
+.env
+.env.*
+.preflight
+node_modules
+dist
+docs
+tests
+scripts
+deploy
+*.log
