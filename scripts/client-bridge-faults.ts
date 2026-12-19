@@ -42,6 +42,7 @@ assert(appAddr && typeof appAddr !== 'string');
 
 // Fault-injecting HTTP proxy in front of Preflight server.
 let faultMode: 'normal' | 'offline' | 'drop_after_commit_once' = 'normal';
+const requests: string[] = [];
 const proxy = createServer((req, res) => {
   if (faultMode === 'offline') {
     req.socket.destroy();
@@ -51,6 +52,7 @@ const proxy = createServer((req, res) => {
   req.on('data', (c: Buffer) => chunks.push(c));
   req.on('end', () => {
     const body = Buffer.concat(chunks);
+    if (body.length) requests.push(JSON.parse(body.toString()).params?.name ?? '');
     const upstreamReq = httpRequest(
       { hostname: '127.0.0.1', port: appAddr.port, path: req.url, method: req.method, headers: req.headers },
       (upstreamRes) => {
@@ -81,13 +83,13 @@ const dirB = mkdtempSync(join(tmpdir(), 'preflight-bridge-b-'));
 const clientIdA = randomUUID();
 const clientIdB = randomUUID();
 
-async function spawnBridgeClient(opts: { cwd: string; tokenEnv: string; token: string; clientId: string; idleMs?: number; heartbeatMs?: number }) {
+async function spawnBridgeClient(opts: { cwd: string; tokenEnv: string; token: string; clientId?: string; idleMs?: number; heartbeatMs?: number }) {
   const transport = new StdioClientTransport({
     command: process.execPath,
     args: [
       '--import', 'tsx', 'scripts/client-bridge.ts',
       '--cwd', opts.cwd,
-      '--client-id', opts.clientId,
+      ...(opts.clientId ? ['--client-id', opts.clientId] : []),
       ...(opts.idleMs ? ['--idle-ms', String(opts.idleMs)] : []),
       ...(opts.heartbeatMs ? ['--heartbeat-ms', String(opts.heartbeatMs)] : []),
     ],
@@ -97,7 +99,7 @@ async function spawnBridgeClient(opts: { cwd: string; tokenEnv: string; token: s
   });
   let stderrBuf = '';
   transport.stderr?.on('data', (chunk: Buffer) => { stderrBuf += chunk.toString('utf8'); });
-  const client = new Client({ name: `stdio-test-${opts.clientId.slice(0, 6)}`, version: '1' });
+  const client = new Client({ name: `stdio-test-${opts.clientId?.slice(0, 6)}`, version: '1' });
   await client.connect(transport);
   return { client, transport, stderr: () => stderrBuf };
 }
@@ -133,6 +135,13 @@ try {
     title: 'Fix auth timeout', objective: 'Prevent timeout', acceptance: ['Tests green'],
     likely_scope: ['src/auth.ts'],
   });
+  assert.equal(requests.filter(n => n === 'preflight_begin_work').length, 1);
+  const feedback = await call<{ finding: { content: string } }>(a.client, 'preflight_record_feedback', {
+    change_id: workA.change.id, session_id: workA.session_id,
+    content: 'Reject token=TEST_PLACEHOLDER', reason: null, conditions: 'Local', basis: 'user_feedback', disposition: 'rejected',
+  });
+  assert(!feedback.finding.content.includes('TEST_PLACEHOLDER'));
+  assert.equal(requests.filter(n => n === 'preflight_record_feedback').length, 1);
   const workB = await call<{ goal: { id: string }; change: { id: string; version: number }; session_id: string }>(b.client, 'preflight_begin_work', {
     conversation_key: randomUUID(), intent_key: randomUUID(),
     title: 'Add metrics endpoint', objective: 'Expose metrics', acceptance: ['Endpoint returns 200'],
@@ -145,6 +154,9 @@ try {
   });
   assert(claimA.claim.id);
   console.log('✓ Two independent stdio MCP clients keep isolated sessions, runtimes, and leases');
+
+  await assert.rejects(spawnBridgeClient({ cwd: dirA, tokenEnv: 'PREFLIGHT_CODEX_TOKEN', token: codexToken, clientId: clientIdA }));
+  assert.equal((await service.project(human, proj.id)).changes.find(c => c.id === workA.change.id)?.claim?.id, claimA.claim.id);
 
   // 2. Response drop AFTER server commit -> bridge queues & replays original request_id -> exactly 1 finding in DB!
   faultMode = 'drop_after_commit_once';
@@ -161,6 +173,15 @@ try {
   const findingsAfterDrop = await service.readFindings(human, { scope: 'project', project_id: proj.id });
   assert.equal(findingsAfterDrop.findings.filter((f) => f.content === 'Drop-response test rejection').length, 1);
   console.log('✓ Post-commit response drop replays original request_id with zero duplicate records');
+
+  const notified = await b.client.callTool({ name: 'preflight_get_project', arguments: {} });
+  type Updates = { updates: { action: string; delivery_id: string }[] };
+  const pending = (notified.structuredContent as { pending_updates: Updates }).pending_updates;
+  const delivery = pending.updates.find(u => u.action === 'findings.published');
+  assert(delivery);
+  assert((await call<Updates>(b.client, 'preflight_get_updates', {})).updates.some(u => u.delivery_id === delivery.delivery_id));
+  await call(b.client, 'preflight_ack_updates', { updates: [{ delivery_id: delivery.delivery_id, outcome: 'handled' }] });
+  assert(!(await call<Updates>(b.client, 'preflight_get_updates', {})).updates.some(u => u.delivery_id === delivery.delivery_id));
 
   // 3. Full offline outage: safe feedback queues cleanly (synced=false); stateful report_progress is REJECTED (never faked)!
   faultMode = 'offline';
@@ -183,6 +204,11 @@ try {
   assert.equal(offlineProgress.isError, true);
   assert.match((offlineProgress.content as { text: string }[])[0]!.text, /OFFLINE_STATEFUL_REJECTED/);
 
+  const offlineRelation = await a.client.callTool({ name: 'preflight_record_relation', arguments: {
+    change_id: workA.change.id, session_id: workA.session_id, other_change_id: workB.change.id,
+    relation: 'not_related', rationale: 'Must recheck after reconnect',
+  } });
+  assert(offlineRelation.isError);
   // Reconnect & verify queued feedback flushes to server.
   faultMode = 'normal';
   await call(a.client, 'preflight_get_project', {});
@@ -198,16 +224,46 @@ try {
   assert(!readFileSync(journalPath(dirA, clientIdA), 'utf8').includes(codexToken));
   assert(!a.stderr().includes(codexToken));
 
+  const resumed = await spawnBridgeClient({ cwd: dirA, tokenEnv: 'PREFLIGHT_CODEX_TOKEN', token: codexToken, clientId: clientIdA });
+  activeClients.push(resumed.client);
+  await resumed.client.listTools();
+  const restored = JSON.parse(readFileSync(journalPath(dirA, clientIdA), 'utf8'));
+  assert.equal(restored.session_id, workA.session_id);
+  assert.equal(restored.runtime_epoch, 2);
+  await resumed.client.close();
+
   // 5. Idle bridge releases lease automatically after inactivity timeout (no eternal zombie lease).
   const idleBridge = await spawnBridgeClient({ cwd: dirB, tokenEnv: 'PREFLIGHT_GEMINI_TOKEN', token: geminiToken, clientId: randomUUID(), idleMs: 180, heartbeatMs: 120 });
   activeClients.push(idleBridge.client);
-  await call(idleBridge.client, 'preflight_manage_claim', {
-    operation: 'claim', change_id: workB.change.id, expected_version: workB.change.version,
+  const started = await call<{ session_id: string; claim: { session_id: string } }>(idleBridge.client, 'preflight_start_work', {
+    mode: 'claim', goal_id: workB.goal.id, existing_change_id: workB.change.id, title: 'Add metrics endpoint', agent_type: 'test',
   });
+  assert.equal(started.claim.session_id, started.session_id);
+  assert.notEqual(started.session_id, workB.session_id);
   await new Promise((r) => setTimeout(r, 550));
   const snapAfterIdle = await service.project(human, proj.id);
   assert.equal(snapAfterIdle.changes.find((c) => c.id === workB.change.id)?.claim, null, 'Idle bridge must stop holding primary lease');
   console.log('✓ Stdin close & model inactivity release leases cleanly; zero tokens leaked in journal or stderr');
+
+  const anonymous = { cwd: dirA, tokenEnv: 'PREFLIGHT_CODEX_TOKEN', token: codexToken };
+  const first = await spawnBridgeClient(anonymous);
+  activeClients.push(first.client);
+  await first.client.listTools();
+  faultMode = 'offline';
+  const queued = await call<{ queued: boolean }>(first.client, 'preflight_begin_work', {
+    conversation_key: randomUUID(), intent_key: randomUUID(), title: 'Offline restart',
+    objective: 'Recover on the next launch', acceptance: ['One record'],
+  });
+  assert(queued.queued);
+  await first.client.close();
+  faultMode = 'normal';
+  const next = await spawnBridgeClient(anonymous);
+  activeClients.push(next.client);
+  await next.client.listTools();
+  const recovered = await service.project(human, proj.id);
+  assert.equal(recovered.goals.filter(g => g.title === 'Offline restart').length, 1);
+  assert.equal(recovered.collaboration.relations.length, 0);
+  console.log('✓ Single dispatch, exclusive ownership, peer delivery, idle start_work release and anonymous restart recovery');
 } finally {
   await Promise.allSettled(activeClients.map((c) => c.close()));
   rmSync(dirA, { recursive: true, force: true });

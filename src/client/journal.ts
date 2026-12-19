@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { z } from 'zod';
 import { redact } from '../domain/contracts.js';
 import { atomicWritePrivateFile } from './connection.js';
@@ -10,12 +11,13 @@ export const BRIDGE_JOURNALS_RELATIVE_DIR = join('.preflight', 'bridge-journals'
 export const SAFE_OUTBOX_TOOLS = new Set([
   'preflight_begin_work',
   'preflight_record_feedback',
-  'preflight_record_relation',
   'preflight_record_feedback_use',
   'preflight_publish_findings',
 ]);
 
 export const STATEFUL_NO_REPLAY_TOOLS = new Set([
+  'preflight_record_relation',
+  'preflight_start_work',
   'preflight_report_progress',
   'preflight_manage_claim',
   'preflight_ack_updates',
@@ -46,6 +48,7 @@ export const leaseEntrySchema = z.object({
 export const bridgeJournalSchema = z.object({
   version: z.literal(1),
   client_id: z.uuid(),
+  anonymous: z.boolean().optional(),
   project_id: z.uuid(),
   repo: z.string().min(1),
   member: z.string().min(1),
@@ -66,15 +69,44 @@ export function journalPath(cwd: string, clientId: string): string {
   return resolve(cwd, BRIDGE_JOURNALS_RELATIVE_DIR, `${clientId}.json`);
 }
 
+// Lock a separate inode: atomic journal replacement must not release ownership.
+// flock(1) operates on the inherited open file description. The parent keeps it
+// alive until closeSync (including automatic descriptor cleanup after a crash).
+export function lockJournal(cwd: string, clientId: string): () => void {
+  const path = journalPath(cwd, clientId) + '.lock';
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  const fd = openSync(path, 'a', 0o600);
+  const result = spawnSync('flock', ['-n', '3'], { stdio: ['ignore', 'ignore', 'pipe', fd] });
+  if (result.status !== 0) {
+    closeSync(fd);
+    throw result.error ?? new Error('Bridge journal is already in use. Choose a separate --client-id for each conversation.');
+  }
+  return () => closeSync(fd);
+}
+
+export function anonymousBacklog(cwd: string, current: BridgeJournal): string[] {
+  const dir = resolve(cwd, BRIDGE_JOURNALS_RELATIVE_DIR);
+  const ids: string[] = [];
+  for (const file of readdirSync(dir)) {
+    if (!file.endsWith('.json') || file === current.client_id + '.json') continue;
+    try {
+      const j = bridgeJournalSchema.parse(JSON.parse(readFileSync(join(dir, file), 'utf8')));
+      if (j.anonymous && file === j.client_id + '.json' && j.project_id === current.project_id &&
+          j.repo === current.repo && j.member === current.member && pendingOutbox(j).length) ids.push(j.client_id);
+    } catch { /* An unrelated unreadable journal cannot safely be replayed. */ }
+  }
+  return ids;
+}
+
 export function loadOrCreateJournal(
   cwd: string,
-  params: { clientId?: string; projectId: string; repo: string; member: string },
+  params: { clientId?: string; anonymous?: boolean; projectId: string; repo: string; member: string },
 ): BridgeJournal {
   const clientId = params.clientId ?? randomUUID();
   const file = journalPath(cwd, clientId);
   if (existsSync(file)) {
     const loaded = bridgeJournalSchema.parse(JSON.parse(readFileSync(file, 'utf8')));
-    if (loaded.project_id !== params.projectId || loaded.repo !== params.repo || loaded.member !== params.member) {
+    if (loaded.client_id !== clientId || loaded.project_id !== params.projectId || loaded.repo !== params.repo || loaded.member !== params.member) {
       throw new Error('Bridge journal belongs to a different project, repository, or member');
     }
     return loaded;
@@ -82,6 +114,7 @@ export function loadOrCreateJournal(
   const fresh: BridgeJournal = {
     version: 1,
     client_id: clientId,
+    anonymous: params.anonymous,
     project_id: params.projectId,
     repo: params.repo,
     member: params.member,

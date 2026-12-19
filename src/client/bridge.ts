@@ -4,9 +4,13 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { CallToolRequestSchema, ListToolsRequestSchema, type Tool } from '@modelcontextprotocol/sdk/types.js';
+import { canonical } from '../domain/contracts.js';
 import { readConnection, sanitizeSecret, type ConnectionConfig } from './connection.js';
 import {
   SAFE_OUTBOX_TOOLS,
+  anonymousBacklog,
+  lockJournal,
+  stripRuntimeArgs,
   enqueueOutbox,
   loadOrCreateJournal,
   markOutbox,
@@ -49,7 +53,18 @@ export class PreflightStdioBridge {
   private lifecycle: BridgeLifecycle;
   private log: (msg: string) => void;
   private leaseRenewThresholdMs: number;
-  private connecting: Promise<void> | null = null;
+  private readonly unlock: () => void;
+  private queue: Promise<void> = Promise.resolve();
+  private closing?: Promise<void>;
+  private backlog?: string[];
+  private updates?: { updates: unknown[]; has_more: boolean };
+
+  // Serialize calls, lifecycle ticks and shutdown, including journal transitions.
+  private serial<T>(work: () => Promise<T>): Promise<T> {
+    const next = this.queue.then(work);
+    this.queue = next.then(() => {}, () => {});
+    return next;
+  }
 
   constructor(private options: BridgeOptions) {
     this.connection = readConnection(options.cwd);
@@ -57,19 +72,27 @@ export class PreflightStdioBridge {
       throw new Error(`Missing token in environment variable ${this.connection.token_env_var}`);
     }
     this.log = (msg) => (options.log ?? ((m) => process.stderr.write(`[preflight-bridge] ${m}\n`)))(sanitizeSecret(msg, options.token));
-    this.journal = loadOrCreateJournal(options.cwd, {
-      clientId: options.clientId,
-      projectId: this.connection.project_id,
-      repo: this.connection.repo,
-      member: this.connection.member,
-    });
+    const clientId = options.clientId ?? randomUUID();
+    this.unlock = lockJournal(options.cwd, clientId);
+    try {
+      this.journal = loadOrCreateJournal(options.cwd, {
+        clientId, anonymous: !options.clientId,
+        projectId: this.connection.project_id,
+        repo: this.connection.repo,
+        member: this.connection.member,
+      });
+      for (const entry of pendingOutbox(this.journal)) entry.state = 'queued';
+    } catch (error) {
+      this.unlock();
+      throw error;
+    }
     this.leaseRenewThresholdMs = options.leaseRenewThresholdMs ?? 180000;
     this.lifecycle = new BridgeLifecycle({
       heartbeatMs: options.heartbeatMs ?? 25000,
       inactivityTimeoutMs: options.inactivityTimeoutMs ?? 600000,
-      onTick: () => this.maintainOnline(),
-      onIdleRelease: () => this.releaseAllLeases('idle_timeout'),
-      onClose: () => this.closeUpstreamRuntime(),
+      onTick: () => this.closing ?? this.serial(() => this.maintainOnline()),
+      onIdleRelease: () => this.serial(async () => { if (this.lifecycle.isIdle()) await this.releaseAllLeases('idle_timeout'); }),
+      onClose: () => this.serial(() => this.closeUpstreamRuntime()),
       onDiagnostic: (msg) => this.log(msg),
     });
   }
@@ -81,30 +104,44 @@ export class PreflightStdioBridge {
 
   private async connectUpstream(): Promise<Client> {
     if (this.upstream) return this.upstream;
-    if (this.connecting) {
-      await this.connecting;
-      if (this.upstream) return this.upstream;
-    }
-    this.connecting = (async () => {
-      const client = new Client({ name: 'preflight-stdio-bridge', version: '0.1.0' });
+    const client = new Client({ name: 'preflight-stdio-bridge', version: '0.1.0' });
+    try {
       const transport = new StreamableHTTPClientTransport(new URL(this.connection.server_url), {
         requestInit: { headers: { Authorization: `Bearer ${this.options.token}` } },
       });
       await client.connect(transport);
       const listed = await client.listTools();
-      this.cachedTools = listed.tools;
-      this.upstream = client;
+      this.cachedTools = listed.tools.filter(t => t.name !== 'preflight_manage_session');
       await this.ensureRuntime(client);
-      await this.flushOutbox();
-    })();
-    try {
-      await this.connecting;
-      return this.upstream!;
+      this.upstream = client;
+      return client;
     } catch (error) {
-      this.upstream = null;
+      await client.close().catch(() => {});
       throw error;
-    } finally {
-      this.connecting = null;
+    }
+  }
+
+  // Anonymous clients have no durable conversation identity. Drain abandoned
+  // summaries under their original lock/session, never into the new conversation.
+  private async recoverAnonymous(): Promise<void> {
+    if (this.options.clientId) return;
+    this.backlog ??= anonymousBacklog(this.options.cwd, this.journal);
+    for (const clientId of [...this.backlog]) {
+      let previous: PreflightStdioBridge | undefined;
+      try {
+        previous = new PreflightStdioBridge({ ...this.options, clientId });
+        if (pendingOutbox(previous.journal).length) {
+          const client = await previous.connectUpstream();
+          const result = await previous.replayPending(client);
+          if (result.remaining) continue;
+          if (result.conflicts) this.log(`Check conflicts in journal ${clientId}`);
+        }
+        this.backlog = this.backlog.filter(id => id !== clientId);
+      } catch (error) {
+        this.log(`Journal recovery deferred: ${String(error)}`);
+      } finally {
+        await previous?.shutdown();
+      }
     }
   }
 
@@ -151,7 +188,7 @@ export class PreflightStdioBridge {
       return;
     }
 
-    // Try heartbeat first with existing runtime identity; if expired/stale, inspect snapshot and recover.
+    // Recover only an expired instance. A stale epoch means another owner took over.
     if (this.journal.runtime_id && this.journal.runtime_epoch) {
       const hb = await this.rawCall(client, 'preflight_manage_session', {
         request_id: randomUUID(),
@@ -170,14 +207,14 @@ export class PreflightStdioBridge {
         return;
       }
       const code = this.parseErrorCode(hb);
-      if (code !== 'RUNTIME_EXPIRED' && code !== 'RUNTIME_STALE') return;
+      if (code !== 'RUNTIME_EXPIRED') throw new Error(`Cannot resume runtime: ${code}`);
     }
 
     const snap = await this.rawCall(client, 'preflight_get_project', { project_id: this.connection.project_id });
-    if (snap.isError) return;
+    if (snap.isError) throw new Error('Cannot read runtime snapshot');
     const runtimes = (snap.structuredContent as { data?: { reliability?: { runtimes?: { session_id: string; version: number }[] } } })?.data?.reliability?.runtimes ?? [];
     const current = runtimes.find((r) => r.session_id === this.journal.session_id);
-    if (!current) return;
+    if (!current) throw new Error('Previous runtime not found');
     const recovered = await this.rawCall(client, 'preflight_manage_session', {
       request_id: randomUUID(),
       operation: 'recover',
@@ -188,16 +225,14 @@ export class PreflightStdioBridge {
     });
     if (recovered.isError) {
       const code = this.parseErrorCode(recovered);
-      this.log(`runtime recovery deferred (${code ?? 'unknown'})`);
-      return;
+      throw new Error(`Runtime recovery deferred (${code})`);
     }
     const data = (recovered.structuredContent as { data?: { runtime: { instance_id: string; epoch: number; version: number } } })?.data;
-    if (data?.runtime) {
-      this.journal.runtime_id = data.runtime.instance_id;
-      this.journal.runtime_epoch = data.runtime.epoch;
-      this.journal.runtime_version = data.runtime.version;
-      saveJournal(this.options.cwd, this.journal);
-    }
+    if (!data?.runtime) throw new Error('Invalid runtime recovery response');
+    this.journal.runtime_id = data.runtime.instance_id;
+    this.journal.runtime_epoch = data.runtime.epoch;
+    this.journal.runtime_version = data.runtime.version;
+    saveJournal(this.options.cwd, this.journal);
   }
 
   private enrichArgs(name: string, rawArgs: Record<string, unknown>): Record<string, unknown> {
@@ -209,7 +244,8 @@ export class PreflightStdioBridge {
       args.project_id = this.connection.project_id;
     }
     if (this.journal.session_id) {
-      if ((name === 'preflight_begin_work' || name === 'preflight_manage_claim' || name === 'preflight_get_updates' || name === 'preflight_ack_updates') && !args.session_id) {
+      if (args.session_id && args.session_id !== this.journal.session_id) throw new Error('Session belongs to another bridge');
+      if (['preflight_begin_work', 'preflight_start_work', 'preflight_manage_claim', 'preflight_get_updates', 'preflight_ack_updates'].includes(name)) {
         args.session_id = this.journal.session_id;
       }
       if (name === 'preflight_get_context' && args.change_id && !args.session_id) {
@@ -228,20 +264,30 @@ export class PreflightStdioBridge {
     return args;
   }
 
-  public async flushOutbox(): Promise<{ flushed: number; conflicts: number; remaining: number }> {
-    const entries = pendingOutbox(this.journal);
-    if (!entries.length) return { flushed: 0, conflicts: 0, remaining: 0 };
+  public flushOutbox() {
+    return this.serial(async () => {
+      if (!pendingOutbox(this.journal).length) return { flushed: 0, conflicts: 0, remaining: 0 };
+      try {
+        return await this.replayPending(await this.connectUpstream());
+      } catch (error) {
+        if (!this.isTransportError(error)) throw error;
+        return { flushed: 0, conflicts: 0, remaining: pendingOutbox(this.journal).length };
+      }
+    });
+  }
+
+  private async replayPending(client: Client) {
     let flushed = 0;
     let conflicts = 0;
-    let client: Client;
-    try {
-      client = this.upstream ?? (await this.connectUpstream());
-    } catch {
-      return { flushed: 0, conflicts: 0, remaining: entries.length };
-    }
-    for (const entry of entries) {
-      const replayArgs = this.enrichArgs(entry.tool, { ...entry.args, request_id: entry.request_id });
+    for (const entry of pendingOutbox(this.journal)) {
+      if (entry.state !== 'queued') continue;
+      if (!SAFE_OUTBOX_TOOLS.has(entry.tool)) {
+        markOutbox(this.options.cwd, this.journal, entry.id, 'conflict', 'REFRESH_CONTEXT_REQUIRED');
+        conflicts++;
+        continue;
+      }
       try {
+        const replayArgs = this.enrichArgs(entry.tool, { ...entry.args, request_id: entry.request_id });
         const res = await this.rawCall(client, entry.tool, replayArgs);
         if (!res.isError) {
           markOutbox(this.options.cwd, this.journal, entry.id, 'acked');
@@ -261,7 +307,7 @@ export class PreflightStdioBridge {
       } catch (error) {
         if (this.isTransportError(error)) {
           this.resetUpstream();
-          break;
+          throw error;
         }
         markOutbox(this.options.cwd, this.journal, entry.id, 'conflict', sanitizeSecret(String(error), this.options.token));
         conflicts++;
@@ -274,8 +320,8 @@ export class PreflightStdioBridge {
     if (res.isError) return;
     const data = (res.structuredContent as { data?: Record<string, unknown> })?.data;
     if (!data) return;
-    if (name === 'preflight_manage_claim') {
-      const op = args.operation;
+    if (name === 'preflight_manage_claim' || name === 'preflight_start_work') {
+      const op = args.operation ?? args.mode;
       const claim = data.claim as { id: string; epoch: number; change_id: string; expires_at: string } | undefined;
       if ((op === 'claim' || op === 'renew') && claim) {
         upsertLease(this.options.cwd, this.journal, {
@@ -293,29 +339,46 @@ export class PreflightStdioBridge {
     }
   }
 
-  public async handleListTools(): Promise<{ tools: Tool[] }> {
-    try {
-      const client = await this.connectUpstream();
-      const listed = await client.listTools();
-      this.cachedTools = listed.tools;
-      return { tools: listed.tools };
-    } catch {
+  public handleListTools(): Promise<{ tools: Tool[] }> {
+    return this.serial(async () => {
+      try {
+        const client = await this.connectUpstream();
+        await this.recoverAnonymous();
+        await this.replayPending(client);
+      } catch (error) {
+        this.log(String(error));
+      }
       return { tools: this.cachedTools };
-    }
+    });
   }
 
-  public async handleCallTool(name: string, rawArgs: Record<string, unknown>): Promise<UpstreamResult> {
+  private async pollUpdates(client: Client) {
+    const result = await this.rawCall(client, 'preflight_get_updates', this.enrichArgs('preflight_get_updates', { limit: 10 }));
+    if (result.isError) return;
+    this.updates = result.structuredContent?.data as typeof this.updates;
+  }
+
+  public handleCallTool(name: string, rawArgs: Record<string, unknown>): Promise<UpstreamResult> {
+    return this.serial(() => this.forward(name, rawArgs));
+  }
+
+  private async forward(name: string, rawArgs: Record<string, unknown>): Promise<UpstreamResult> {
     this.lifecycle.touch();
     const requestId = typeof rawArgs.request_id === 'string' ? rawArgs.request_id : randomUUID();
     const isSafe = SAFE_OUTBOX_TOOLS.has(name);
-    let outboxEntry = isSafe
-      ? enqueueOutbox(this.options.cwd, this.journal, name, requestId, { ...rawArgs, request_id: requestId }, 'in_flight')
-      : null;
+    const business = READ_TOOLS.has(name) ? rawArgs : { ...rawArgs, request_id: requestId };
+    const existing = isSafe && this.journal.outbox.find(e => e.tool === name && e.request_id === requestId);
+    if (existing && canonical(existing.args) !== canonical(stripRuntimeArgs(business))) {
+      return { isError: true, content: [{ type: 'text', text: JSON.stringify({ error: { code: 'IDEMPOTENCY_CONFLICT', message: 'Request ID reused with different input' } }) }] };
+    }
+    const outboxEntry = isSafe ? enqueueOutbox(this.options.cwd, this.journal, name, requestId, business) : null;
 
     try {
+      if (name === 'preflight_manage_session') throw new Error('The bridge manages its own session');
       const client = await this.connectUpstream();
-      await this.flushOutbox();
-      const enriched = this.enrichArgs(name, { ...rawArgs, request_id: requestId });
+      await this.recoverAnonymous();
+      await this.replayPending(client);
+      const enriched = this.enrichArgs(name, outboxEntry?.args ?? business);
       const res = await this.rawCall(client, name, enriched);
 
       if (outboxEntry) {
@@ -323,7 +386,8 @@ export class PreflightStdioBridge {
           markOutbox(this.options.cwd, this.journal, outboxEntry.id, 'acked');
         } else {
           const code = this.parseErrorCode(res) ?? 'UPSTREAM_ERROR';
-          if (code === 'UPSTREAM_UNAVAILABLE') {
+          if (code === 'UPSTREAM_UNAVAILABLE' || code === 'RUNTIME_EXPIRED') {
+            this.resetUpstream();
             markOutbox(this.options.cwd, this.journal, outboxEntry.id, 'queued', code);
             return this.queuedResponse(name, requestId, 'Upstream temporarily unavailable; queued for durable replay');
           }
@@ -331,13 +395,21 @@ export class PreflightStdioBridge {
         }
       }
       this.trackLeaseFromResult(name, enriched, res);
+      if (name === 'preflight_ack_updates') this.updates = undefined;
+      if (!res.isError && name !== 'preflight_get_updates' && name !== 'preflight_ack_updates') {
+        // A failed notification read must never turn a committed write into an offline retry.
+        await this.pollUpdates(client).catch(() => this.log('Update check deferred'));
+        if (this.updates?.updates.length && res.structuredContent) {
+          const payload = { ...res.structuredContent, pending_updates: this.updates };
+          return { structuredContent: payload, content: [{ type: 'text', text: JSON.stringify(payload) }] };
+        }
+      }
       return res;
     } catch (error) {
       const msg = sanitizeSecret(error instanceof Error ? error.message : String(error), this.options.token);
       if (this.isTransportError(error)) {
         this.resetUpstream();
-        if (isSafe) {
-          outboxEntry = enqueueOutbox(this.options.cwd, this.journal, name, requestId, { ...rawArgs, request_id: requestId }, 'queued');
+        if (outboxEntry) {
           markOutbox(this.options.cwd, this.journal, outboxEntry.id, 'queued', msg);
           return this.queuedResponse(name, requestId, 'Upstream unreachable; saved summary to private journal for automatic replay');
         }
@@ -401,7 +473,9 @@ export class PreflightStdioBridge {
       }
       return;
     }
-    await this.flushOutbox();
+    await this.recoverAnonymous();
+    await this.replayPending(client);
+    await this.pollUpdates(client);
 
     // Renew active leases ONLY while model is actively working (not idle!)
     if (!this.lifecycle.isIdle()) {
@@ -435,7 +509,7 @@ export class PreflightStdioBridge {
     if (!this.journal.leases.length || !this.upstream || !this.journal.session_id) return;
     for (const lease of [...this.journal.leases]) {
       try {
-        await this.rawCall(this.upstream, 'preflight_manage_claim', {
+        const result = await this.rawCall(this.upstream, 'preflight_manage_claim', {
           request_id: randomUUID(),
           operation: 'release',
           change_id: lease.change_id,
@@ -445,9 +519,14 @@ export class PreflightStdioBridge {
           runtime_id: this.journal.runtime_id,
           runtime_epoch: this.journal.runtime_epoch,
         });
-        this.log(`released lease for ${lease.change_id} (${reason})`);
-      } catch { /* best-effort; expiry handles crash */ }
-      removeLease(this.options.cwd, this.journal, lease.change_id);
+        const code = this.parseErrorCode(result);
+        if (code && code !== 'LEASE_REQUIRED') {
+          this.log(`lease release deferred (${code})`);
+          continue;
+        }
+        removeLease(this.options.cwd, this.journal, lease.change_id);
+        if (!code) this.log(`released lease for ${lease.change_id} (${reason})`);
+      } catch { /* Retain the lease for the next idle release or expiry. */ }
     }
   }
 
@@ -484,7 +563,7 @@ export class PreflightStdioBridge {
     this.lifecycle.start();
 
     const shutdown = async () => {
-      await this.lifecycle.shutdown();
+      await this.shutdown();
       await server.close().catch(() => {});
     };
 
@@ -493,7 +572,8 @@ export class PreflightStdioBridge {
     process.once('SIGTERM', () => { void shutdown().finally(() => process.exit(0)); });
   }
 
-  public async shutdown(): Promise<void> {
-    await this.lifecycle.shutdown();
+  public shutdown(): Promise<void> {
+    this.closing ??= this.lifecycle.shutdown().finally(this.unlock);
+    return this.closing;
   }
 }

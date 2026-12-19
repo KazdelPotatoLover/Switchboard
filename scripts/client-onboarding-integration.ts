@@ -90,12 +90,14 @@ try {
   assert.equal(checked.agentsBlockPresent, true);
   await assert.rejects(runClientCheck(workdir, {}), /PREFLIGHT_CODEX_TOKEN is not set/);
 
-  // 4. Adding a second active project forces explicit --project choice unless --project is passed.
+  // 4. Remember a prior selection, but require an explicit choice for a fresh setup.
   const { project: p2 } = await service.execute(humanActor, 'preflight_manage_project', {
     request_id: randomUUID(), operation: 'create', title: 'Secondary App', planning_agents: [],
   }) as { project: { id: string } };
+  const repeated = await runClientSetup({ cwd: workdir, serverUrl, token: codexToken, force: true });
+  assert.equal(repeated.connection.project_id, p1.id);
   await assert.rejects(
-    runClientSetup({ cwd: workdir, serverUrl, token: codexToken, force: true }),
+    runClientSetup({ cwd: join(workdir, 'fresh'), serverUrl, token: codexToken }),
     /Multiple active projects found/,
   );
   const updated = await runClientSetup({

@@ -5,6 +5,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import {
   atomicWritePrivateFile,
+  connectionPath,
   detectGitRemoteRepo,
   isPreflightIgnored,
   readConnection,
@@ -223,6 +224,12 @@ export async function runClientSetup(options: SetupOptions): Promise<SetupResult
 
   const activeProjects = probe.projects.filter((p) => p.state === 'active');
   let selectedProjectId = options.projectId;
+  if (!selectedProjectId && existsSync(connectionPath(options.cwd))) {
+    const saved = readConnection(options.cwd);
+    if (saved.server_url === options.serverUrl && saved.repo === probe.repo && saved.member === probe.member) {
+      selectedProjectId = saved.project_id;
+    }
+  }
   if (selectedProjectId) {
     const match = probe.projects.find((p) => p.id === selectedProjectId);
     if (!match) throw new Error(`Project ${selectedProjectId} was not found in repository ${probe.repo}`);
