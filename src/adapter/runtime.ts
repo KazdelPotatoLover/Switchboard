@@ -268,10 +268,11 @@ export class AgentRuntime {
       throw error;
     }
   }
-  private async heartbeat(state = this.busy ? 'running' : 'waiting') {
+  private async heartbeat(explicitState?: 'running' | 'waiting') {
     if (this.stopping) return;
     while (this.heartbeatBusy) await new Promise(resolve => setTimeout(resolve, 10));
     if (this.stopping) return;
+    const state = explicitState ?? (this.busy ? 'running' : 'waiting');
     this.heartbeatBusy = true;
     try {
       const response = await this.call<{ runtime: Runtime }>('preflight_manage_session', { ...this.identity(), operation: 'heartbeat', state });

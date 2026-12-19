@@ -49,6 +49,12 @@ export const bridgeJournalSchema = z.object({
   version: z.literal(1),
   client_id: z.uuid(),
   anonymous: z.boolean().optional(),
+  server_url: z.string().min(1).optional(),
+  instance_id: z.uuid().optional(),
+  user_id: z.uuid().optional(),
+  membership_id: z.uuid().optional(),
+  credential_id: z.uuid().optional(),
+  repo_binding_version: z.number().int().positive().optional(),
   project_id: z.uuid(),
   repo: z.string().min(1),
   member: z.string().min(1),
@@ -64,14 +70,30 @@ export type OutboxEntry = z.infer<typeof outboxEntrySchema>;
 export type LeaseEntry = z.infer<typeof leaseEntrySchema>;
 export type BridgeJournal = z.infer<typeof bridgeJournalSchema>;
 
+export type JournalIdentityContext = {
+  projectId: string;
+  repo: string;
+  member: string;
+  serverUrl?: string;
+  instanceId?: string;
+  userId?: string;
+  membershipId?: string;
+  credentialId?: string;
+  repoBindingVersion?: number;
+};
+
+export class JournalContextMismatchError extends Error {
+  constructor(message: string, public readonly pendingCount: number) {
+    super(message);
+    this.name = 'JournalContextMismatchError';
+  }
+}
+
 export function journalPath(cwd: string, clientId: string): string {
   z.uuid().parse(clientId);
   return resolve(cwd, BRIDGE_JOURNALS_RELATIVE_DIR, `${clientId}.json`);
 }
 
-// Lock a separate inode: atomic journal replacement must not release ownership.
-// flock(1) operates on the inherited open file description. The parent keeps it
-// alive until closeSync (including automatic descriptor cleanup after a crash).
 export function lockJournal(cwd: string, clientId: string): () => void {
   const path = journalPath(cwd, clientId) + '.lock';
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
@@ -84,30 +106,103 @@ export function lockJournal(cwd: string, clientId: string): () => void {
   return () => closeSync(fd);
 }
 
+export function journalMatchesContext(loaded: BridgeJournal, expected: JournalIdentityContext): boolean {
+  if (loaded.project_id !== expected.projectId || loaded.repo !== expected.repo || loaded.member !== expected.member) {
+    return false;
+  }
+  // If either side carries server/account identity, ALL identity fields must match strictly.
+  const hasAccountContext = Boolean(
+    expected.instanceId || expected.userId || expected.membershipId || expected.credentialId || expected.repoBindingVersion ||
+    loaded.instance_id || loaded.user_id || loaded.membership_id || loaded.credential_id || loaded.repo_binding_version,
+  );
+  if (hasAccountContext) {
+    if (loaded.server_url !== expected.serverUrl) return false;
+    if (loaded.instance_id !== expected.instanceId) return false;
+    if (loaded.user_id !== expected.userId) return false;
+    if (loaded.membership_id !== expected.membershipId) return false;
+    if (loaded.credential_id !== expected.credentialId) return false;
+    if (loaded.repo_binding_version !== expected.repoBindingVersion) return false;
+  } else if (expected.serverUrl && loaded.server_url && loaded.server_url !== expected.serverUrl) {
+    return false;
+  }
+  return true;
+}
+
 export function anonymousBacklog(cwd: string, current: BridgeJournal): string[] {
   const dir = resolve(cwd, BRIDGE_JOURNALS_RELATIVE_DIR);
+  if (!existsSync(dir)) return [];
   const ids: string[] = [];
+  const expected: JournalIdentityContext = {
+    projectId: current.project_id,
+    repo: current.repo,
+    member: current.member,
+    serverUrl: current.server_url,
+    instanceId: current.instance_id,
+    userId: current.user_id,
+    membershipId: current.membership_id,
+    credentialId: current.credential_id,
+    repoBindingVersion: current.repo_binding_version,
+  };
   for (const file of readdirSync(dir)) {
     if (!file.endsWith('.json') || file === current.client_id + '.json') continue;
     try {
       const j = bridgeJournalSchema.parse(JSON.parse(readFileSync(join(dir, file), 'utf8')));
-      if (j.anonymous && file === j.client_id + '.json' && j.project_id === current.project_id &&
-          j.repo === current.repo && j.member === current.member && pendingOutbox(j).length) ids.push(j.client_id);
+      if (j.anonymous && file === j.client_id + '.json' && journalMatchesContext(j, expected) && pendingOutbox(j).length) {
+        ids.push(j.client_id);
+      }
     } catch { /* An unrelated unreadable journal cannot safely be replayed. */ }
   }
   return ids;
 }
 
+/**
+ * Counts un-replayed pending outbox entries sitting in journals from a different server, account,
+ * membership, credential, or legacy identity so the user is explicitly warned instead of silently replaying.
+ */
+export function countMismatchedPendingJournals(cwd: string, current: BridgeJournal): { journals: number; entries: number } {
+  const dir = resolve(cwd, BRIDGE_JOURNALS_RELATIVE_DIR);
+  if (!existsSync(dir)) return { journals: 0, entries: 0 };
+  const expected: JournalIdentityContext = {
+    projectId: current.project_id,
+    repo: current.repo,
+    member: current.member,
+    serverUrl: current.server_url,
+    instanceId: current.instance_id,
+    userId: current.user_id,
+    membershipId: current.membership_id,
+    credentialId: current.credential_id,
+    repoBindingVersion: current.repo_binding_version,
+  };
+  let journals = 0;
+  let entries = 0;
+  for (const file of readdirSync(dir)) {
+    if (!file.endsWith('.json') || file === current.client_id + '.json') continue;
+    try {
+      const j = bridgeJournalSchema.parse(JSON.parse(readFileSync(join(dir, file), 'utf8')));
+      const pending = pendingOutbox(j).length;
+      if (pending > 0 && !journalMatchesContext(j, expected)) {
+        journals++;
+        entries += pending;
+      }
+    } catch { /* ignore unreadable */ }
+  }
+  return { journals, entries };
+}
+
 export function loadOrCreateJournal(
   cwd: string,
-  params: { clientId?: string; anonymous?: boolean; projectId: string; repo: string; member: string },
+  params: JournalIdentityContext & { clientId?: string; anonymous?: boolean },
 ): BridgeJournal {
   const clientId = params.clientId ?? randomUUID();
   const file = journalPath(cwd, clientId);
   if (existsSync(file)) {
     const loaded = bridgeJournalSchema.parse(JSON.parse(readFileSync(file, 'utf8')));
-    if (loaded.client_id !== clientId || loaded.project_id !== params.projectId || loaded.repo !== params.repo || loaded.member !== params.member) {
-      throw new Error('Bridge journal belongs to a different project, repository, or member');
+    if (loaded.client_id !== clientId || !journalMatchesContext(loaded, params)) {
+      const pending = pendingOutbox(loaded).length;
+      throw new JournalContextMismatchError(
+        `Bridge journal belongs to a different server, account, membership, credential, or project; automatic replay halted (${pending} pending ${pending === 1 ? 'entry' : 'entries'} require manual review).`,
+        pending,
+      );
     }
     return loaded;
   }
@@ -115,6 +210,12 @@ export function loadOrCreateJournal(
     version: 1,
     client_id: clientId,
     anonymous: params.anonymous,
+    ...(params.serverUrl ? { server_url: params.serverUrl } : {}),
+    ...(params.instanceId ? { instance_id: params.instanceId } : {}),
+    ...(params.userId ? { user_id: params.userId } : {}),
+    ...(params.membershipId ? { membership_id: params.membershipId } : {}),
+    ...(params.credentialId ? { credential_id: params.credentialId } : {}),
+    ...(params.repoBindingVersion ? { repo_binding_version: params.repoBindingVersion } : {}),
     project_id: params.projectId,
     repo: params.repo,
     member: params.member,
@@ -169,7 +270,6 @@ export function enqueueOutbox(
     updated_at: now,
   };
   journal.outbox.push(entry);
-  // Keep journal compact: retain all pending/conflict entries + latest 50 acked records.
   const acked = journal.outbox.filter((e) => e.state === 'acked');
   if (acked.length > 50) {
     const dropIds = new Set(acked.slice(0, acked.length - 50).map((e) => e.id));

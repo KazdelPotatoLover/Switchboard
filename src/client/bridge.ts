@@ -9,6 +9,7 @@ import { readConnection, sanitizeSecret, type ConnectionConfig } from './connect
 import {
   SAFE_OUTBOX_TOOLS,
   anonymousBacklog,
+  countMismatchedPendingJournals,
   lockJournal,
   stripRuntimeArgs,
   enqueueOutbox,
@@ -78,12 +79,23 @@ export class PreflightStdioBridge {
     this.unlock = lockJournal(options.cwd, clientId);
     try {
       this.journal = loadOrCreateJournal(options.cwd, {
-        clientId, anonymous: !options.clientId,
+        clientId,
+        anonymous: !options.clientId,
+        serverUrl: this.connection.server_url,
+        instanceId: this.connection.instance_id,
+        userId: this.connection.user_id,
+        membershipId: this.connection.membership_id,
+        credentialId: this.connection.credential_id,
+        repoBindingVersion: this.connection.repo_binding_version,
         projectId: this.connection.project_id,
         repo: this.connection.repo,
         member: this.connection.member,
       });
       for (const entry of pendingOutbox(this.journal)) entry.state = 'queued';
+      const mismatched = countMismatchedPendingJournals(options.cwd, this.journal);
+      if (mismatched.entries > 0) {
+        this.log(`Found ${mismatched.entries} pending outbox entry/entries in ${mismatched.journals} journal(s) from a different account, credential, or server; automatic replay skipped.`);
+      }
     } catch (error) {
       this.unlock();
       throw error;
@@ -114,6 +126,24 @@ export class PreflightStdioBridge {
       await client.connect(transport);
       const listed = await client.listTools();
       this.cachedTools = listed.tools.filter(t => t.name !== 'preflight_manage_session');
+      if (this.connection.instance_id) {
+        const probeRes = await this.rawCall(client, 'preflight_get_project', {});
+        if (probeRes.isError) {
+          throw new Error(`Credential/context verification failed: ${this.parseErrorCode(probeRes)}`);
+        }
+        const meta = (probeRes.structuredContent as { meta?: Record<string, unknown> })?.meta;
+        if (
+          meta?.instance_id !== this.connection.instance_id ||
+          meta?.user_id !== this.connection.user_id ||
+          meta?.membership_id !== this.connection.membership_id ||
+          meta?.project_id !== this.connection.project_id ||
+          (this.connection.credential_id && meta?.credential_id !== this.connection.credential_id) ||
+          (this.connection.repo_binding_version && meta?.repo_binding_version !== this.connection.repo_binding_version)
+        ) {
+          const pendingCount = pendingOutbox(this.journal).length;
+          throw new Error(`Account, membership, credential, or server instance changed; automatic replay halted (${pendingCount} pending). Re-run npm run client:setup -- --force.`);
+        }
+      }
       await this.ensureRuntime(client);
       this.upstream = client;
       return client;

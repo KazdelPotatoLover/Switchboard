@@ -17,6 +17,11 @@ export const connectionSchema = z.object({
   repo: z.string().trim().min(1).max(200),
   member: z.string().trim().min(1).max(100),
   token_env_var: z.string().regex(/^[A-Z_][A-Z0-9_]*$/, 'token_env_var must be an uppercase environment variable name').default('PREFLIGHT_AGENT_TOKEN'),
+  instance_id: z.uuid().optional(),
+  user_id: z.uuid().optional(),
+  membership_id: z.uuid().optional(),
+  credential_id: z.uuid().optional(),
+  repo_binding_version: z.number().int().positive().optional(),
 }).strict();
 
 export type ConnectionConfig = z.infer<typeof connectionSchema>;

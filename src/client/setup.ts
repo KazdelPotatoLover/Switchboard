@@ -3,6 +3,7 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import { repositoriesMatch } from '../auth/repo-normalize.js';
 import {
   atomicWritePrivateFile,
   connectionPath,
@@ -46,6 +47,14 @@ export type ServerProbeResult = {
     conversation_entry: boolean;
     structured_feedback: boolean;
   };
+  account?: {
+    instance_id: string;
+    user_id: string;
+    membership_id: string;
+    credential_id?: string;
+    project_id: string;
+    repo_binding_version: number;
+  };
 };
 
 export type SetupOptions = {
@@ -74,6 +83,15 @@ const templatePath = resolve(dirname(fileURLToPath(import.meta.url)), '../../tem
 
 export function renderManagedAgentsBlock(config: ConnectionConfig): string {
   const template = readFileSync(templatePath, 'utf8').trim();
+  // In accounts mode, keep shared AGENTS.md generic (no personal username or private project ID)
+  // so multiple developers cloning the same repository do not overwrite each other's config.
+  if (config.instance_id) {
+    return template
+      .replaceAll('{{PROJECT_ID}}', '自动发现（调用 `preflight_get_project({})` 或读取被忽略的 `.preflight/connection.json`）')
+      .replaceAll('{{REPO}}', config.repo)
+      .replaceAll('{{MEMBER}}', '由本机环境变量中的个人 Agent 凭据确定')
+      .replaceAll('{{SERVER_URL}}', config.server_url);
+  }
   return template
     .replaceAll('{{PROJECT_ID}}', config.project_id)
     .replaceAll('{{REPO}}', config.repo)
@@ -179,19 +197,62 @@ export async function probePreflightServer(params: {
       const content = (res.content as { type: string; text?: string }[])[0]?.text ?? 'Tool call failed';
       throw new Error(`Server rejected preflight_get_project: ${sanitizeSecret(content, params.token)}`);
     }
-    const data = (res.structuredContent as { data?: { repo: string; actor: { member: string; role: string }; projects: ProjectSummary[] } })?.data;
+    const structured = res.structuredContent as {
+      data?: {
+        repo: string;
+        actor: {
+          member: string;
+          role: string;
+          user_id?: string;
+          membership_id?: string;
+          credential_id?: string | null;
+          project_id?: string;
+          repo_binding_version?: number;
+          instance_id?: string;
+        };
+        projects: ProjectSummary[];
+      };
+      meta?: {
+        instance_id?: string;
+        user_id?: string;
+        membership_id?: string;
+        credential_id?: string | null;
+        project_id?: string;
+        repo_binding_version?: number;
+      };
+    };
+    const data = structured?.data;
+    const meta = structured?.meta;
     if (!data?.repo || !data.actor?.member) {
       throw new Error('Server returned an unexpected preflight_get_project payload');
     }
     if (data.actor.role !== 'agent') {
       throw new Error(`Credential belongs to role "${data.actor.role}"; conversation onboarding requires an "agent" token`);
     }
-    if (params.expectedRepo && data.repo !== params.expectedRepo) {
+    if (params.expectedRepo && data.repo !== params.expectedRepo && !repositoriesMatch(data.repo, params.expectedRepo)) {
       throw new Error(`Repository mismatch: token authorizes "${data.repo}", expected "${params.expectedRepo}"`);
     }
     if (params.expectedMember && data.actor.member !== params.expectedMember) {
       throw new Error(`Member mismatch: token belongs to "${data.actor.member}", expected "${params.expectedMember}"`);
     }
+
+    const instanceId = meta?.instance_id ?? data.actor.instance_id;
+    const userId = meta?.user_id ?? data.actor.user_id;
+    const membershipId = meta?.membership_id ?? data.actor.membership_id;
+    const projectId = meta?.project_id ?? data.actor.project_id;
+    const credentialId = meta?.credential_id ?? data.actor.credential_id ?? undefined;
+    const repoBindingVersion = meta?.repo_binding_version ?? data.actor.repo_binding_version;
+
+    const account = instanceId && userId && membershipId && projectId && repoBindingVersion
+      ? {
+        instance_id: instanceId,
+        user_id: userId,
+        membership_id: membershipId,
+        credential_id: credentialId ?? undefined,
+        project_id: projectId,
+        repo_binding_version: repoBindingVersion,
+      }
+      : undefined;
 
     return {
       repo: data.repo,
@@ -203,6 +264,7 @@ export async function probePreflightServer(params: {
         conversation_entry: true,
         structured_feedback: OPTIONAL_KNOWLEDGE_TOOLS.every((name) => tools.includes(name)),
       },
+      ...(account ? { account } : {}),
     };
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
@@ -224,6 +286,9 @@ export async function runClientSetup(options: SetupOptions): Promise<SetupResult
 
   const activeProjects = probe.projects.filter((p) => p.state === 'active');
   let selectedProjectId = options.projectId;
+  if (!selectedProjectId && probe.account?.project_id) {
+    selectedProjectId = probe.account.project_id;
+  }
   if (!selectedProjectId && existsSync(connectionPath(options.cwd))) {
     const saved = readConnection(options.cwd);
     if (saved.server_url === options.serverUrl && saved.repo === probe.repo && saved.member === probe.member) {
@@ -250,6 +315,15 @@ export async function runClientSetup(options: SetupOptions): Promise<SetupResult
     repo: probe.repo,
     member: probe.member,
     token_env_var: tokenEnvVar,
+    ...(probe.account
+      ? {
+        instance_id: probe.account.instance_id,
+        user_id: probe.account.user_id,
+        membership_id: probe.account.membership_id,
+        ...(probe.account.credential_id ? { credential_id: probe.account.credential_id } : {}),
+        repo_binding_version: probe.account.repo_binding_version,
+      }
+      : {}),
   };
 
   const connectionFile = writeConnection(options.cwd, connection, { overwrite: options.force });
@@ -293,6 +367,20 @@ export async function runClientCheck(cwd: string, env: NodeJS.ProcessEnv = proce
   const match = probe.projects.find((p) => p.id === connection.project_id && p.state === 'active');
   if (!match) {
     throw new Error(`Configured project ${connection.project_id} is missing or archived on server`);
+  }
+  if (connection.instance_id && probe.account) {
+    if (probe.account.instance_id !== connection.instance_id) {
+      throw new Error('Server instance_id changed; re-pair this workspace with npm run client:setup -- --force');
+    }
+    if (probe.account.user_id !== connection.user_id || probe.account.membership_id !== connection.membership_id) {
+      throw new Error('Credential account or project membership changed; re-pair with npm run client:setup -- --force');
+    }
+    if (connection.credential_id && probe.account.credential_id && probe.account.credential_id !== connection.credential_id) {
+      throw new Error('Agent credential rotated; run npm run client:setup -- --force to bind the new credential');
+    }
+    if (connection.repo_binding_version && probe.account.repo_binding_version !== connection.repo_binding_version) {
+      throw new Error('Project repository binding version changed; re-pair with npm run client:setup -- --force');
+    }
   }
   return {
     connection,
