@@ -83,6 +83,8 @@ try {
   assert.equal(await page.locator('.finding-card').count(), 1);
   await page.locator('#findings-change').selectOption(work.change.id);
   await page.locator('#findings[data-state=ready]').waitFor();
+  assert.equal(await page.locator('.finding-card').getAttribute('open'), null, 'Findings list cards start compact/collapsed');
+  await page.locator('.finding-summary').click();
   assert.equal(await page.locator('.finding-content').textContent(), unsafeFinding);
   assert.match(await page.locator('.finding-card').innerText(), /置信度 42%/);
   assert((await page.locator('.finding-source').innerText()).includes(`browser-agent · ${unsafeAgentType}`));

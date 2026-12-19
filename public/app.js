@@ -515,31 +515,41 @@ async function copyText(text, successMsg) {
   }
 }
 
-function buildFindingCard(finding) {
-  const card = el("article", `finding-card${isNegativeFinding(finding) ? " negative" : ""}`);
-  const row = el("div", "badge-row");
-  row.append(el("span", `badge${isNegativeFinding(finding) ? " bad" : ""}`, findingLabels[finding.kind] ?? finding.kind));
+function buildFindingCard(finding, expanded = false) {
+  const card = document.createElement("details");
+  card.className = `finding-card${isNegativeFinding(finding) ? " negative" : ""}`;
+  if (expanded) card.open = true;
+
+  const summary = document.createElement("summary");
+  summary.className = "finding-summary";
+  const top = el("div", "finding-summary-top");
+  const tags = el("div", "finding-tags");
+  tags.append(el("span", `badge${isNegativeFinding(finding) ? " bad" : ""}`, findingLabels[finding.kind] ?? finding.kind));
   if (finding.feedback?.disposition) {
-    row.append(el("span", "badge warn", statusLabels[finding.feedback.disposition] ?? finding.feedback.disposition));
+    tags.append(el("span", "badge warn", statusLabels[finding.feedback.disposition] ?? finding.feedback.disposition));
   }
+  const timeStr = new Date(finding.created_at).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" });
+  top.append(tags, el("span", "finding-brief-meta", `${finding.member} · ${timeStr}`));
+  const preview = el("p", "finding-preview", finding.content);
+  summary.append(top, preview);
+  card.append(summary);
+
+  const body = el("div", "finding-detail");
   const sourceText = finding.feedback
     ? basisLabels[finding.feedback.basis] ?? "Agent 上报"
     : `置信度 ${Math.round(finding.confidence * 100)}% · Agent 上报`;
-  row.append(el("span", "small muted", sourceText));
-  card.append(row);
-
-  const content = el("p", "finding-content", finding.content);
-  card.append(content);
+  body.append(el("p", "small muted", sourceText));
+  body.append(el("p", "finding-content", finding.content));
 
   if (finding.feedback || finding.conditions) {
     const reasonText = finding.feedback ? finding.feedback.reason ?? "未提供原因" : finding.detail;
-    if (reasonText) card.append(el("p", "small", `原因：${reasonText}`));
+    if (reasonText) body.append(el("p", "small", `原因：${reasonText}`));
     const cond = finding.feedback?.conditions ?? finding.conditions;
-    if (cond) card.append(el("p", "small muted", `适用条件：${cond}`));
-    if (finding.feedback?.head_sha) card.append(el("p", "small muted", `版本：${finding.feedback.head_sha.slice(0, 10)}`));
+    if (cond) body.append(el("p", "small muted", `适用条件：${cond}`));
+    if (finding.feedback?.head_sha) body.append(el("p", "small muted", `版本：${finding.feedback.head_sha.slice(0, 10)}`));
   }
   if (finding.evidence?.length) {
-    card.append(
+    body.append(
       el(
         "div",
         "scope-box",
@@ -548,10 +558,10 @@ function buildFindingCard(finding) {
     );
   }
   if (finding.amended_by?.length) {
-    card.append(el("p", "small muted", `已有 ${finding.amended_by.length} 条反驳或替代记录（不构成全项目永久禁令）`));
+    body.append(el("p", "small muted", `已有 ${finding.amended_by.length} 条反驳或替代记录（不构成全项目永久禁令）`));
   }
   if (finding.uses?.length) {
-    card.append(
+    body.append(
       el(
         "p",
         "small",
@@ -564,8 +574,6 @@ function buildFindingCard(finding) {
   meta.append(el("strong", "", finding.change_title));
   meta.append(el("span", "", `${finding.member} · ${finding.agent_type}`));
   meta.append(el("time", "", new Date(finding.created_at).toLocaleString("zh-CN")));
-  const details = document.createElement("details");
-  details.append(el("summary", "", "来源标识"));
   const dl = document.createElement("dl");
   for (const [k, v] of [
     ["Finding", finding.id],
@@ -574,9 +582,9 @@ function buildFindingCard(finding) {
   ]) {
     dl.append(el("dt", "", k), el("dd", "", v));
   }
-  details.append(dl);
-  meta.append(details);
-  card.append(meta);
+  meta.append(dl);
+  body.append(meta);
+  card.append(body);
   return card;
 }
 
@@ -859,7 +867,7 @@ function renderDrawer() {
 
   if (node.kind === "pitfall") {
     $("drawer-title").textContent = "否定与踩坑详情";
-    body.append(buildFindingCard(node.ref));
+    body.append(buildFindingCard(node.ref, true));
     return;
   }
 
