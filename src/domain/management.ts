@@ -330,25 +330,64 @@ export class Management {
   async workViews(changes: t.Change[]) {
     if (!changes.length) return [];
     const ids = changes.map(c => c.id);
-    const [leases, edges, allGoals, duplicates] = await Promise.all([
-      this.db.select().from(t.claims).where(and(eq(t.claims.repo, this.actor.repo), inArray(t.claims.change_id, ids))).orderBy(desc(t.claims.epoch)),
-      this.db.select({ change_id: t.dependencies.change_id, work: t.changes }).from(t.dependencies).innerJoin(t.changes, eq(t.changes.id, t.dependencies.depends_on_id)).where(inArray(t.dependencies.change_id, ids)),
-      this.db.select({ goal: t.goals, project: t.projects }).from(t.goals).innerJoin(t.projects, eq(t.projects.id, t.goals.project_id)).where(eq(t.goals.repo, this.actor.repo)),
+    const [latestLeases, edges, duplicates] = await Promise.all([
+      this.db.selectDistinctOn([t.claims.change_id]).from(t.claims)
+        .where(and(eq(t.claims.repo, this.actor.repo), inArray(t.claims.change_id, ids)))
+        .orderBy(t.claims.change_id, desc(t.claims.epoch)),
+      this.db.select({ change_id: t.dependencies.change_id, work: t.changes }).from(t.dependencies)
+        .innerJoin(t.changes, eq(t.changes.id, t.dependencies.depends_on_id))
+        .where(inArray(t.dependencies.change_id, ids)),
       this.claimedDuplicates(ids),
     ]);
+    const goalIds = [...new Set([...changes.map(c => c.goal_id), ...edges.map(e => e.work.goal_id)])];
+    const goalRows = goalIds.length
+      ? await this.db.select({ goal: t.goals, project: t.projects }).from(t.goals)
+        .innerJoin(t.projects, eq(t.projects.id, t.goals.project_id))
+        .where(and(eq(t.goals.repo, this.actor.repo), inArray(t.goals.id, goalIds)))
+      : [];
+
+    const goalById = new Map(goalRows.map(row => [row.goal.id, row]));
+    const leaseByChange = new Map(latestLeases.map(l => [l.change_id, l]));
+    const edgesByChange = new Map<string, typeof edges>();
+    for (const e of edges) {
+      const list = edgesByChange.get(e.change_id) ?? [];
+      list.push(e);
+      edgesByChange.set(e.change_id, list);
+    }
+    const dupsByChange = new Map<string, string[]>();
+    for (const d of duplicates) {
+      const list = dupsByChange.get(d.id) ?? [];
+      list.push(`same_work:${d.peer}`);
+      dupsByChange.set(d.id, list);
+    }
+
+    const nowMs = this.clock().getTime();
     return changes.map(c => {
-      const g = allGoals.find(row => row.goal.id === c.goal_id)!;
-      const lease = leases.find(l => l.change_id === c.id), active = lease && !lease.released_at && Date.parse(lease.expires_at) > this.clock().getTime() && !closed(c.status);
-      const dependencies = edges.filter(e => e.change_id === c.id).map(e => ({ change_id: e.work.id, title: e.work.title, status: e.work.status, definition_current: e.work.goal_definition_version === allGoals.find(row => row.goal.id === e.work.goal_id)?.goal.definition_version }));
+      const g = goalById.get(c.goal_id)!;
+      const lease = leaseByChange.get(c.id);
+      const active = Boolean(lease && !lease.released_at && Date.parse(lease.expires_at) > nowMs && !closed(c.status));
+      const dependencies = (edgesByChange.get(c.id) ?? []).map(e => ({
+        change_id: e.work.id,
+        title: e.work.title,
+        status: e.work.status,
+        definition_current: e.work.goal_definition_version === goalById.get(e.work.goal_id)?.goal.definition_version,
+      }));
       const blocked_reasons = [
-        ...(!active && !closed(c.status) ? duplicates.filter(d => d.id === c.id).map(d => `same_work:${d.peer}`) : []),
-        ...(g.project.state !== 'active' ? ['project_archived'] : []), ...(g.goal.plan_state !== 'ready' ? [`goal_${g.goal.plan_state}`] : []),
+        ...(!active && !closed(c.status) ? (dupsByChange.get(c.id) ?? []) : []),
+        ...(g.project.state !== 'active' ? ['project_archived'] : []),
+        ...(g.goal.plan_state !== 'ready' ? [`goal_${g.goal.plan_state}`] : []),
         ...(c.lifecycle === 'managed' && c.goal_definition_version !== g.goal.definition_version ? ['replan_required'] : []),
         ...dependencies.filter(d => d.status !== 'completed' || !d.definition_current).map(d => `dependency:${d.change_id}`),
       ];
-      return { ...c, project_id: g.goal.project_id, dependencies, blocked_reasons,
-        claim: active ? lease : null, claim_state: closed(c.status) ? 'closed' : c.lifecycle === 'legacy' ? 'legacy' : active ? 'claimed' : lease && (!lease.released_at || lease.release_reason === 'expired') ? 'expired' : 'unclaimed',
-        available_to_claim: c.lifecycle === 'managed' && !closed(c.status) && !active && !blocked_reasons.length };
+      return {
+        ...c,
+        project_id: g.goal.project_id,
+        dependencies,
+        blocked_reasons,
+        claim: active ? lease! : null,
+        claim_state: closed(c.status) ? 'closed' : c.lifecycle === 'legacy' ? 'legacy' : active ? 'claimed' : lease && (!lease.released_at || lease.release_reason === 'expired') ? 'expired' : 'unclaimed',
+        available_to_claim: c.lifecycle === 'managed' && !closed(c.status) && !active && !blocked_reasons.length,
+      };
     });
   }
   async search(raw: unknown) {

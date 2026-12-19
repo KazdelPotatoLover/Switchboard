@@ -52,6 +52,100 @@ export function classifyLeaseVerification(
   return { status: 'valid', task, blocking: Boolean(context?.blocking) };
 }
 
+export function buildTurnPrompt(opts: {
+  initial: boolean;
+  board: Snapshot;
+  own: Snapshot['changes'];
+  queued: Update[];
+  leaseContext?: ChangeContext | null;
+  leaseState: string;
+}): string {
+  const { initial, board, own, queued, leaseContext, leaseState } = opts;
+  // Plan controls, stop controls, lease state, and unacked updates are NEVER truncated or dropped.
+  const planControls = {
+    project_state: board.projects.find(p => p.id === board.selected_project_id)?.state ?? 'active',
+    non_ready_goals: board.goals
+      .filter(g => g.plan_state !== 'ready')
+      .map(g => ({ id: g.id, title: g.title, plan_state: g.plan_state, version: g.version })),
+    stop_controls: board.reliability.stop_controls.filter(s => s.outcome !== 'stopped' && s.outcome !== 'superseded'),
+  };
+  const openDecisions = board.decisions
+    .filter(d => ['negotiating', 'deferred', 'needs_input'].includes(d.status))
+    .slice(0, 10)
+    .map(d => ({
+      id: d.id,
+      question: d.question,
+      status: d.status,
+      urgency: d.urgency,
+      version: d.version,
+      missing_change_ids: d.missing_change_ids,
+    }));
+
+  const focusedOwn = own.map(c => ({
+    id: c.id,
+    goal_id: c.goal_id,
+    title: c.title,
+    status: c.status,
+    version: c.version,
+    definition_version: c.definition_version,
+    goal_definition_version: c.goal_definition_version,
+    likely_scope: c.likely_scope,
+    claim: c.claim ? { id: c.claim.id, epoch: c.claim.epoch, expires_at: c.claim.expires_at } : null,
+    dependencies: c.dependencies,
+    blocked_reasons: c.blocked_reasons,
+    waiting_for_coordination: c.waiting_for_coordination,
+  }));
+
+  const focusedContext = leaseContext
+    ? {
+      goal: { id: leaseContext.goal.id, title: leaseContext.goal.title, objective: leaseContext.goal.objective, acceptance: leaseContext.goal.acceptance, definition_version: leaseContext.goal.definition_version, plan_state: leaseContext.goal.plan_state },
+      related_work: leaseContext.related_work.slice(0, 5),
+      top_knowledge: (leaseContext.knowledge?.findings ?? []).slice(0, 5).map(f => ({
+        id: f.id,
+        kind: f.kind,
+        content: f.content,
+        conditions: f.conditions ?? f.feedback?.conditions ?? null,
+        reason: f.feedback ? f.feedback.reason : (f.detail ?? null),
+        correction_status: f.correction_status,
+        relevance_score: f.relevance_score,
+      })),
+      pending_decisions: leaseContext.pending_decisions,
+      recommended_action: leaseContext.recommended_action,
+    }
+    : null;
+
+  const payload = initial
+    ? {
+      mode: 'overview',
+      summary: board.summary,
+      truncated: board.truncated,
+      continuation: board.continuation,
+      lease_state: leaseState,
+      plan_controls: planControls,
+      own_work: focusedOwn,
+      own_context: focusedContext,
+      ready_goals: board.goals
+        .filter(g => g.plan_state === 'ready' && g.progress !== 'reported_completed')
+        .slice(0, 20)
+        .map(g => ({ id: g.id, title: g.title, priority: g.priority, definition_version: g.definition_version, uncovered_criteria: g.uncovered_criteria, progress: g.progress })),
+      available_work: board.available_work.slice(0, 15).map(c => ({ id: c.id, goal_id: c.goal_id, title: c.title, version: c.version, likely_scope: c.likely_scope })),
+      open_decisions: openDecisions,
+    }
+    : {
+      mode: 'focused_turn',
+      summary: board.summary,
+      truncated: board.truncated,
+      lease_state: leaseState,
+      plan_controls: planControls,
+      own_work: focusedOwn,
+      own_context: focusedContext,
+      available_work: focusedOwn.length ? [] : board.available_work.slice(0, 10).map(c => ({ id: c.id, goal_id: c.goal_id, title: c.title, version: c.version })),
+      open_decisions: openDecisions,
+    };
+
+  return `Continue this project autonomously. Snapshot:\n${JSON.stringify(payload)}\nPending updates (read referenced context before acting):\n${JSON.stringify(queued)}\nUse preflight_get_project or preflight_get_context on demand to expand full details. Choose and complete eligible work within the existing goal boundaries. Before editing files, use a Preflight tool to inspect goal context or claim eligible work. If no task covers a ready goal's acceptance, use preflight_start_work to propose or claim a concrete task with task_acceptance and goal_criteria_indices. Execution requires your active lease. If waiting for a peer, record the reason and return; do not repeatedly call tools while waiting.`;
+}
+
 function isTransientTransportError(error: unknown): boolean {
   const msg = error instanceof Error ? error.message : String(error);
   return /UPSTREAM_UNAVAILABLE|fetch failed|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EPIPE|network|timeout|socket|503|502|504|Not connected|Connection closed/i.test(msg);
@@ -332,10 +426,29 @@ export class AgentRuntime {
         }
         const queued = [...this.pending.values()];
         if (!initial && !queued.length && !own.some(c => !c.blocked_reasons.length && (!c.waiting_for_coordination || board.decisions.some(d => d.status === 'negotiating' && d.missing_change_ids.includes(c.id)))) && !board.available_work.length && !board.goals.some(g => g.plan_state === 'ready' && g.uncovered_criteria.length)) { await this.idle(); continue; }
+        const wasInitial = initial;
         initial = false; this.interrupted = false; this.busy = true; await this.heartbeat('running');
         this.processed = queued;
         const callsBefore = this.modelToolCalls;
-        const prompt = `Continue this project autonomously. Snapshot:\n${JSON.stringify(board)}\nPending updates (read referenced context before acting):\n${JSON.stringify(queued)}\nChoose and complete eligible work within the existing goal boundaries. Before editing files, use a Preflight tool to inspect goal context or claim eligible work. If no task covers a ready goal's acceptance, use preflight_start_work to propose or claim a concrete task with task_acceptance and goal_criteria_indices. Execution requires your active lease. If waiting for a peer, record the reason and return; do not repeatedly call tools while waiting.`;
+        let leaseContext: ChangeContext | null = null;
+        if (this.journal.lease && this.journal.session_id) {
+          try {
+            leaseContext = await this.call<ChangeContext>('preflight_get_context', {
+              change_id: this.journal.lease.change_id,
+              session_id: this.journal.session_id,
+            });
+          } catch {
+            leaseContext = null;
+          }
+        }
+        const prompt = buildTurnPrompt({
+          initial: wasInitial,
+          board,
+          own,
+          queued,
+          leaseContext,
+          leaseState: this.leaseVerificationState,
+        });
         const turnId = await this.codex.begin(this.journal.thread_id!, prompt); this.journal.turn_id = turnId; this.journal.turns++; await this.save();
         console.log(`Preflight runtime: turn ${this.journal.turns} started`);
         const turn = await this.codex.completed(turnId, Math.max(1000, deadline-Date.now()));

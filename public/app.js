@@ -137,6 +137,7 @@ let refreshRequest = 0;
 let loading = false;
 let managing = null;
 let messageTimer;
+let lastAtlasEtag = "";
 
 // Drawer state: null | { mode: 'node', nodeId } | { mode: 'findings' | 'activity' | 'onboarding' }
 let drawerState = null;
@@ -228,6 +229,7 @@ function clearSession() {
   loading = false;
   project = null;
   selectedProject = "";
+  lastAtlasEtag = "";
   drawerState = null;
   lastGraphSignature = "";
   hoveredNodeId = null;
@@ -1237,6 +1239,7 @@ async function refreshFindings() {
 
 async function selectProject(id) {
   selectedProject = id;
+  lastAtlasEtag = "";
   findingRequest++;
   findingChange = "all";
   findingFilter = "all";
@@ -1253,6 +1256,21 @@ async function selectProject(id) {
   await refresh();
 }
 
+async function fetchAtlasConditional(url, ifNoneMatch) {
+  const generation = sessionGeneration;
+  const headers = ifNoneMatch ? { "If-None-Match": ifNoneMatch } : {};
+  const response = await fetch(url, { credentials: "same-origin", headers });
+  if (response.status === 304) {
+    if (generation !== sessionGeneration) throw new Error("登录状态已更新");
+    return { notModified: true, etag: response.headers.get("etag") ?? ifNoneMatch };
+  }
+  const payload = await response.json();
+  if (generation !== sessionGeneration) throw new Error("登录状态已更新");
+  if (response.status === 401) clearSession();
+  if (!response.ok) throw new Error(payload.error?.message ?? "暂时无法连接，请稍后重试");
+  return { notModified: false, data: payload.data, etag: response.headers.get("etag") ?? "" };
+}
+
 async function refresh(silent = false) {
   if (silent && (loading || document.activeElement?.closest("form") || $("manage-dialog").open)) return;
   const request = ++refreshRequest;
@@ -1261,13 +1279,34 @@ async function refresh(silent = false) {
   try {
     const atlasUrl = "/api/v1/atlas" + (selectedProject ? `?project_id=${encodeURIComponent(selectedProject)}` : "");
     const scope = selectedProject ? { scope: "project", project_id: selectedProject } : { scope: "repo" };
-    const [atlas, findings, filtered] = await Promise.all([
-      api(atlasUrl),
-      fetchFindingsData(scope),
-      findingChange === "all" ? null : fetchFindingsData({ scope: "change", change_id: findingChange }),
-    ]);
+    const useEtag = silent && lastAtlasEtag && project && !findingData?.error ? lastAtlasEtag : "";
+    let atlasResult;
+    let findings;
+    let filtered;
+    if (useEtag) {
+      atlasResult = await fetchAtlasConditional(atlasUrl, useEtag);
+      if (request !== refreshRequest) return;
+      if (atlasResult.notModified) {
+        lastAtlasEtag = atlasResult.etag;
+        $("connection").textContent = "已连接";
+        $("connection-dot").className = "dot online";
+        return;
+      }
+      [findings, filtered] = await Promise.all([
+        fetchFindingsData(scope),
+        findingChange === "all" ? null : fetchFindingsData({ scope: "change", change_id: findingChange }),
+      ]);
+    } else {
+      [atlasResult, findings, filtered] = await Promise.all([
+        fetchAtlasConditional(atlasUrl, ""),
+        fetchFindingsData(scope),
+        findingChange === "all" ? null : fetchFindingsData({ scope: "change", change_id: findingChange }),
+      ]);
+    }
     // Logout, project switches and newer manual refreshes invalidate the entire snapshot.
     if (request !== refreshRequest) return;
+    const atlas = atlasResult.data;
+    lastAtlasEtag = atlasResult.etag;
     project = atlas;
     findingData = findings;
     if (filter === findingRequest) {

@@ -111,13 +111,26 @@ export class CollaborationService {
         .innerJoin(t.changes, and(eq(t.changes.id, t.decisionImpacts.change_id), eq(t.changes.repo, actor.repo))).where(inArray(t.decisionImpacts.decision_id, ids)),
       db.select().from(t.decisionReviews).where(and(eq(t.decisionReviews.repo, actor.repo), inArray(t.decisionReviews.decision_id, ids))).orderBy(t.decisionReviews.created_at, t.decisionReviews.id),
     ]);
+    const impactsByDecision = new Map<string, string[]>();
+    for (const i of impacts) {
+      const list = impactsByDecision.get(i.decision_id) ?? [];
+      list.push(i.change_id);
+      impactsByDecision.set(i.decision_id, list);
+    }
+    const reviewsByDecision = new Map<string, typeof reviews>();
+    for (const r of reviews) {
+      const list = reviewsByDecision.get(r.decision_id) ?? [];
+      list.push(r);
+      reviewsByDecision.set(r.decision_id, list);
+    }
     return decisions.map(decision => {
-      const required = impacts.filter(i => i.decision_id === decision.id).map(i => i.change_id).sort();
-      const history = reviews.filter(r => r.decision_id === decision.id);
+      const required = (impactsByDecision.get(decision.id) ?? []).sort();
+      const history = reviewsByDecision.get(decision.id) ?? [];
       const current = history.filter(r => r.review_epoch === decision.review_epoch && r.review_round === decision.review_round);
+      const answered = new Set(current.map(r => r.change_id));
       return { ...decision, affected_change_ids: required, required_change_ids: required,
         current_reviews: current, review_history: history,
-        missing_change_ids: required.filter(id => !current.some(r => r.change_id === id)), round_limit: 3 };
+        missing_change_ids: required.filter(id => !answered.has(id)), round_limit: 3 };
     });
   }
   private async record(db: QueryDatabase, actor: Actor, action: string, aggregateId: string, data: Record<string, unknown>) {
@@ -840,15 +853,42 @@ export class CollaborationService {
           : Promise.resolve(null),
       ]);
 
-      const runtimeViews = runtimeRows.map(r => ({ ...r, unresponsive: ['waiting', 'running'].includes(r.state) && Date.parse(r.expires_at) <= this.clock().getTime(), source: 'adapter_report', pending_updates: pendingStats.find(u => u.session_id === r.session_id)?.count ?? 0 }));
+      const pendingBySession = new Map(pendingStats.map(u => [u.session_id, u.count]));
+      const nowMs = this.clock().getTime();
+      const runtimeViews = runtimeRows.map(r => ({ ...r, unresponsive: ['waiting', 'running'].includes(r.state) && Date.parse(r.expires_at) <= nowMs, source: 'adapter_report', pending_updates: pendingBySession.get(r.session_id) ?? 0 }));
+      const runtimeBySession = new Map(runtimeViews.map(r => [r.session_id, r]));
       const stopControls = controls.slice(0, 200).map(r => ({ session_id: r.delivery.session_id, aggregate_id: r.event.aggregate_id, version: r.event.entity_version, requested_at: r.event.created_at, observed_at: r.delivery.acked_at, outcome: r.delivery.outcome, source: 'adapter_report' }));
-      const risks = work.flatMap(c => [
-        ...c.blocked_reasons.map(code => ({ code, goal_id: c.goal_id, change_id: c.id, observed_at: c.updated_at, source: 'project_state' })),
-        ...(c.claim_state === 'expired' ? [{ code: 'responsibility_expired', goal_id: c.goal_id, change_id: c.id, observed_at: c.updated_at, source: 'lease_record' }] : []),
-        ...(runtimeViews.some(r => r.session_id === c.claim?.session_id && r.unresponsive) ? [{ code: 'executor_unresponsive', goal_id: c.goal_id, change_id: c.id, observed_at: runtimeViews.find(r => r.session_id === c.claim?.session_id)!.heartbeat_at, source: 'runtime_heartbeat' }] : []),
-        ...(views.some(d => d.required_change_ids.includes(c.id) && ['deferred', 'needs_input'].includes(d.status)) ? [{ code: 'coordination_pending', goal_id: c.goal_id, change_id: c.id, observed_at: c.updated_at, source: 'decision_record' }] : []),
-      ]);
-      const riskGoals = goalViews.map(g => ({ ...g, risks: [...risks.filter(r => r.goal_id === g.id), ...stopControls.filter(s => s.aggregate_id === g.id && s.version === g.version && s.outcome !== 'stopped' && s.outcome !== 'superseded').map(s => ({ code: 'execution_stop_unknown', goal_id: g.id, change_id: null, observed_at: s.requested_at, source: 'unacked_plan_control' }))] }));
+      const pendingDecisionChanges = new Set(views.filter(d => ['deferred', 'needs_input'].includes(d.status)).flatMap(d => d.required_change_ids));
+      const risks = work.flatMap(c => {
+        const rt = c.claim?.session_id ? runtimeBySession.get(c.claim.session_id) : undefined;
+        return [
+          ...c.blocked_reasons.map(code => ({ code, goal_id: c.goal_id, change_id: c.id, observed_at: c.updated_at, source: 'project_state' })),
+          ...(c.claim_state === 'expired' ? [{ code: 'responsibility_expired', goal_id: c.goal_id, change_id: c.id, observed_at: c.updated_at, source: 'lease_record' }] : []),
+          ...(rt?.unresponsive ? [{ code: 'executor_unresponsive', goal_id: c.goal_id, change_id: c.id, observed_at: rt.heartbeat_at, source: 'runtime_heartbeat' }] : []),
+          ...(pendingDecisionChanges.has(c.id) ? [{ code: 'coordination_pending', goal_id: c.goal_id, change_id: c.id, observed_at: c.updated_at, source: 'decision_record' }] : []),
+        ];
+      });
+      const risksByGoal = new Map<string, typeof risks>();
+      for (const r of risks) {
+        const list = risksByGoal.get(r.goal_id) ?? [];
+        list.push(r);
+        risksByGoal.set(r.goal_id, list);
+      }
+      const stopByAggregate = new Map<string, typeof stopControls>();
+      for (const s of stopControls) {
+        const list = stopByAggregate.get(s.aggregate_id) ?? [];
+        list.push(s);
+        stopByAggregate.set(s.aggregate_id, list);
+      }
+      const riskGoals = goalViews.map(g => ({
+        ...g,
+        risks: [
+          ...(risksByGoal.get(g.id) ?? []),
+          ...(stopByAggregate.get(g.id) ?? [])
+            .filter(s => s.version === g.version && s.outcome !== 'stopped' && s.outcome !== 'superseded')
+            .map(s => ({ code: 'execution_stop_unknown', goal_id: g.id, change_id: null, observed_at: s.requested_at, source: 'unacked_plan_control' })),
+        ],
+      }));
       const reliability = { risks, runtimes: runtimeViews, pending_updates: pendingStats.reduce((count, s) => count + s.count, 0), oldest_unacked_at: pendingStats.flatMap(s => s.oldest ? [s.oldest] : []).sort()[0] ?? null, stop_controls: stopControls, stop_controls_truncated: controls.length > 200 };
       const [rawRelations, feedbackUses] = changeIdList.length ? await Promise.all([
         db.select().from(t.workRelations).where(and(eq(t.workRelations.repo, actor.repo), or(inArray(t.workRelations.from_change_id, changeIdList), inArray(t.workRelations.to_change_id, changeIdList)))).orderBy(desc(t.workRelations.created_at)).limit(200),
@@ -907,6 +947,44 @@ export class CollaborationService {
           decisions_hint: decisionsTruncated ? 'Snapshot truncated at 200 decisions; call preflight_get_context(change_id, session_id) for task-specific blockers.' : null,
         },
       };
+    }, { isolationLevel: 'repeatable read', accessMode: 'read only' });
+  }
+  async atlasFingerprint(actor: Actor, projectId?: string): Promise<string> {
+    const nowIso = this.clock().toISOString();
+    return this.db.transaction(async db => {
+      if (projectId) await new Management(db, actor, this.clock).project(projectId);
+      const [ev, proj, del, cl, rt] = await Promise.all([
+        db.select({
+          count: sql<number>`count(*)::int`,
+          last: sql<string | null>`max(${t.events.created_at})::text`,
+        }).from(t.events).where(eq(t.events.repo, actor.repo)),
+        db.select({
+          count: sql<number>`count(*)::int`,
+          sumVer: sql<number>`coalesce(sum(${t.projects.version}), 0)::int`,
+        }).from(t.projects).where(eq(t.projects.repo, actor.repo)),
+        db.select({
+          unacked: sql<number>`count(*) filter (where ${t.deliveries.acked_at} is null)::int`,
+          lastAck: sql<string | null>`max(${t.deliveries.acked_at})::text`,
+        }).from(t.deliveries).where(eq(t.deliveries.repo, actor.repo)),
+        db.select({
+          active: sql<number>`count(*) filter (where ${t.claims.released_at} is null and ${t.claims.expires_at} > ${nowIso}::timestamptz)::int`,
+          expired: sql<number>`count(*) filter (where ${t.claims.released_at} is null and ${t.claims.expires_at} <= ${nowIso}::timestamptz)::int`,
+        }).from(t.claims).where(eq(t.claims.repo, actor.repo)),
+        db.select({
+          unresponsive: sql<number>`count(*) filter (where ${t.runtimes.state} in ('waiting', 'running') and ${t.runtimes.expires_at} <= ${nowIso}::timestamptz)::int`,
+          sumVer: sql<number>`coalesce(sum(${t.runtimes.version}), 0)::int`,
+        }).from(t.runtimes).where(eq(t.runtimes.repo, actor.repo)),
+      ]);
+      const raw = JSON.stringify({
+        p: projectId ?? null,
+        r: actor.member,
+        ev: ev[0],
+        proj: proj[0],
+        del: del[0],
+        cl: cl[0],
+        rt: rt[0],
+      });
+      return `W/"${createHash('sha256').update(raw).digest('hex').slice(0, 20)}"`;
     }, { isolationLevel: 'repeatable read', accessMode: 'read only' });
   }
   async readFindings(actor: Actor, raw: unknown) {

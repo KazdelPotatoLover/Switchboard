@@ -70,7 +70,23 @@ export function createApp(options: AppOptions) {
   };
   app.use('/api/*', authenticateRequest);
   app.use('/mcp', authenticateRequest);
-  app.get('/api/v1/atlas', async c => c.json({ data: await options.service.execute(c.get('actor'), 'preflight_get_project', c.req.query()), meta: { request_id: c.get('requestId') } }));
+  app.get('/api/v1/atlas', async c => {
+    const query = schemas.preflight_get_project.parse(c.req.query());
+    const actor = c.get('actor');
+    const ifNoneMatch = c.req.header('if-none-match');
+    if (ifNoneMatch) {
+      const etag = await options.service.atlasFingerprint(actor, query.project_id);
+      c.header('ETag', etag);
+      if (ifNoneMatch === etag) return c.body(null, 304);
+      return c.json({ data: await options.service.execute(actor, 'preflight_get_project', query), meta: { request_id: c.get('requestId') } });
+    }
+    const [etag, data] = await Promise.all([
+      options.service.atlasFingerprint(actor, query.project_id),
+      options.service.execute(actor, 'preflight_get_project', query),
+    ]);
+    c.header('ETag', etag);
+    return c.json({ data, meta: { request_id: c.get('requestId') } });
+  });
   app.get('/api/v1/findings', async c => {
     if (Object.values(c.req.queries()).some(values => values.length !== 1)) throw new DomainError('VALIDATION_ERROR', 'Query parameters must occur once');
     return c.json({ data: await options.service.readFindings(c.get('actor'), c.req.query()), meta: { request_id: c.get('requestId') } });
