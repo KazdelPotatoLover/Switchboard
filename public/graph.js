@@ -202,10 +202,8 @@ export function buildCollaborationGraph(atlas, findings = []) {
   const symmetricSeen = new Set();
   for (const r of relations) {
     if (!changeSet.has(r.from_change_id) || !changeSet.has(r.to_change_id)) continue;
-    if (r.relation === 'depends_on') {
-      addEdge(`work:${r.to_change_id}`, `work:${r.from_change_id}`, 'depends_on', '依赖');
-      continue;
-    }
+    // Dependencies above are current. Relation history also contains removed edges.
+    if (r.relation === 'depends_on') continue;
     if (r.relation === 'not_related') continue;
     const pairKey =
       r.relation === 'collaborates' || r.relation === 'same_work'

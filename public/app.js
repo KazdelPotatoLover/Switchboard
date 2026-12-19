@@ -124,11 +124,11 @@ let selectedProject = "";
 let findingChange = "all";
 let findingFilter = "all";
 let findingData = null;
-let findingError = "";
-let findingsLoading = false;
+let changeFindings = null;
 let findingRequest = 0;
+let sessionGeneration = 0;
+let refreshRequest = 0;
 let loading = false;
-let refreshQueued = false;
 let managing = null;
 let messageTimer;
 
@@ -174,6 +174,7 @@ function workLabel(id) {
 }
 
 function reasonLabel(reason) {
+  if (reason.startsWith("same_work:")) return `相同工作已被认领：${workLabel(reason.slice(10))}`;
   if (reason.startsWith("dependency:")) return `等待依赖：${workLabel(reason.slice(11))}`;
   return (
     {
@@ -209,7 +210,29 @@ function message(text, error = false) {
   }, 4200);
 }
 
+function clearSession() {
+  sessionGeneration++;
+  refreshRequest++;
+  findingRequest++;
+  loading = false;
+  project = null;
+  selectedProject = "";
+  drawerState = null;
+  lastGraphSignature = "";
+  hoveredNodeId = null;
+  findingChange = "all";
+  findingFilter = "all";
+  findingData = null;
+  changeFindings = null;
+  if (isFull) toggleFull();
+  $("manage-dialog").close();
+  $("drawer-body").replaceChildren();
+  $("workspace").hidden = true;
+  $("login-screen").hidden = false;
+}
+
 async function api(path, body) {
+  const generation = sessionGeneration;
   const response = await fetch(path, {
     credentials: "same-origin",
     headers: body ? { "Content-Type": "application/json" } : {},
@@ -217,18 +240,8 @@ async function api(path, body) {
     body: body ? JSON.stringify(body) : undefined,
   });
   const payload = await response.json();
-  if (response.status === 401) {
-    project = null;
-    selectedProject = "";
-    drawerState = null;
-    lastGraphSignature = "";
-    hoveredNodeId = null;
-    findingChange = "all";
-    findingData = null;
-    findingRequest++;
-    $("workspace").hidden = true;
-    $("login-screen").hidden = false;
-  }
+  if (generation !== sessionGeneration) throw new Error("登录状态已更新");
+  if (response.status === 401) clearSession();
   if (!response.ok) throw new Error(payload.error?.message ?? "暂时无法连接，请稍后重试");
   return payload.data;
 }
@@ -278,6 +291,7 @@ function graphSignature(atlas, findings) {
     g: (atlas?.goals ?? []).map((g) => `${g.id}:${g.version}:${g.progress}:${g.plan_state}`),
     c: (atlas?.changes ?? []).map((c) => `${c.id}:${c.version}:${c.status}:${c.claim?.member ?? ""}:${c.claim_state ?? ""}:${c.waiting_for_coordination ? 1 : 0}:${(c.likely_scope ?? []).join(",")}`),
     r: (atlas?.collaboration?.relations ?? []).map((r) => `${r.id}:${r.status}`),
+    blockers: (atlas?.changes ?? []).map((c) => c.blocked_reasons),
     u: (atlas?.collaboration?.feedback_uses ?? []).map((u) => `${u.id}:${u.outcome}`),
     d: (atlas?.decisions ?? []).map((d) => `${d.id}:${d.version}:${d.status}`),
     f: neg,
@@ -518,7 +532,11 @@ async function copyText(text, successMsg) {
 function buildFindingCard(finding, expanded = false) {
   const card = document.createElement("details");
   card.className = `finding-card${isNegativeFinding(finding) ? " negative" : ""}`;
-  if (expanded) card.open = true;
+  const openCards = (drawerState.openCards ??= new Map());
+  card.open = openCards.get(finding.id) ?? expanded;
+  card.addEventListener("toggle", () => {
+    if (card.isConnected) openCards.set(finding.id, card.open);
+  });
 
   const summary = document.createElement("summary");
   summary.className = "finding-summary";
@@ -739,8 +757,11 @@ function renderDrawer() {
 
     const list = el("div", "");
     list.id = "findings";
-    list.dataset.state = findingsLoading ? "loading" : findingError ? "error" : findingData ? "ready" : "idle";
-    const allItems = findingData?.findings ?? [];
+    const data = findingChange === "all" ? findingData : changeFindings;
+    const findingError = data?.error;
+    const findingsLoading = !data;
+    list.dataset.state = findingsLoading ? "loading" : findingError ? "error" : "ready";
+    const allItems = data?.findings ?? [];
     const visible = findingFilter === "negative" ? allItems.filter(isNegativeFinding) : allItems;
     if (visible.length) {
       for (const f of visible) list.append(buildFindingCard(f));
@@ -909,7 +930,12 @@ function renderDrawer() {
   body.append(headSec);
 
   // Relations touching this work
-  const rels = (project.collaboration?.relations ?? []).filter((r) => r.from_change_id === c.id || r.to_change_id === c.id);
+  const rels = (project.collaboration?.relations ?? []).filter((r) => {
+    if (r.from_change_id !== c.id && r.to_change_id !== c.id) return false;
+    if (r.relation !== "depends_on") return true;
+    const source = project.changes.find((work) => work.id === r.from_change_id);
+    return source?.dependencies?.some((d) => d.change_id === r.to_change_id);
+  });
   if (rels.length) {
     const relSec = el("section", "drawer-section");
     relSec.append(el("h3", "", "工作关系"));
@@ -985,63 +1011,80 @@ function renderAll() {
   renderDrawer();
 }
 
-async function fetchFindingsData() {
-  const request = ++findingRequest;
-  findingError = "";
-  findingsLoading = true;
-  const params =
-    findingChange && findingChange !== "all"
-      ? { scope: "change", change_id: findingChange }
-      : selectedProject
-        ? { scope: "project", project_id: selectedProject }
-        : { scope: "repo" };
+async function fetchFindingsData(params) {
   try {
     const data = await api(`/api/v1/findings?${new URLSearchParams(params)}`);
-    if (request !== findingRequest) return false;
     if (!Array.isArray(data?.findings)) throw new Error("服务返回的发现数据无效");
-    findingData = data;
-    return true;
+    return data;
   } catch (error) {
-    if (request !== findingRequest) return false;
-    findingError = error.message;
-    return true;
-  } finally {
-    if (request === findingRequest) findingsLoading = false;
+    return { findings: [], error: error.message };
   }
 }
 
+// A work filter only changes the drawer. The graph always uses the project snapshot.
 async function refreshFindings() {
+  const request = ++findingRequest;
+  changeFindings = null;
+  renderDrawer();
+  if (findingChange === "all") return;
+  const data = await fetchFindingsData({ scope: "change", change_id: findingChange });
+  if (request !== findingRequest) return;
+  changeFindings = data;
   if (drawerState?.mode === "findings") renderDrawer();
-  const updated = await fetchFindingsData();
-  if (updated && project) renderAll();
+}
+
+async function selectProject(id) {
+  selectedProject = id;
+  findingRequest++;
+  findingChange = "all";
+  findingFilter = "all";
+  changeFindings = null;
+  fittedOnce = false;
+  movedByUser = false;
+  if (drawerState?.mode === "node") drawerState = null;
+  document.querySelector(".stage-layout").hidden = true;
+  await refresh();
 }
 
 async function refresh(silent = false) {
-  if (loading) {
-    if (!silent) refreshQueued = true;
-    return;
-  }
-  if (silent && (document.activeElement?.closest("form") || $("manage-dialog").open)) return;
+  if (silent && (loading || document.activeElement?.closest("form") || $("manage-dialog").open)) return;
+  const request = ++refreshRequest;
+  const filter = findingRequest;
   loading = true;
   try {
     const atlasUrl = "/api/v1/atlas" + (selectedProject ? `?project_id=${encodeURIComponent(selectedProject)}` : "");
-    const [atlas] = await Promise.all([api(atlasUrl), fetchFindingsData()]);
+    const scope = selectedProject ? { scope: "project", project_id: selectedProject } : { scope: "repo" };
+    const [atlas, findings, filtered] = await Promise.all([
+      api(atlasUrl),
+      fetchFindingsData(scope),
+      findingChange === "all" ? null : fetchFindingsData({ scope: "change", change_id: findingChange }),
+    ]);
+    // Logout, project switches and newer manual refreshes invalidate the entire snapshot.
+    if (request !== refreshRequest) return;
     project = atlas;
+    findingData = findings;
+    if (filter === findingRequest) {
+      findingRequest++;
+      changeFindings = filtered;
+    }
     $("workspace").hidden = false;
     $("login-screen").hidden = true;
-    $("connection").textContent = "已连接";
-    $("connection-dot").className = "dot online";
+    document.querySelector(".stage-layout").hidden = false;
+    $("connection").textContent = findings.error ? "知识读取失败" : "已连接";
+    $("connection-dot").className = findings.error ? "dot offline" : "dot online";
     renderAll();
   } catch (error) {
+    if (request !== refreshRequest) return;
+    if (project) {
+      selectedProject = project.selected_project_id ?? "";
+      document.querySelector(".stage-layout").hidden = false;
+      renderAll();
+    }
     $("connection").textContent = "未连接";
     $("connection-dot").className = "dot offline";
     if (!silent) message(error.message, true);
   } finally {
-    loading = false;
-    if (refreshQueued) {
-      refreshQueued = false;
-      await refresh();
-    }
+    if (request === refreshRequest) loading = false;
   }
 }
 
@@ -1202,9 +1245,11 @@ new ResizeObserver((entries) => {
 
 function toggleFull() {
   isFull = !isFull;
-  wrap.classList.toggle("full", isFull);
+  document.querySelector(".stage-layout").classList.toggle("full", isFull);
   document.body.classList.toggle("fs-lock", isFull);
   $("zoom-full").textContent = isFull ? "退出全屏" : "全屏";
+  $("zoom-full").setAttribute("aria-label", isFull ? "退出全屏" : "全屏画板");
+  $("zoom-full").title = isFull ? "退出全屏" : "全屏画板";
   requestAnimationFrame(() => fitCanvas());
 }
 
@@ -1222,14 +1267,7 @@ $("zoom-fit").addEventListener("click", () => fitCanvas());
 $("zoom-full").addEventListener("click", () => toggleFull());
 $("drawer-close").addEventListener("click", () => closeDrawer());
 $("refresh").addEventListener("click", () => refresh());
-$("project-select").addEventListener("change", async (e) => {
-  selectedProject = e.target.value;
-  findingChange = "all";
-  fittedOnce = false;
-  movedByUser = false;
-  if (drawerState?.mode === "node") drawerState = null;
-  await refresh();
-});
+$("project-select").addEventListener("change", (e) => selectProject(e.target.value));
 $("new-project").addEventListener("click", () => openProjectDialog());
 $("edit-project").addEventListener("click", () =>
   openProjectDialog(project.projects.find((p) => p.id === selectedProject)),
@@ -1245,6 +1283,7 @@ $("login-form").addEventListener("submit", async (event) => {
   button.disabled = true;
   try {
     await api("/auth/login", { token: $("token").value });
+    sessionGeneration++;
     $("token").value = "";
     $("message").hidden = true;
     fittedOnce = false;
@@ -1260,16 +1299,7 @@ $("login-form").addEventListener("submit", async (event) => {
 $("logout").addEventListener("click", async () => {
   try {
     await api("/auth/logout", {});
-    project = null;
-    selectedProject = "";
-    drawerState = null;
-    lastGraphSignature = "";
-    hoveredNodeId = null;
-    findingChange = "all";
-    findingRequest++;
-    findingData = null;
-    $("workspace").hidden = true;
-    $("login-screen").hidden = false;
+    clearSession();
   } catch (error) {
     message(error.message, true);
   }
@@ -1295,11 +1325,11 @@ $("manage-form").addEventListener("submit", async (e) => {
   button.disabled = true;
   try {
     const saved = await api("/api/v1/tools/preflight_manage_project", { ...input, request_id: form.dataset.requestId });
-    if (!managing && saved?.project?.id) selectedProject = saved.project.id;
     $("manage-dialog").close();
     fittedOnce = false;
     movedByUser = false;
-    await refresh();
+    if (!managing && saved?.project?.id) await selectProject(saved.project.id);
+    else await refresh();
     message(managing ? "项目已更新。" : "项目已创建，可直接回 Agent 对话开工。");
   } catch (error) {
     message(error.message, true);

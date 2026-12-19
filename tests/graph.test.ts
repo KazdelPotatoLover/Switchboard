@@ -7,6 +7,14 @@ import {
 } from '../public/graph.js';
 
 describe('collaboration flow canvas graph layout', () => {
+  it('does not redraw removed dependencies from the relation history', () => {
+    const graph = buildCollaborationGraph({
+      changes: ['a', 'b'].map(id => ({ id, title: id, status: 'probable', dependencies: [] })),
+      collaboration: { relations: [{ from_change_id: 'a', to_change_id: 'b', relation: 'depends_on' }] },
+    });
+    expect(layoutCollaborationGraph(graph).edges.filter(e => e.kind === 'depends_on')).toHaveLength(0);
+  });
+
   it('wraps CJK and Latin titles cleanly without overflowing max lines', () => {
     const lines = wrapLines('修复多 Agent 并行修改登录鉴权模块时的数据库连接泄漏与超时问题', 16, 2);
     expect(lines.length).toBeLessThanOrEqual(2);

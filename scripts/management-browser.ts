@@ -152,6 +152,14 @@ try {
   await page.locator('#zoom-in').click();
   await page.locator('#zoom-out').click();
   await page.locator('#zoom-fit').click();
+  for (const [width, height] of [[1440, 900], [390, 844]] as const) {
+    await page.setViewportSize({ width, height });
+    await page.locator('#zoom-full').click();
+    await page.locator('#zoom-in').click({ timeout: 1500 });
+    await page.locator('#zoom-full').click({ timeout: 1500 });
+    assert.equal(await page.locator('#zoom-full').textContent(), '全屏');
+  }
+  await page.setViewportSize({ width: 1440, height: 900 });
 
   // Inspect pitfall node -> drawer shows null reason as 未提供原因 & adoption record.
   await page.locator(`[data-node-id="pitfall:${rejection.id}"]`).dispatchEvent('click');
@@ -187,6 +195,19 @@ try {
 
   await page.locator('#btn-findings').click();
   await page.screenshot({ path: '.preflight/screenshots/canvas-findings-aligned.png' });
+  await page.locator('#findings .finding-summary').click();
+  const { project: other } = await service.execute(human, 'preflight_manage_project', {
+    request_id: randomUUID(), operation: 'create', title: 'Other project',
+  }) as { project: { id: string } };
+  await page.locator('#refresh').click();
+  await page.locator(`#project-select option[value="${other.id}"]`).waitFor({ state: 'attached' });
+  assert.equal(await page.locator('#findings details[open]').count(), 1);
+  await page.locator('#findings-change').selectOption(dshWork.change.id);
+  await page.locator('#findings').getByText(/这项工作尚未共享发现/).waitFor();
+  assert.equal(await page.locator(`[data-node-id="pitfall:${rejection.id}"]`).count(), 1);
+  assert.equal(await page.locator('#findings-badge').textContent(), '1');
+  await page.locator('#findings-change').selectOption('all');
+  await page.locator('#findings .finding-summary').waitFor();
 
   await page.locator(`[data-node-id="work:${agyWork.change.id}"]`).dispatchEvent('click');
   await page.screenshot({ path: '.preflight/screenshots/canvas-inspector.png' });
@@ -210,8 +231,36 @@ try {
 
   assert.equal(await page.locator('#workspace img, #workspace script, #workspace svg').count(), 0);
   assert.deepEqual(errors, []);
-  await page.locator('#logout').click();
-  await page.locator('#login-screen').waitFor({ state: 'visible' });
+
+  // A successful project switch must not carry over the previous project's knowledge on error.
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.locator('#btn-findings').click();
+  assert.equal(await page.locator('#findings .finding-card').count(), 1);
+  await page.route(`**/api/v1/findings?*project_id=${other.id}`, route =>
+    route.fulfill({ status: 503, json: { error: { message: 'Findings unavailable' } } }));
+  await page.locator('#project-select').selectOption(other.id);
+  await page.locator('#findings[data-state=error]').waitFor({ timeout: 3000 });
+  assert.equal(await page.locator('#findings .finding-card').count(), 0);
+  assert.match(await page.locator('#findings').innerText(), /Findings unavailable/);
+  assert.equal(await page.locator('#connection').innerText(), '知识读取失败');
+  await page.unroute(`**/api/v1/findings?*project_id=${other.id}`);
+  await page.locator('#project-select').selectOption(p.id);
+  await page.locator('#findings .finding-card').waitFor();
+
+  // Hold a successful snapshot until logout has completed, then deliver it to the browser.
+  await page.route('**/api/v1/atlas**', async route => {
+    const response = await route.fetch();
+    assert.equal(response.status(), 200);
+    await page.locator('#logout').click();
+    await page.locator('#login-screen').waitFor({ state: 'visible' });
+    await route.fulfill({ response });
+  }, { times: 1 });
+  const delayed = page.waitForResponse(r => r.url().includes('/api/v1/atlas'));
+  await page.locator('#refresh').click();
+  await (await delayed).finished();
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert(await page.locator('#workspace').isHidden());
+  assert(await page.locator('#login-screen').isVisible());
   console.log('✓ Real Chromium flow canvas: 3-agent DAG, overlap/depends/collab/pitfall/adoption edges, zoom/fit, node inspector, runtime alert dot, LAN UUID fallback, XSS & mobile');
 } finally {
   await browser?.close();
