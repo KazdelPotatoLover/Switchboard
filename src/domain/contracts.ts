@@ -8,13 +8,28 @@ const scope = z.array(z.string().trim().min(1).max(300).refine(p =>
 const runtime = { runtime_id: id.optional(), runtime_epoch: z.number().int().positive().optional() };
 const mutation = { request_id: id, ...runtime };
 export const statusSchema = z.enum(['probable', 'implementing', 'verifying', 'completed', 'abandoned']);
+export const evidenceItemSchema = z.object({
+  description: text,
+  head_sha: z.string().regex(/^[0-9a-f]{40}$/i).optional(),
+  command: text.optional(),
+  result: z.enum(['passed', 'failed']).optional(),
+}).strict();
 export const findingSchema = z.object({
-  kind: z.enum(['observation', 'hypothesis', 'root_cause', 'constraint', 'test_result', 'failed_attempt', 'patch_summary']),
+  kind: z.enum(['observation', 'hypothesis', 'root_cause', 'constraint', 'test_result', 'failed_attempt', 'patch_summary', 'user_feedback']),
   content: text, confidence: z.number().min(0).max(1),
   detail: text.max(2000).optional(), conditions: text.optional(),
-  evidence: z.array(z.object({ description: text, head_sha: z.string().regex(/^[0-9a-f]{40}$/i).optional(), command: text.optional(), result: z.enum(['passed', 'failed']).optional() }).strict()).max(10).default([]),
+  evidence: z.array(evidenceItemSchema).max(10).default([]),
   refutes_id: id.optional(), supersedes_id: id.optional(),
 });
+export type FeedbackMeta = {
+  basis: 'user_feedback' | 'test_failure' | 'agent_hypothesis';
+  disposition: 'rejected' | 'failed' | 'retracted' | 'superseded';
+  reason: string | null;
+  conditions: string;
+  head_sha: string | null;
+  report_source: 'agent_report';
+  reported_by: string;
+};
 export const verificationSchema = z.object({
   head_sha: z.string().regex(/^[0-9a-f]{40}$/i),
   command: text, result: z.enum(['passed', 'failed']),
@@ -68,6 +83,35 @@ export const schemas = {
   }).strict(),
   preflight_publish_findings: z.object({ ...mutation,
     change_id: id, session_id: id, findings: z.array(findingSchema).min(1).max(20),
+  }).strict(),
+  preflight_record_feedback: z.object({ ...mutation,
+    change_id: id,
+    session_id: id,
+    content: text,
+    reason: text.nullable(),
+    conditions: text,
+    basis: z.enum(['user_feedback', 'test_failure', 'agent_hypothesis']),
+    disposition: z.enum(['rejected', 'failed', 'retracted', 'superseded']),
+    head_sha: z.string().regex(/^[0-9a-f]{40}$/i).optional(),
+    evidence: z.array(evidenceItemSchema).max(10).default([]),
+    refutes_id: id.optional(),
+    supersedes_id: id.optional(),
+  }).strict(),
+  preflight_record_relation: z.object({ ...mutation,
+    change_id: id,
+    session_id: id,
+    other_change_id: id,
+    relation: z.enum(['same_work', 'related_but_distinct', 'not_related', 'intentional_parallel', 'depends_on', 'collaborates', 'reuses']),
+    rationale: text,
+    evidence: z.array(evidenceItemSchema).max(10).default([]),
+  }).strict(),
+  preflight_record_feedback_use: z.object({ ...mutation,
+    change_id: id,
+    session_id: id,
+    finding_id: id,
+    outcome: z.enum(['adopted', 'not_applicable', 'retest', 'refuted']),
+    rationale: text,
+    evidence: z.array(evidenceItemSchema).max(10).default([]),
   }).strict(),
   preflight_propose_decision: z.object({ ...mutation,
     change_id: id, session_id: id, question: text.max(500), context: text,

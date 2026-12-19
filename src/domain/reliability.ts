@@ -23,12 +23,6 @@ export async function publish(db: QueryDatabase, actor: Actor, action: string, a
   const version = project?.version ?? goal?.version ?? change?.version ?? milestone?.version ?? (typeof data.version === 'number' ? data.version : null);
   await db.insert(t.coordinationEvents).values({ id, repo: actor.repo, project_id: projectId, action, aggregate_id: aggregateId, entity_version: version, payload, created_at: at, priority: /goal.updated|project.updated/.test(action) ? 1 : 2 });
   let recipients = await db.select({ runtime: t.runtimes, member: t.sessions.member }).from(t.runtimes).innerJoin(t.sessions, eq(t.sessions.id, t.runtimes.session_id)).where(and(eq(t.runtimes.repo, actor.repo), eq(t.runtimes.project_id, projectId)));
-  if (action === 'findings.published' && change) {
-    const linked = await db.select({ goal_id: t.changes.goal_id }).from(t.dependencies).innerJoin(t.changes, eq(t.changes.id, t.dependencies.change_id)).where(eq(t.dependencies.depends_on_id, change.id));
-    const goalIds = [...new Set([change.goal_id, ...linked.map(c => c.goal_id)])];
-    const participants = await db.select({ session_id: t.changeSessions.session_id }).from(t.changeSessions).innerJoin(t.changes, eq(t.changes.id, t.changeSessions.change_id)).where(and(eq(t.changes.repo, actor.repo), inArray(t.changes.goal_id, goalIds)));
-    recipients = recipients.filter(r => participants.some(p => p.session_id === r.runtime.session_id));
-  }
   recipients = recipients.filter(r => r.member !== actor.member || action === 'goal.updated' || action === 'project.updated');
   if (recipients.length) await db.insert(t.deliveries).values(recipients.map(r => ({ id: randomUUID(), repo: actor.repo, event_id: id, session_id: r.runtime.session_id, created_at: at })));
 }

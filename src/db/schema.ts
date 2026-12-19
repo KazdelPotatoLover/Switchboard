@@ -1,5 +1,5 @@
 import { pgTable, uuid, text, boolean, integer, jsonb, timestamp, primaryKey, index, uniqueIndex } from 'drizzle-orm/pg-core';
-import type { Verification, decisionEvidenceSchema } from '../domain/contracts.js';
+import type { FeedbackMeta, Verification, decisionEvidenceSchema } from '../domain/contracts.js';
 import type { z } from 'zod';
 const identity = () => ({ id: uuid('id').primaryKey(), repo: text('repo').notNull(), created_at: timestamp('created_at', { withTimezone: true, mode: 'string' }).notNull().defaultNow() });
 export const projects = pgTable('projects', {
@@ -54,6 +54,7 @@ export const findings = pgTable('findings', {
   kind: text('kind').notNull(), content: text('content').notNull(), confidence: jsonb('confidence').$type<number>().notNull(),
   detail: text('detail'), conditions: text('conditions'), evidence: jsonb('evidence').$type<{ description: string; head_sha?: string; command?: string; result?: string }[]>().notNull().default([]),
   refutes_id: uuid('refutes_id'), supersedes_id: uuid('supersedes_id'),
+  feedback: jsonb('feedback').$type<FeedbackMeta | null>(),
 }, t => [index('findings_change_idx').on(t.change_id)]);
 export type DecisionOption = { id: string; label: string; description: string; pros: string[]; cons: string[] };
 export const decisions = pgTable('decisions', {
@@ -78,6 +79,21 @@ export const decisionImpacts = pgTable('decision_impacts', {
 export const feedback = pgTable('relation_feedback', {
   ...identity(), from_change_id: uuid('from_change_id').notNull().references(() => changes.id),
   to_change_id: uuid('to_change_id').notNull().references(() => changes.id), member: text('member').notNull(), relation: text('relation').notNull(),
+});
+export const workRelations = pgTable('work_relations', {
+  ...identity(), from_change_id: uuid('from_change_id').notNull().references(() => changes.id),
+  to_change_id: uuid('to_change_id').notNull().references(() => changes.id), member: text('member').notNull(),
+  relation: text('relation').notNull(), rationale: text('rationale').notNull(),
+  evidence: jsonb('evidence').$type<{ description: string; head_sha?: string; command?: string; result?: string }[]>().notNull().default([]),
+  status: text('status').notNull(), report_source: text('report_source').notNull().default('agent_report'),
+});
+export const findingFeedbackUses = pgTable('finding_feedback_uses', {
+  ...identity(), change_id: uuid('change_id').notNull().references(() => changes.id),
+  session_id: uuid('session_id').notNull().references(() => sessions.id),
+  finding_id: uuid('finding_id').notNull().references(() => findings.id),
+  member: text('member').notNull(), outcome: text('outcome').notNull(), rationale: text('rationale').notNull(),
+  evidence: jsonb('evidence').$type<{ description: string; head_sha?: string; command?: string; result?: string }[]>().notNull().default([]),
+  report_source: text('report_source').notNull().default('agent_report'),
 });
 export const events = pgTable('domain_events', {
   ...identity(), action: text('action').notNull(), actor: text('actor').notNull(), aggregate_id: uuid('aggregate_id'), data: jsonb('data').$type<Record<string, unknown>>().notNull(),
