@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { and, asc, eq, inArray, desc, isNull, or, sql } from 'drizzle-orm';
+import { and, asc, eq, inArray, desc, isNull, ne, or, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import type { Database, QueryDatabase } from '../db/client.js';
 import * as t from '../db/schema.js';
@@ -12,6 +12,10 @@ const openDecisionStatuses = ['negotiating', 'deferred', 'needs_input'];
 
 export class CollaborationService {
   constructor(public db: Database, private clock: () => Date = () => new Date()) {}
+  private projectChanges(db: QueryDatabase, actor: Actor, projectId: string) {
+    return db.select().from(t.changes).where(and(eq(t.changes.repo, actor.repo),
+      inArray(t.changes.goal_id, db.select({ id: t.goals.id }).from(t.goals).where(eq(t.goals.project_id, projectId)))));
+  }
   private async change(db: QueryDatabase, actor: Actor, id: string) {
     const [change] = await db.select().from(t.changes).where(and(eq(t.changes.id, id), eq(t.changes.repo, actor.repo)));
     if (!change) throw new DomainError('CHANGE_NOT_FOUND', 'Change was not found', 404);
@@ -23,6 +27,24 @@ export class CollaborationService {
     const [link] = await db.select().from(t.changeSessions).where(and(eq(t.changeSessions.change_id, changeId), eq(t.changeSessions.session_id, sessionId)));
     if (!session || !link) throw new DomainError('FORBIDDEN', 'Session is not your participant in this change', 403);
     return change;
+  }
+  private async validateFindingReferences(db: QueryDatabase, actor: Actor, projectId: string,
+    data: { refutes_id?: string; supersedes_id?: string }) {
+    for (const [label, refId] of [['refutes_id', data.refutes_id], ['supersedes_id', data.supersedes_id]] as const) {
+      if (!refId) continue;
+      const [refRow] = await db.select({ project_id: t.goals.project_id, author: t.sessions.member })
+        .from(t.findings)
+        .innerJoin(t.changes, eq(t.changes.id, t.findings.change_id))
+        .innerJoin(t.goals, eq(t.goals.id, t.changes.goal_id))
+        .innerJoin(t.sessions, eq(t.sessions.id, t.findings.session_id))
+        .where(and(eq(t.findings.id, refId), eq(t.findings.repo, actor.repo)));
+      if (!refRow || refRow.project_id !== projectId) {
+        throw new DomainError('FINDING_NOT_FOUND', 'Referenced finding was not found in this project', 404);
+      }
+      if (label === 'supersedes_id' && refRow.author !== actor.member) {
+        throw new DomainError('FORBIDDEN', 'Only the original author may supersede or retract their own finding; use refutes_id instead', 403);
+      }
+    }
   }
   private async blocking(db: QueryDatabase, actor: Actor, changeId: string) {
     return db.select({ decision: t.decisions }).from(t.decisionImpacts).innerJoin(t.decisions, eq(t.decisionImpacts.decision_id, t.decisions.id))
@@ -159,10 +181,7 @@ export class CollaborationService {
           await this.record(db, actor, 'goal.created', goal.id, { title: goal.title, origin_source: 'agent_report', conversation_key: data.conversation_key, intent_key: data.intent_key });
           await this.record(db, actor, 'change.created', change.id, { goal_id: goal.id, session_id: sessionId, origin_source: 'agent_report' });
         }
-        const projectCandidates = await db.select({ change: t.changes }).from(t.changes)
-          .innerJoin(t.goals, eq(t.goals.id, t.changes.goal_id))
-          .where(and(eq(t.changes.repo, actor.repo), eq(t.goals.project_id, project.id)));
-        const related = projectRelatedWork(change, projectCandidates.map(r => r.change));
+        const related = projectRelatedWork(change, await this.projectChanges(db, actor, project.id));
         const knowledge = await management.search({ project_id: project.id, limit: 20 });
         return { goal, change, session_id: sessionId, claim: null, related_work: related, knowledge, next_action: 'review_context' };
       }
@@ -239,7 +258,7 @@ export class CollaborationService {
         await this.record(db, actor, data.existing_change_id ? 'change.joined' : 'change.created', change.id, { goal_id: goal.id, session_id: session.id });
         const claimed = data.mode === 'claim' ? await management.claim(change, session.id) : null;
         if (claimed) change = claimed.change;
-        const candidates = await db.select().from(t.changes).where(eq(t.changes.repo, actor.repo));
+        const candidates = await this.projectChanges(db, actor, project.id);
         return { ...(claimed ? { claim: claimed.claim } : {}), session_id: session.id, change, related_work: relatedWork(change, candidates), blocking: (await this.blocking(db, actor, change.id)).length > 0 };
       }
       case 'preflight_report_progress': {
@@ -302,13 +321,11 @@ export class CollaborationService {
       }
       case 'preflight_publish_findings': {
         const data = schemas.preflight_publish_findings.parse(input);
-        await this.participant(db, actor, data.change_id, data.session_id);
+        const change = await this.participant(db, actor, data.change_id, data.session_id);
+        const goal = await management.goal(change.goal_id);
         for (const f of data.findings) {
           if (f.kind === 'failed_attempt' && (!f.conditions || !f.evidence.length)) throw new DomainError('VALIDATION_ERROR', 'Failed attempts require conditions and evidence');
-          for (const id of [f.refutes_id, f.supersedes_id].filter(Boolean)) {
-            const [referenced] = await db.select().from(t.findings).where(and(eq(t.findings.id, id!), eq(t.findings.repo, actor.repo)));
-            if (!referenced) throw new DomainError('FINDING_NOT_FOUND', 'Referenced finding not found', 404);
-          }
+          await this.validateFindingReferences(db, actor, goal.project_id, f);
         }
         const findings = await db.insert(t.findings).values(data.findings.map(f => ({ ...f, id: randomUUID(), repo: actor.repo, change_id: data.change_id, session_id: data.session_id }))).returning();
         await db.update(t.sessions).set({ last_seen_at: now() }).where(eq(t.sessions.id, data.session_id));
@@ -322,21 +339,7 @@ export class CollaborationService {
         if (data.basis === 'test_failure' && !data.evidence.length) {
           throw new DomainError('VALIDATION_ERROR', 'Test failure feedback requires evidence (command, result, or description)');
         }
-        for (const [label, refId] of [['refutes_id', data.refutes_id], ['supersedes_id', data.supersedes_id]] as const) {
-          if (!refId) continue;
-          const [refRow] = await db.select({ finding: t.findings, project_id: t.goals.project_id, author: t.sessions.member })
-            .from(t.findings)
-            .innerJoin(t.changes, eq(t.changes.id, t.findings.change_id))
-            .innerJoin(t.goals, eq(t.goals.id, t.changes.goal_id))
-            .innerJoin(t.sessions, eq(t.sessions.id, t.findings.session_id))
-            .where(and(eq(t.findings.id, refId), eq(t.findings.repo, actor.repo)));
-          if (!refRow || refRow.project_id !== changeGoal.project_id) {
-            throw new DomainError('FINDING_NOT_FOUND', 'Referenced finding was not found in this project', 404);
-          }
-          if (label === 'supersedes_id' && refRow.author !== actor.member) {
-            throw new DomainError('FORBIDDEN', 'Only the original author may supersede or retract their own finding; use refutes_id instead', 403);
-          }
-        }
+        await this.validateFindingReferences(db, actor, changeGoal.project_id, data);
         const kind = data.basis === 'user_feedback' ? 'user_feedback' : data.basis === 'test_failure' ? 'failed_attempt' : 'hypothesis';
         const confidence = data.basis === 'test_failure' ? 0.95 : data.basis === 'user_feedback' ? 0.9 : 0.6;
         const feedbackMeta: FeedbackMeta = {
@@ -389,26 +392,37 @@ export class CollaborationService {
         if (changeGoal.project_id !== otherGoal.project_id) {
           throw new DomainError('INVALID_RELATION', 'Related work must belong to the same project');
         }
+        let updated: t.Change | undefined;
         if (data.relation === 'depends_on') {
+          if ((data.lease_id || data.lease_epoch) && data.expected_version === undefined) {
+            throw new DomainError('VALIDATION_ERROR', 'Include expected_version when editing dependencies with a lease');
+          }
+          if (change.goal_definition_version !== changeGoal.definition_version) {
+            throw new DomainError('REPLAN_REQUIRED', 'Update the task against the current goal before adding dependencies', 409);
+          }
           const existingDeps = await db.select({ id: t.dependencies.depends_on_id }).from(t.dependencies).where(eq(t.dependencies.change_id, change.id));
           const merged = [...new Set([...existingDeps.map(d => d.id), other.id])];
-          await management.setDependencies(change, merged);
+          // Older clients append a dependency without a version. Merge under the repository lock.
+          updated = await management.editWork(change, schemas.preflight_manage_work.parse({
+            request_id: data.request_id, change_id: change.id, session_id: data.session_id,
+            expected_version: data.expected_version ?? change.version, depends_on_change_ids: merged,
+            lease_id: data.lease_id, lease_epoch: data.lease_epoch,
+          }));
         }
         let status: 'proposed' | 'confirmed' | 'declared' = 'declared';
         if (data.relation === 'collaborates' || data.relation === 'same_work') {
-          const reciprocal = await db.select().from(t.workRelations).where(and(
+          const reciprocal = and(
             eq(t.workRelations.repo, actor.repo),
             eq(t.workRelations.from_change_id, other.id),
             eq(t.workRelations.to_change_id, change.id),
             eq(t.workRelations.relation, data.relation),
-          ));
-          if (reciprocal.length > 0) {
+            ne(t.workRelations.member, actor.member),
+          );
+          const [peer] = await db.select({ id: t.workRelations.id }).from(t.workRelations).where(reciprocal).limit(1);
+          if (peer) {
             status = 'confirmed';
             await db.update(t.workRelations).set({ status: 'confirmed' }).where(and(
-              eq(t.workRelations.repo, actor.repo),
-              eq(t.workRelations.from_change_id, other.id),
-              eq(t.workRelations.to_change_id, change.id),
-              eq(t.workRelations.relation, data.relation),
+              reciprocal,
               eq(t.workRelations.status, 'proposed'),
             ));
           } else {
@@ -429,7 +443,7 @@ export class CollaborationService {
         }
         await db.update(t.sessions).set({ last_seen_at: this.clock().toISOString() }).where(eq(t.sessions.id, data.session_id));
         await this.record(db, actor, 'relation.recorded', change.id, { other_change_id: other.id, relation: data.relation, status });
-        return { relation };
+        return updated ? { relation, change: updated } : { relation };
       }
       case 'preflight_propose_decision': {
         const data = schemas.preflight_propose_decision.parse(input);
@@ -534,7 +548,9 @@ export class CollaborationService {
   async context(actor: Actor, changeId: string, sessionId: string) {
     return this.db.transaction(async db => {
       const change = await this.participant(db, actor, changeId, sessionId);
-      const candidates = await db.select().from(t.changes).where(eq(t.changes.repo, actor.repo));
+      const management = new Management(db, actor, this.clock);
+      const goal = await management.goal(change.goal_id);
+      const candidates = await this.projectChanges(db, actor, goal.project_id);
       const feedback = await db.select().from(t.feedback).where(and(eq(t.feedback.repo, actor.repo), eq(t.feedback.from_change_id, change.id))).orderBy(desc(t.feedback.created_at));
       const latestFeedback = new Map<string, string>();
       for (const f of feedback) if (!latestFeedback.has(f.to_change_id)) latestFeedback.set(f.to_change_id, f.relation);
@@ -546,14 +562,12 @@ export class CollaborationService {
       const pending = views.filter(d => openDecisionStatuses.includes(d.status));
       const blocking = pending.filter(d => d.urgency === 'blocking');
       const terminal = ['completed', 'abandoned'].includes(change.status);
-      const [goal] = await db.select().from(t.goals).where(eq(t.goals.id, change.goal_id));
-      const management = new Management(db, actor, this.clock);
       const [work] = await management.workViews([change]);
       const [relations, feedbackUses] = await Promise.all([
         db.select().from(t.workRelations).where(and(eq(t.workRelations.repo, actor.repo), or(eq(t.workRelations.from_change_id, change.id), eq(t.workRelations.to_change_id, change.id)))).orderBy(desc(t.workRelations.created_at)).limit(50),
         db.select().from(t.findingFeedbackUses).where(and(eq(t.findingFeedbackUses.repo, actor.repo), eq(t.findingFeedbackUses.change_id, change.id))).orderBy(desc(t.findingFeedbackUses.created_at)).limit(50),
       ]);
-      const knowledge = goal ? await management.search({ project_id: goal.project_id, limit: 20 }) : await management.search({ goal_id: change.goal_id, limit: 20 });
+      const knowledge = await management.search({ project_id: goal.project_id, limit: 20 });
       return { task: work, knowledge, relations, feedback_uses: feedbackUses, version: '1', generated_at: now(), repo: actor.repo, goal, current_change: change,
         related_work: related, findings, pending_decisions: pending,
         resolved_decisions: views.filter(d => ['agent_resolved', 'human_resolved'].includes(d.status)).slice(0, 20),
@@ -564,6 +578,19 @@ export class CollaborationService {
       };
     }, { isolationLevel: 'repeatable read', accessMode: 'read only' });
   }
+  private projectEventScope(db: QueryDatabase, projectId: string) {
+    // Scope before limiting. Renewals, heartbeats and pre-outbox events only have an aggregate ID.
+    const projectGoals = db.select({ id: t.goals.id }).from(t.goals).where(eq(t.goals.project_id, projectId));
+    const projectWork = db.select({ id: t.changes.id }).from(t.changes).where(inArray(t.changes.goal_id, projectGoals));
+    return or(
+      eq(t.events.aggregate_id, projectId),
+      inArray(t.events.aggregate_id, projectGoals),
+      inArray(t.events.aggregate_id, projectWork),
+      inArray(t.events.aggregate_id, db.select({ id: t.milestones.id }).from(t.milestones).where(eq(t.milestones.project_id, projectId))),
+      inArray(t.events.aggregate_id, db.select({ id: t.runtimes.session_id }).from(t.runtimes).where(eq(t.runtimes.project_id, projectId))),
+      inArray(t.events.aggregate_id, db.select({ id: t.decisionImpacts.decision_id }).from(t.decisionImpacts).where(inArray(t.decisionImpacts.change_id, projectWork))),
+    );
+  }
   async project(actor: Actor, projectId?: string) {
     return this.db.transaction(async db => {
       const management = new Management(db, actor, this.clock);
@@ -573,7 +600,7 @@ export class CollaborationService {
         db.select().from(t.changes).where(and(eq(t.changes.repo, actor.repo), projectId ? inArray(t.changes.goal_id, db.select({ id: t.goals.id }).from(t.goals).where(and(eq(t.goals.repo, actor.repo), eq(t.goals.project_id, projectId)))) : undefined)).orderBy(desc(t.changes.updated_at)).limit(500),
         db.select().from(t.sessions).where(eq(t.sessions.repo, actor.repo)).limit(500),
         db.select().from(t.decisions).where(eq(t.decisions.repo, actor.repo)).orderBy(desc(t.decisions.created_at)).limit(200),
-        db.select().from(t.events).where(eq(t.events.repo, actor.repo)).orderBy(desc(t.events.created_at)).limit(30),
+        db.select().from(t.events).where(and(eq(t.events.repo, actor.repo), projectId ? this.projectEventScope(db, projectId) : undefined)).orderBy(desc(t.events.created_at)).limit(30),
         db.select().from(t.projects).where(eq(t.projects.repo, actor.repo)).orderBy(t.projects.created_at),
         db.select().from(t.milestones).where(eq(t.milestones.repo, actor.repo)).orderBy(t.milestones.created_at),
       ]);

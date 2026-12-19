@@ -18,6 +18,11 @@ describe('knowledge & relation coordination contracts', () => {
     expect(schemas.preflight_record_feedback.safeParse({ ...valid, reason: 'XSS risk' }).success).toBe(true);
     expect(schemas.preflight_record_feedback.safeParse({ ...valid, basis: 'global_ban' }).success).toBe(false);
     expect(schemas.preflight_record_feedback.safeParse({ ...valid, report_source: 'verified_human' }).success).toBe(false);
+    expect(schemas.preflight_publish_findings.safeParse({
+      request_id: valid.request_id, change_id: valid.change_id, session_id: valid.session_id,
+      findings: [{ kind: 'user_feedback', content: valid.content, confidence: 1 }],
+    }).success).toBe(false);
+    expect(schemas.preflight_search_findings.safeParse({ kind: 'user_feedback' }).success).toBe(true);
   });
 
   it('validates preflight_record_relation and preflight_record_feedback_use', () => {

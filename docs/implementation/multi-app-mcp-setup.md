@@ -48,7 +48,13 @@ npm run dev
 5. 如果 preflight 不可达，不要阻塞正常编码，但向用户说明本次未完成共享查重。
 ```
 
-## 4. 能力边界说明
+## 4. 协作冲突与重试
+
+- `same_work` 和 `collaborates` 需要另一位成员从对方工作回应。双方确认 `same_work` 后，如果同伴的租约仍有效，认领会返回 `SAME_WORK_CLAIMED`。先查看同伴进展并协商复用，租约释放或过期后可重新认领。仅文件重叠不会阻止认领。
+- 用 `preflight_record_relation` 添加 `depends_on` 时，传入当前工作的 `expected_version`。任务已认领时还须传入负责人的 `session_id`、`lease_id` 和 `lease_epoch`。成功后用响应中的 `change.version` 和 `change.definition_version` 更新本地记录。遇到 `STALE_VERSION` 先重新读取上下文。
+- 用户反馈通过 `preflight_record_feedback` 上报。反驳同项目其他成员的发现时用 `refutes_id`，只有原作者能使用 `supersedes_id`。
+
+## 5. 能力边界说明
 
 - 直接 HTTP MCP 模式依赖模型遵守上述规则，MCP 服务器本身不会自动监听各 App 的聊天消息；因此“用户否定”在数据库中标注 `report_source: "agent_report"`。
 - 看板展示的进度、范围与验证结论均来自 Agent 上报，不代表代码已自动合并或经过独立 CI 验证。

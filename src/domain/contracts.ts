@@ -14,8 +14,9 @@ export const evidenceItemSchema = z.object({
   command: text.optional(),
   result: z.enum(['passed', 'failed']).optional(),
 }).strict();
+const findingKind = z.enum(['observation', 'hypothesis', 'root_cause', 'constraint', 'test_result', 'failed_attempt', 'patch_summary', 'user_feedback']);
 export const findingSchema = z.object({
-  kind: z.enum(['observation', 'hypothesis', 'root_cause', 'constraint', 'test_result', 'failed_attempt', 'patch_summary', 'user_feedback']),
+  kind: findingKind.exclude(['user_feedback']),
   content: text, confidence: z.number().min(0).max(1),
   detail: text.max(2000).optional(), conditions: text.optional(),
   evidence: z.array(evidenceItemSchema).max(10).default([]),
@@ -100,6 +101,8 @@ export const schemas = {
   preflight_record_relation: z.object({ ...mutation,
     change_id: id,
     session_id: id,
+    expected_version: z.number().int().positive().optional(),
+    lease_id: id.optional(), lease_epoch: z.number().int().positive().optional(),
     other_change_id: id,
     relation: z.enum(['same_work', 'related_but_distinct', 'not_related', 'intentional_parallel', 'depends_on', 'collaborates', 'reuses']),
     rationale: text,
@@ -146,7 +149,7 @@ export const schemas = {
   preflight_manage_claim: z.object({ ...mutation, operation: z.enum(['claim','renew','release']), change_id: id, expected_version: z.number().int().positive().optional(),
     session_id: id.optional(), agent_type: text.max(80).default('coding-agent'), lease_id: id.optional(), lease_epoch: z.number().int().positive().optional() }).strict(),
   preflight_search_findings: z.object({ query: z.string().trim().min(1).max(200).optional(), project_id: id.optional(), goal_id: id.optional(), change_id: id.optional(), finding_id: id.optional(),
-    kind: findingSchema.shape.kind.optional(), cursor: z.string().max(300).optional(), limit: z.number().int().min(1).max(50).default(20) }).strict(),
+    kind: findingKind.optional(), cursor: z.string().max(300).optional(), limit: z.number().int().min(1).max(50).default(20) }).strict(),
   resolve_decision: z.object({ ...mutation, decision_id: id,
     expected_version: z.number().int().positive(), option_id: id, resolution: text,
   }).strict(),

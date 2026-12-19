@@ -1,6 +1,6 @@
 import { publish } from './reliability.js';
 import { randomUUID } from 'node:crypto';
-import { and, desc, eq, inArray, isNull, or, sql } from 'drizzle-orm';
+import { and, desc, eq, gt, inArray, isNull, or, sql } from 'drizzle-orm';
 import * as t from '../db/schema.js';
 import type { QueryDatabase } from '../db/client.js';
 import { DomainError, schemas, type Action, type Actor } from './contracts.js';
@@ -93,11 +93,21 @@ export class Management {
     const [s] = await this.db.insert(t.sessions).values({ id: randomUUID(), repo: this.actor.repo, member: this.actor.member, agent_type: agentType, last_seen_at: this.time() }).returning();
     return s!;
   }
+  private claimedDuplicates(ids: string[]) {
+    // Confirmation records both directions. Check all live leases, even outside the board's page.
+    return this.db.selectDistinct({ id: t.workRelations.from_change_id, peer: t.workRelations.to_change_id })
+      .from(t.workRelations).innerJoin(t.claims, eq(t.claims.change_id, t.workRelations.to_change_id))
+      .where(and(eq(t.workRelations.repo, this.actor.repo), inArray(t.workRelations.from_change_id, ids),
+        eq(t.workRelations.relation, 'same_work'), eq(t.workRelations.status, 'confirmed'),
+        isNull(t.claims.released_at), gt(t.claims.expires_at, this.time())));
+  }
   async claim(c: t.Change, sessionId: string) {
     if (this.actor.role !== 'agent') throw new DomainError('FORBIDDEN', 'Only an agent can claim execution responsibility', 403);
     if (c.lifecycle !== 'managed' || closed(c.status)) throw new DomainError('CLAIM_NOT_ALLOWED', 'Only active managed tasks can be claimed', 409);
     const g = await this.goal(c.goal_id); await this.ready(g);
     if (c.goal_definition_version !== g.definition_version) throw new DomainError('REPLAN_REQUIRED', 'Task must be updated against the current goal definition', 409);
+    const [duplicate] = await this.claimedDuplicates([c.id]);
+    if (duplicate) throw new DomainError('SAME_WORK_CLAIMED', `Confirmed duplicate ${duplicate.peer} already has an active lease`, 409);
     const deps = await this.db.select({ work: t.changes, goal_definition_version: t.goals.definition_version }).from(t.dependencies).innerJoin(t.changes, eq(t.changes.id, t.dependencies.depends_on_id)).innerJoin(t.goals, eq(t.goals.id, t.changes.goal_id)).where(eq(t.dependencies.change_id, c.id));
     if (deps.some(d => d.work.status !== 'completed' || d.work.goal_definition_version !== d.goal_definition_version)) throw new DomainError('DEPENDENCY_PENDING', 'Dependencies must report completion against the current goal definition before this task can be claimed', 409);
     const [runtime] = await this.db.select().from(t.runtimes).where(eq(t.runtimes.session_id, sessionId));
@@ -126,6 +136,27 @@ export class Management {
     }
     await this.event('claim.created', c.id, { lease_id: lease!.id, epoch: lease!.epoch, session_id: sessionId });
     return { change: change!, claim: lease!, session_id: sessionId };
+  }
+  async editWork(c: t.Change, d: ReturnType<typeof schemas.preflight_manage_work.parse>) {
+    const g = await this.goal(c.goal_id), p = await this.project(g.project_id);
+    if (c.lifecycle !== 'managed' || closed(c.status)) throw new DomainError('WORK_NOT_EDITABLE', 'Only active managed task definitions can be edited', 409);
+    this.version(c.version, d.expected_version);
+    const current = await this.currentClaim(c.id);
+    if (d.lease_id || d.lease_epoch || (current && Date.parse(current.expires_at) > this.clock().getTime())) {
+      await this.requireLease(c, d.session_id, d.lease_id, d.lease_epoch);
+    } else if (this.actor.role === 'human') this.planning(p);
+    else if (c.created_by !== this.actor.member) {
+      if (!d.session_id) throw new DomainError('FORBIDDEN', 'Join task participation before editing', 403);
+      await this.session(d.session_id);
+      const [participation] = await this.db.select().from(t.changeSessions).where(and(eq(t.changeSessions.change_id, c.id), eq(t.changeSessions.session_id, d.session_id)));
+      if (!participation) throw new DomainError('FORBIDDEN', 'You are not participating in this task', 403);
+    }
+    const indices = d.goal_criteria_indices ?? c.goal_criteria_indices; this.criteria(indices, g);
+    if (d.depends_on_change_ids) await this.setDependencies(c, d.depends_on_change_ids);
+    const [change] = await this.db.update(t.changes).set({ title: d.title ?? c.title, task_acceptance: d.task_acceptance ?? c.task_acceptance, goal_criteria_indices: indices,
+      definition_version: c.definition_version + 1, goal_definition_version: g.definition_version, verification: null, version: c.version + 1, updated_at: this.time() }).where(eq(t.changes.id, c.id)).returning();
+    await this.event('task.updated', c.id, { before: c, after: change, depends_on_change_ids: d.depends_on_change_ids });
+    return change!;
   }
   async execute(action: Action, raw: unknown): Promise<Record<string, unknown>> {
     switch (action) {
@@ -166,23 +197,8 @@ export class Management {
         await this.event('goal.updated', g.id, { before: g, after: goal }); return { goal };
       }
       case 'preflight_manage_work': {
-        const d = schemas.preflight_manage_work.parse(raw), c = await this.work(d.change_id), g = await this.goal(c.goal_id), p = await this.project(g.project_id);
-        if (c.lifecycle !== 'managed' || closed(c.status)) throw new DomainError('WORK_NOT_EDITABLE', 'Only active managed task definitions can be edited', 409);
-        this.version(c.version, d.expected_version);
-        const current = await this.currentClaim(c.id);
-        if (current && Date.parse(current.expires_at) > this.clock().getTime()) await this.requireLease(c, d.session_id, d.lease_id, d.lease_epoch);
-        else if (this.actor.role === 'human') this.planning(p);
-        else if (c.created_by !== this.actor.member) {
-          if (!d.session_id) throw new DomainError('FORBIDDEN', 'Join task participation before editing', 403);
-          await this.session(d.session_id);
-          const [participation] = await this.db.select().from(t.changeSessions).where(and(eq(t.changeSessions.change_id, c.id), eq(t.changeSessions.session_id, d.session_id)));
-          if (!participation) throw new DomainError('FORBIDDEN', 'You are not participating in this task', 403);
-        }
-        const indices = d.goal_criteria_indices ?? c.goal_criteria_indices; this.criteria(indices, g);
-        if (d.depends_on_change_ids) await this.setDependencies(c, d.depends_on_change_ids);
-        const [change] = await this.db.update(t.changes).set({ title: d.title ?? c.title, task_acceptance: d.task_acceptance ?? c.task_acceptance, goal_criteria_indices: indices,
-          definition_version: c.definition_version + 1, goal_definition_version: g.definition_version, verification: null, version: c.version + 1, updated_at: this.time() }).where(eq(t.changes.id, c.id)).returning();
-        await this.event('task.updated', c.id, { before: c, after: change, depends_on_change_ids: d.depends_on_change_ids }); return { change };
+        const d = schemas.preflight_manage_work.parse(raw);
+        return { change: await this.editWork(await this.work(d.change_id), d) };
       }
       case 'preflight_manage_claim': {
         const d = schemas.preflight_manage_claim.parse(raw), c = await this.work(d.change_id);
@@ -207,16 +223,18 @@ export class Management {
   async workViews(changes: t.Change[]) {
     if (!changes.length) return [];
     const ids = changes.map(c => c.id);
-    const [leases, edges, allGoals] = await Promise.all([
+    const [leases, edges, allGoals, duplicates] = await Promise.all([
       this.db.select().from(t.claims).where(and(eq(t.claims.repo, this.actor.repo), inArray(t.claims.change_id, ids))).orderBy(desc(t.claims.epoch)),
       this.db.select({ change_id: t.dependencies.change_id, work: t.changes }).from(t.dependencies).innerJoin(t.changes, eq(t.changes.id, t.dependencies.depends_on_id)).where(inArray(t.dependencies.change_id, ids)),
       this.db.select({ goal: t.goals, project: t.projects }).from(t.goals).innerJoin(t.projects, eq(t.projects.id, t.goals.project_id)).where(eq(t.goals.repo, this.actor.repo)),
+      this.claimedDuplicates(ids),
     ]);
     return changes.map(c => {
       const g = allGoals.find(row => row.goal.id === c.goal_id)!;
       const lease = leases.find(l => l.change_id === c.id), active = lease && !lease.released_at && Date.parse(lease.expires_at) > this.clock().getTime() && !closed(c.status);
       const dependencies = edges.filter(e => e.change_id === c.id).map(e => ({ change_id: e.work.id, title: e.work.title, status: e.work.status, definition_current: e.work.goal_definition_version === allGoals.find(row => row.goal.id === e.work.goal_id)?.goal.definition_version }));
       const blocked_reasons = [
+        ...(!active && !closed(c.status) ? duplicates.filter(d => d.id === c.id).map(d => `same_work:${d.peer}`) : []),
         ...(g.project.state !== 'active' ? ['project_archived'] : []), ...(g.goal.plan_state !== 'ready' ? [`goal_${g.goal.plan_state}`] : []),
         ...(c.lifecycle === 'managed' && c.goal_definition_version !== g.goal.definition_version ? ['replan_required'] : []),
         ...dependencies.filter(d => d.status !== 'completed' || !d.definition_current).map(d => `dependency:${d.change_id}`),

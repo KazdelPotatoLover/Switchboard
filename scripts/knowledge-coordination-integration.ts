@@ -135,6 +135,10 @@ try {
   assert(bobCtx.knowledge.findings.some(f => f.id === rejection.id));
 
   // Bob cannot supersede/retract Alice's finding, but CAN refute it and record feedback use.
+  await fails(bob, 'preflight_publish_findings', {
+    ...bobRtId, change_id: bobWork.change.id,
+    findings: [{ kind: 'observation', content: 'Replace peer feedback', confidence: 1, supersedes_id: rejection.id }],
+  }, 'FORBIDDEN');
   await fails(bob, 'preflight_record_feedback', {
     ...bobRtId, change_id: bobWork.change.id, content: 'Override alice', reason: 'Mine',
     conditions: 'Always', basis: 'agent_hypothesis', disposition: 'superseded', supersedes_id: rejection.id,
@@ -163,9 +167,21 @@ try {
   // Unrelated project B cannot read projA feedback or record feedback_use against it.
   const projBWork = await write<BeginResult>(alice, 'preflight_begin_work', {
     project_id: projB.id, conversation_key: randomUUID(), intent_key: randomUUID(),
-    title: 'Other project auth', objective: 'Isolated', acceptance: ['Pass'],
+    title: 'Other project auth', objective: 'Isolated', acceptance: ['Pass'], likely_scope: ['src/auth/session.ts'],
   });
   assert(!projBWork.knowledge.findings.some(f => f.id === rejection.id));
+  const isolated = await call<Awaited<ReturnType<CollaborationService['context']>>>(alice, 'preflight_get_context', {
+    change_id: projBWork.change.id, session_id: projBWork.session_id,
+  });
+  assert.equal(isolated.related_work.length, 0);
+  assert.equal(isolated.findings.length, 0);
+  const projectB = await call<Awaited<ReturnType<CollaborationService['project']>>>(lead, 'preflight_get_project', { project_id: projB.id });
+  assert(projectB.events.some(e => e.aggregate_id === projBWork.change.id));
+  assert(projectB.events.every(e => e.aggregate_id && [projB.id, projBWork.change.id, projBWork.goal.id].includes(e.aggregate_id)));
+  await fails(alice, 'preflight_publish_findings', {
+    change_id: projBWork.change.id, session_id: projBWork.session_id,
+    findings: [{ kind: 'hypothesis', content: 'Other project', confidence: 0.5, refutes_id: rejection.id }],
+  }, 'FINDING_NOT_FOUND');
   await fails(alice, 'preflight_record_feedback_use', {
     change_id: projBWork.change.id, session_id: projBWork.session_id,
     finding_id: rejection.id, outcome: 'adopted', rationale: 'Cross project attempt',
@@ -195,17 +211,22 @@ try {
   assert.equal(confirmedCollab.status, 'confirmed');
 
   // Wire depends_on and verify cycle rejection + project snapshot collaboration visibility.
-  const { relation: depRel } = await write<{ relation: typeof t.workRelations.$inferSelect }>(bob, 'preflight_record_relation', {
+  const { relation: depRel, change: dependent } = await write<{ relation: typeof t.workRelations.$inferSelect; change: t.Change }>(bob, 'preflight_record_relation', {
     ...bobRtId, change_id: bobWork.change.id,
     other_change_id: aliceApi.change.id, relation: 'depends_on', rationale: 'Caller needs new expires_at field',
   });
   assert.equal(depRel.status, 'declared');
+  assert.equal(dependent.version, bobWork.change.version + 1);
+  assert.equal(dependent.definition_version, bobWork.change.definition_version + 1);
   await fails(alice, 'preflight_record_relation', {
     change_id: aliceApi.change.id, session_id: aliceApi.session_id,
     other_change_id: bobWork.change.id, relation: 'depends_on', rationale: 'Cycle attempt',
   }, 'DEPENDENCY_CYCLE');
   await fails(bob, 'preflight_manage_claim', {
     ...bobRtId, operation: 'claim', change_id: bobWork.change.id, expected_version: bobWork.change.version,
+  }, 'STALE_VERSION');
+  await fails(bob, 'preflight_manage_claim', {
+    ...bobRtId, operation: 'claim', change_id: bobWork.change.id, expected_version: dependent.version,
   }, 'DEPENDENCY_PENDING');
 
   // Project snapshot exposes collaboration.relations (with promoted status) and feedback_uses.
@@ -213,6 +234,60 @@ try {
   assert(snap.collaboration.relations.filter(r => r.relation === 'collaborates').every(r => r.status === 'confirmed'));
   assert(snap.collaboration.feedback_uses.some(u => u.finding_id === rejection.id && u.outcome === 'adopted'));
   console.log('✓ Two-sided collaboration confirmation, depends_on cycle/claim enforcement, and project snapshot collaboration payload verified');
+
+  const peer = await write<BeginResult>(bob, 'preflight_begin_work', {
+    project_id: projB.id, conversation_key: randomUUID(), intent_key: randomUUID(),
+    title: projBWork.goal.title, objective: 'Same fix', acceptance: ['Pass'],
+  });
+  const join = { goal_id: projBWork.goal.id, existing_change_id: projBWork.change.id, title: 'Review', agent_type: 'test' };
+  const reviewer = await write<{ session_id: string }>(bob, 'preflight_start_work', join);
+  const left = { change_id: projBWork.change.id, session_id: projBWork.session_id };
+  const right = { change_id: peer.change.id, session_id: peer.session_id };
+  const propose = { ...right, other_change_id: left.change_id, relation: 'same_work', rationale: 'Duplicate fix' };
+  const respond = { ...left, other_change_id: right.change_id, relation: 'same_work', rationale: 'Same root cause' };
+  type Relation = { relation: typeof t.workRelations.$inferSelect };
+  await write(bob, 'preflight_record_relation', propose);
+  const self = await write<Relation>(bob, 'preflight_record_relation', { ...respond, session_id: reviewer.session_id });
+  assert.equal(self.relation.status, 'proposed');
+  const mutual = await write<Relation>(alice, 'preflight_record_relation', respond);
+  assert.equal(mutual.relation.status, 'confirmed');
+  const owner = await write<{ change: t.Change; claim: typeof t.claims.$inferSelect }>(alice, 'preflight_manage_claim', {
+    ...left, operation: 'claim', expected_version: projBWork.change.version,
+  });
+  const claimPeer = { ...right, operation: 'claim', expected_version: peer.change.version };
+  const dep = { ...respond, relation: 'depends_on', expected_version: owner.change.version };
+  await fails(bob, 'preflight_record_relation', { ...dep, session_id: reviewer.session_id }, 'LEASE_REQUIRED');
+  await fails(alice, 'preflight_record_relation', { ...dep, expected_version: owner.change.version - 1 }, 'STALE_VERSION');
+  await fails(alice, 'preflight_record_relation', {
+    change_id: aliceWork.change.id, session_id: aliceWork.session_id, other_change_id: bobWork.change.id,
+    relation: 'depends_on', rationale: 'Closed work',
+  }, 'WORK_NOT_EDITABLE');
+  await write(alice, 'preflight_report_progress', {
+    ...left, lease_id: owner.claim.id, lease_epoch: owner.claim.epoch, expected_version: owner.change.version,
+    status: 'implementing', summary: 'No dependency added',
+  });
+  await fails(bob, 'preflight_manage_claim', claimPeer, 'SAME_WORK_CLAIMED');
+  await fails(bob, 'preflight_start_work', {
+    goal_id: peer.goal.id, existing_change_id: peer.change.id, title: peer.change.title, agent_type: 'test', mode: 'claim',
+  }, 'SAME_WORK_CLAIMED');
+  const busy = await call<Awaited<ReturnType<CollaborationService['project']>>>(lead, 'preflight_get_project', { project_id: projB.id });
+  assert(!busy.available_work.some(w => w.id === right.change_id));
+  await write(alice, 'preflight_manage_claim', { ...left, operation: 'release', lease_id: owner.claim.id, lease_epoch: owner.claim.epoch });
+  const takeover = await write<typeof owner>(bob, 'preflight_manage_claim', claimPeer);
+  const followUp = await write<BeginResult>(alice, 'preflight_begin_work', {
+    project_id: projB.id, conversation_key: randomUUID(), intent_key: randomUUID(),
+    title: 'New requirement', objective: 'Provide fixture', acceptance: ['Fixture available'],
+  });
+  const append = {
+    ...right, relation: 'depends_on', other_change_id: followUp.change.id, rationale: 'Need the fixture',
+    lease_id: takeover.claim.id, lease_epoch: takeover.claim.epoch,
+  };
+  await fails(bob, 'preflight_record_relation', append, 'VALIDATION_ERROR');
+  const edited = await write<{ change: t.Change }>(bob, 'preflight_record_relation', {
+    ...append, expected_version: takeover.change.version,
+  });
+  assert.equal(edited.change.version, takeover.change.version + 1);
+  console.log('✓ Distinct confirmations, duplicate claim prevention via both paths and release');
 } finally {
   await Promise.allSettled(clients.map(c => c.close()));
   await new Promise<void>(resolve => server.close(() => resolve()));
