@@ -7,10 +7,12 @@ function makeChange(overrides: Partial<t.Change> = {}): t.Change {
   return {
     id: randomUUID(),
     repo: 'test/repo',
+    project_id: 'proj-1',
     goal_id: randomUUID(),
     title: 'Fix login timeout',
     status: 'implementing',
     created_by: 'alice',
+    created_by_user_id: null,
     version: 1,
     created_at: '2026-01-01T00:00:00.000Z',
     updated_at: '2026-01-01T00:00:00.000Z',
@@ -144,8 +146,8 @@ describe('B1 duplicate detection and relation validity', () => {
     expect(changeScopeHash({ ...c1, likely_scope: ['src/b.ts'] }, g1)).not.toBe(h1);
 
     const rel1: typeof t.workRelations.$inferSelect = {
-      model_name: null, id: 'r1', repo: 'test/repo', created_at: '2026-01-01T00:00:00.000Z',
-      from_change_id: 'c1', to_change_id: 'c2', member: 'alice',
+      model_name: null, id: 'r1', repo: 'test/repo', project_id: 'proj-1', created_at: '2026-01-01T00:00:00.000Z',
+      from_change_id: 'c1', to_change_id: 'c2', member: 'alice', user_id: null,
       relation: 'not_related', rationale: 'Different scope', evidence: [],
       status: 'declared', report_source: 'agent_report',
       from_version: 1, to_version: 1, from_scope_hash: h1, to_scope_hash: h2, supersedes_id: null,

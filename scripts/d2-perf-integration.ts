@@ -56,22 +56,22 @@ try {
 
   // 200 changes in Proj A + 600 historical expired leases + 1 active lease expiring at nowMs + 600s
   const changesA = Array.from({ length: 200 }, (_, i) => ({
-    id: randomUUID(), repo, goal_id: goalsA[i % 100]!.id, title: `Task ${i}`,
+    id: randomUUID(), repo, project_id: projA.id, goal_id: goalsA[i % 100]!.id, title: `Task ${i}`,
     status: i === 0 ? 'implementing' : i < 120 ? 'probable' : 'completed', created_by: 'alice',
     likely_scope: [`src/mod${i % 10}/file${i}.ts`], error_fingerprints: [], summary: `Summary for task ${i}`,
     lifecycle: 'managed', task_acceptance: [`Accept ${i}`], goal_criteria_indices: [0], claim_epoch: 4,
   }));
   await conn.db.insert(t.changes).values(changesA);
-  await conn.db.insert(t.changeSessions).values({ change_id: changesA[0]!.id, session_id: sessId });
+  await conn.db.insert(t.changeSessions).values({ project_id: projA.id, change_id: changesA[0]!.id, session_id: sessId });
 
   const oldClaims = changesA.flatMap(c => [1, 2, 3].map(ep => ({
-    id: randomUUID(), repo, change_id: c.id, session_id: sessId, member: 'alice', epoch: ep,
+    id: randomUUID(), repo, project_id: projA.id, change_id: c.id, session_id: sessId, member: 'alice', epoch: ep,
     expires_at: new Date(nowMs - 3600_000).toISOString(),
     released_at: new Date(nowMs - 3500_000).toISOString(), release_reason: 'expired',
   })));
   await conn.db.insert(t.claims).values([
     ...oldClaims,
-    { id: randomUUID(), repo, change_id: changesA[0]!.id, session_id: sessId, member: 'alice', epoch: 4, expires_at: new Date(nowMs + 600_000).toISOString() },
+    { id: randomUUID(), repo, project_id: projA.id, change_id: changesA[0]!.id, session_id: sessId, member: 'alice', epoch: 4, expires_at: new Date(nowMs + 600_000).toISOString() },
   ]);
   await conn.db.insert(t.runtimes).values({
     session_id: sessId, repo, project_id: projA.id, instance_id: randomUUID(), epoch: 1, version: 1, state: 'running',

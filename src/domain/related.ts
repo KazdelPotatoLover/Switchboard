@@ -277,7 +277,7 @@ function scoreRelation(current: Change, other: Change, ctx?: RelatedContext) {
 
 export function relatedWork(current: Change, candidates: Change[], ctx?: RelatedContext, limit = 10) {
   return candidates
-    .filter(c => c.repo === current.repo && c.id !== current.id && !['completed', 'abandoned'].includes(c.status))
+    .filter(c => (current.project_id ? c.project_id === current.project_id : c.repo === current.repo) && c.id !== current.id && !['completed', 'abandoned'].includes(c.status))
     .map(other => scoreRelation(current, other, ctx))
     .filter(r => r.evidence.length > 0)
     .sort((a, b) => b.confidence - a.confidence)
@@ -286,7 +286,7 @@ export function relatedWork(current: Change, candidates: Change[], ctx?: Related
 
 export function projectRelatedWork(current: Change, candidates: Change[], ctx?: RelatedContext) {
   return candidates
-    .filter(c => c.repo === current.repo && c.id !== current.id && c.status !== 'abandoned')
+    .filter(c => (current.project_id ? c.project_id === current.project_id : c.repo === current.repo) && c.id !== current.id && c.status !== 'abandoned')
     .map(other => ({
       ...scoreRelation(current, other, ctx),
       goal_id: other.goal_id,

@@ -467,7 +467,7 @@ export async function queryRankedProjectKnowledge(
   target: RankTarget,
   limit = 20,
 ) {
-  const projectId = target.goal.project_id;
+  const projectId = actor.account ? actor.account.project_id : target.goal.project_id;
   const rows = await db
     .select({
       finding: t.findings,
@@ -477,10 +477,13 @@ export async function queryRankedProjectKnowledge(
       agent_type: t.sessions.agent_type,
     })
     .from(t.findings)
-    .innerJoin(t.changes, and(eq(t.changes.id, t.findings.change_id), eq(t.changes.repo, actor.repo)))
-    .innerJoin(t.goals, and(eq(t.goals.id, t.changes.goal_id), eq(t.goals.repo, actor.repo)))
-    .innerJoin(t.sessions, and(eq(t.sessions.id, t.findings.session_id), eq(t.sessions.repo, actor.repo)))
-    .where(and(eq(t.findings.repo, actor.repo), eq(t.goals.project_id, projectId)))
+    .innerJoin(t.changes, and(eq(t.changes.id, t.findings.change_id), eq(t.changes.project_id, projectId)))
+    .innerJoin(t.goals, and(eq(t.goals.id, t.changes.goal_id), eq(t.goals.project_id, projectId)))
+    .innerJoin(t.sessions, eq(t.sessions.id, t.findings.session_id))
+    .where(and(
+      eq(t.findings.project_id, projectId),
+      actor.account ? undefined : eq(t.findings.repo, actor.repo),
+    ))
     .orderBy(desc(t.findings.created_at), desc(t.findings.id))
     .limit(500);
 
@@ -488,7 +491,11 @@ export async function queryRankedProjectKnowledge(
   const [uses, extraAmenders] = ids.length
     ? await Promise.all([
       db.select().from(t.findingFeedbackUses)
-        .where(and(eq(t.findingFeedbackUses.repo, actor.repo), inArray(t.findingFeedbackUses.finding_id, ids)))
+        .where(and(
+          eq(t.findingFeedbackUses.project_id, projectId),
+          actor.account ? undefined : eq(t.findingFeedbackUses.repo, actor.repo),
+          inArray(t.findingFeedbackUses.finding_id, ids),
+        ))
         .orderBy(desc(t.findingFeedbackUses.created_at)),
       db.select({
         finding: t.findings,
@@ -498,12 +505,12 @@ export async function queryRankedProjectKnowledge(
         agent_type: t.sessions.agent_type,
       })
         .from(t.findings)
-        .innerJoin(t.changes, and(eq(t.changes.id, t.findings.change_id), eq(t.changes.repo, actor.repo)))
-        .innerJoin(t.goals, and(eq(t.goals.id, t.changes.goal_id), eq(t.goals.repo, actor.repo)))
-        .innerJoin(t.sessions, and(eq(t.sessions.id, t.findings.session_id), eq(t.sessions.repo, actor.repo)))
+        .innerJoin(t.changes, and(eq(t.changes.id, t.findings.change_id), eq(t.changes.project_id, projectId)))
+        .innerJoin(t.goals, and(eq(t.goals.id, t.changes.goal_id), eq(t.goals.project_id, projectId)))
+        .innerJoin(t.sessions, eq(t.sessions.id, t.findings.session_id))
         .where(and(
-          eq(t.findings.repo, actor.repo),
-          eq(t.goals.project_id, projectId),
+          eq(t.findings.project_id, projectId),
+          actor.account ? undefined : eq(t.findings.repo, actor.repo),
           or(inArray(t.findings.refutes_id, ids), inArray(t.findings.supersedes_id, ids)),
         )),
     ])

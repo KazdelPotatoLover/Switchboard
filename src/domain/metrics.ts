@@ -20,20 +20,36 @@ export async function collaborationMetrics(db: Database, repoFilter?: string, pr
     );
   const goalIds = goalRows.map(g => g.id);
   const changeRows = goalIds.length
-    ? await db.select().from(t.changes).where(inArray(t.changes.goal_id, goalIds))
+    ? await db.select().from(t.changes).where(and(
+      inArray(t.changes.goal_id, goalIds),
+      projectFilter ? eq(t.changes.project_id, projectFilter) : undefined,
+    ))
     : [];
   const changeIds = changeRows.map(c => c.id);
   const [relations, feedbackUses, impacts, events] = changeIds.length
     ? await Promise.all([
-      db.select().from(t.workRelations).where(inArray(t.workRelations.from_change_id, changeIds)),
-      db.select().from(t.findingFeedbackUses).where(inArray(t.findingFeedbackUses.change_id, changeIds)),
+      db.select().from(t.workRelations).where(and(
+        inArray(t.workRelations.from_change_id, changeIds),
+        projectFilter ? eq(t.workRelations.project_id, projectFilter) : undefined,
+      )),
+      db.select().from(t.findingFeedbackUses).where(and(
+        inArray(t.findingFeedbackUses.change_id, changeIds),
+        projectFilter ? eq(t.findingFeedbackUses.project_id, projectFilter) : undefined,
+      )),
       db
         .select({ change_id: t.decisionImpacts.change_id, status: t.decisions.status })
         .from(t.decisionImpacts)
         .innerJoin(t.decisions, eq(t.decisions.id, t.decisionImpacts.decision_id))
-        .where(inArray(t.decisionImpacts.change_id, changeIds)),
-      db.select().from(t.events).where(and(eq(t.events.action, 'change.updated'),
-        inArray(t.events.aggregate_id, changeIds), sql`${t.events.data} ? 'collaboration_effect'`)),
+        .where(and(
+          inArray(t.decisionImpacts.change_id, changeIds),
+          projectFilter ? eq(t.decisionImpacts.project_id, projectFilter) : undefined,
+        )),
+      db.select().from(t.events).where(and(
+        eq(t.events.action, 'change.updated'),
+        inArray(t.events.aggregate_id, changeIds),
+        projectFilter ? eq(t.events.project_id, projectFilter) : undefined,
+        sql`${t.events.data} ? 'collaboration_effect'`,
+      )),
     ])
     : [[], [], [], []];
 

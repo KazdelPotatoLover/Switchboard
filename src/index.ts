@@ -1,30 +1,58 @@
 import { serve } from '@hono/node-server';
 import { createApp } from './app.js';
-import { loadCredentials } from './config.js';
+import { AccountService } from './auth/accounts.js';
+import { loadCredentials, resolveServerConfig } from './config.js';
 import { connectDatabase } from './db/client.js';
 import { CollaborationService } from './domain/service.js';
-if (!process.env.DATABASE_URL || !process.env.PREFLIGHT_AUTH_FILE) throw new Error('Run npm run setup and configure .env first');
-const authFile = process.env.PREFLIGHT_AUTH_FILE;
-loadCredentials(authFile);
-const connection = connectDatabase(process.env.DATABASE_URL);
-const port = Number(process.env.PREFLIGHT_PORT ?? 3000);
-if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Invalid PREFLIGHT_PORT');
-const hostname = process.env.PREFLIGHT_HOST ?? '127.0.0.1';
+
+const config = resolveServerConfig(process.env);
+if (config.authMode === 'local') {
+  loadCredentials(config.authFile);
+}
+
+const connection = connectDatabase(config.databaseUrl);
+if (config.authMode === 'accounts') {
+  const accounts = new AccountService(connection.db);
+  await accounts.verifyInstanceMode('accounts', config.instanceId);
+}
 const service = new CollaborationService(connection.db);
 let maintaining = false;
 const worker = setInterval(() => {
-  if (maintaining) return; maintaining = true;
+  if (maintaining) return;
+  maintaining = true;
   void service.maintain().catch(() => console.error('Preflight maintenance failed; will retry')).finally(() => { maintaining = false; });
 }, 5000).unref();
-const app = createApp({ service, credentials: () => loadCredentials(authFile),
-  allowedHosts: (process.env.PREFLIGHT_ALLOWED_HOSTS ?? '127.0.0.1,localhost').split(',').map(h => h.trim()),
-  secureCookies: process.env.PREFLIGHT_SECURE_COOKIES === 'true',
-});
-const server = serve({ fetch: app.fetch, port, hostname }, () => console.log(`Preflight board: http://${hostname}:${port} · MCP: /mcp`));
+
+const app = createApp(
+  config.authMode === 'local'
+    ? {
+      authMode: 'local',
+      service,
+      credentials: () => loadCredentials(config.authFile),
+      allowedHosts: config.allowedHosts,
+      secureCookies: config.secureCookies,
+      trustProxy: config.trustProxy,
+    }
+    : {
+      authMode: 'accounts',
+      service,
+      publicOrigin: config.publicOrigin,
+      instanceId: config.instanceId,
+      allowedHosts: config.allowedHosts,
+      secureCookies: config.secureCookies,
+      trustProxy: config.trustProxy,
+    },
+);
+
+const server = serve({ fetch: app.fetch, port: config.port, hostname: config.host }, () =>
+  console.log(`Preflight (${config.authMode}) board: http://${config.host}:${config.port} · MCP: /mcp`),
+);
+
 let closing = false;
 async function shutdown() {
   if (closing) return;
-  closing = true; clearInterval(worker);
+  closing = true;
+  clearInterval(worker);
   const timer = setTimeout(() => process.exit(1), 10000).unref();
   await new Promise<void>(resolve => server.close(() => resolve()));
   await connection.client.end({ timeout: 5 });

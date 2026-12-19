@@ -168,7 +168,29 @@ export const schemas = {
   }).strict(),
 };
 export type Action = keyof typeof schemas;
-export type Actor = { member: string; role: 'human' | 'agent'; repo: string; model_name?: string };
+export type ActorAuthContext = {
+  mode: 'accounts';
+  instance_id: string;
+  user_id: string;
+  username: string;
+  display_name: string;
+  project_id: string;
+  membership_id: string;
+  project_role: 'owner' | 'member';
+  principal_type: 'web_user' | 'agent_credential';
+  credential_id?: string;
+  can_plan: boolean;
+  repo_binding_version: number;
+  authz_version: number;
+  session_id?: string;
+};
+export type Actor = {
+  member: string;
+  role: 'human' | 'agent';
+  repo: string;
+  model_name?: string;
+  account?: ActorAuthContext;
+};
 export type Verification = z.infer<typeof verificationSchema> & { source: 'agent_report' };
 export class DomainError extends Error {
   constructor(public code: string, message: string, public status: 400 | 401 | 403 | 404 | 409 | 413 | 503 = 400) {

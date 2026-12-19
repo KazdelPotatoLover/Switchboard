@@ -370,9 +370,9 @@ try {
     await db.delete(t.sessions).where(inArray(t.sessions.repo, testRepos));
     await db.delete(t.goals).where(inArray(t.goals.repo, testRepos));
     await db.delete(t.milestones).where(inArray(t.milestones.repo, testRepos));
-    await db.delete(t.projects).where(inArray(t.projects.repo, testRepos));
     await db.delete(t.events).where(inArray(t.events.repo, testRepos));
     await db.delete(t.mutations).where(inArray(t.mutations.repo, testRepos));
+    await db.delete(t.projects).where(inArray(t.projects.repo, testRepos));
   });
   await connection.client.end();
   await admin.unsafe(`DROP SCHEMA "${testSchema}" CASCADE`);

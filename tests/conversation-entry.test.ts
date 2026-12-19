@@ -8,10 +8,12 @@ function makeChange(overrides: Partial<Change> = {}): Change {
   return {
     id: randomUUID(),
     repo: 'test/repo',
+    project_id: 'proj-1',
     goal_id: randomUUID(),
     title: 'Fix login timeout',
     status: 'implementing',
     created_by: 'alice',
+    created_by_user_id: null,
     version: 1,
     created_at: new Date().toISOString(),
     updated_at: new Date().toISOString(),

@@ -66,6 +66,7 @@ try {
   const changeRows = Array.from({ length: 501 }, (_, i) => ({
     id: i === 0 ? leasedChangeId : randomUUID(),
     repo,
+    project_id: projA.id,
     goal_id: i === 0 ? goalA0 : goalRows[i % 201]!.id,
     title: `Change ${i}`,
     status: i === 0 ? 'implementing' : 'completed',
@@ -82,13 +83,14 @@ try {
   }));
   await conn.db.insert(t.changes).values(changeRows);
   await conn.db.insert(t.changeSessions).values([
-    { change_id: leasedChangeId, session_id: aliceSessionId },
-    { change_id: leasedChangeId, session_id: bobSessionId },
+    { project_id: projA.id, change_id: leasedChangeId, session_id: aliceSessionId },
+    { project_id: projA.id, change_id: leasedChangeId, session_id: bobSessionId },
   ]);
   const leaseId = randomUUID();
   await conn.db.insert(t.claims).values({
     id: leaseId,
     repo,
+    project_id: projA.id,
     change_id: leasedChangeId,
     session_id: aliceSessionId,
     member: 'alice',
@@ -101,6 +103,7 @@ try {
   await conn.db.insert(t.decisions).values({
     id: decAId,
     repo,
+    project_id: projA.id,
     question: 'Project A critical blocking decision',
     context: 'Must not be evicted by Project B',
     category: 'public_api_behavior',
@@ -114,7 +117,7 @@ try {
     raised_by: 'alice',
     created_at: new Date(baseTs).toISOString(),
   });
-  await conn.db.insert(t.decisionImpacts).values({ decision_id: decAId, change_id: leasedChangeId });
+  await conn.db.insert(t.decisionImpacts).values({ project_id: projA.id, decision_id: decAId, change_id: leasedChangeId });
 
   // Flood Project B with 200 newer decisions
   const goalB = randomUUID();
@@ -123,12 +126,13 @@ try {
     id: goalB, repo, project_id: projB.id, plan_state: 'ready', title: 'B', objective: 'B', acceptance: ['B'], created_by: 'alice',
   });
   await conn.db.insert(t.changes).values({
-    id: changeB, repo, goal_id: goalB, title: 'CB', status: 'implementing', created_by: 'alice',
+    id: changeB, repo, project_id: projB.id, goal_id: goalB, title: 'CB', status: 'implementing', created_by: 'alice',
     likely_scope: [], error_fingerprints: [], summary: 'CB', lifecycle: 'managed', task_acceptance: ['B'], goal_criteria_indices: [0],
   });
   const decBRows = Array.from({ length: 200 }, (_, i) => ({
     id: randomUUID(),
     repo,
+    project_id: projB.id,
     question: `Project B decision ${i}`,
     context: 'ctx',
     category: 'public_api_behavior',
@@ -143,7 +147,7 @@ try {
     created_at: new Date(baseTs + 10_000_000 + i * 1000).toISOString(),
   }));
   await conn.db.insert(t.decisions).values(decBRows);
-  await conn.db.insert(t.decisionImpacts).values(decBRows.map(d => ({ decision_id: d.id, change_id: changeB })));
+  await conn.db.insert(t.decisionImpacts).values(decBRows.map(d => ({ project_id: projB.id, decision_id: d.id, change_id: changeB })));
 
   // 1. Verify project snapshot truncation flags, Project A decision isolation, and complete-facts goal/summary calculation.
   const t0 = performance.now();
@@ -177,9 +181,9 @@ try {
 
   assert.equal(snap.milestones[0]?.goal_count, 201);
   assert.equal(snap.milestones[0]?.reported_completed_goals, 200);
-  const older = { ...decBRows[0]!, id: randomUUID(), status: 'deferred', created_at: new Date(baseTs - 1000).toISOString() };
+  const older = { ...decBRows[0]!, id: randomUUID(), project_id: projA.id, status: 'deferred', created_at: new Date(baseTs - 1000).toISOString() };
   await conn.db.insert(t.decisions).values(older);
-  await conn.db.insert(t.decisionImpacts).values({ decision_id: older.id, change_id: leasedChangeId });
+  await conn.db.insert(t.decisionImpacts).values({ project_id: projA.id, decision_id: older.id, change_id: leasedChangeId });
   const all = await service.project(alice);
   assert(all.truncated.decisions && !all.decisions.some(d => d.id === older.id));
   assert(all.milestones.find(m => m.id === milestone)?.risks.some(r => r.code === 'coordination_pending' && r.change_id === leasedChangeId));
