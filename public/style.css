@@ -314,6 +314,7 @@ select {
   min-height: 0;
   overflow: hidden;
   cursor: grab;
+  contain: layout style paint;
   background-color: var(--bg);
   background-image:
     linear-gradient(var(--grid-dot) 1px, transparent 1px),
@@ -354,14 +355,13 @@ select {
   max-width: calc(100% - 28px);
 }
 .status-chip {
-  background: rgba(255, 255, 255, 0.92);
+  background: rgba(255, 255, 255, 0.96);
   border: 1px solid var(--line);
   border-radius: 99px;
   padding: 4px 10px;
   font-size: 12px;
   color: var(--text-2);
   box-shadow: var(--shadow-sm);
-  backdrop-filter: blur(6px);
 }
 .status-chip.warn {
   background: var(--warn-bg);
@@ -394,12 +394,11 @@ select {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  background: rgba(255, 255, 255, 0.92);
+  background: rgba(255, 255, 255, 0.96);
   border: 1px solid var(--line);
   border-radius: 9px;
   padding: 4px 8px;
   box-shadow: var(--shadow-sm);
-  backdrop-filter: blur(6px);
 }
 .zoom-label {
   font-size: 11px;
@@ -534,14 +533,13 @@ select {
 .node rect {
   rx: 10;
   stroke-width: 1.5;
-  filter: drop-shadow(0 2px 5px rgba(16, 24, 40, 0.05));
+  shape-rendering: geometricPrecision;
 }
 .node.dashed rect {
   stroke-dasharray: 6 4;
 }
 .node.selected rect {
-  stroke-width: 2.8;
-  filter: drop-shadow(0 0 0 3px rgba(22, 110, 85, 0.25));
+  stroke-width: 3;
 }
 .node.tone-goal rect {
   fill: var(--panel);
@@ -648,6 +646,8 @@ select {
 /* Hover tooltip */
 .tooltip {
   position: fixed;
+  top: 0;
+  left: 0;
   z-index: 50;
   max-width: 320px;
   background: #101828;
@@ -658,6 +658,7 @@ select {
   box-shadow: var(--shadow-md);
   pointer-events: none;
   overflow-wrap: anywhere;
+  will-change: transform;
 }
 .tooltip strong {
   display: block;

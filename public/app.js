@@ -147,6 +147,14 @@ let fittedOnce = false;
 let isFull = false;
 let drag = null;
 let currentGraph = { placed: [], edges: [], width: 400, height: 260, nodeW: 280 };
+let nodeById = new Map();
+let lastGraphSignature = "";
+let transformRaf = 0;
+let lastZoomPct = "";
+let hoveredNodeId = null;
+let tipRaf = 0;
+let tipX = 0;
+let tipY = 0;
 
 function clampZ(z) {
   return Math.max(MIN_Z, Math.min(MAX_Z, z));
@@ -220,6 +228,8 @@ async function api(path, body) {
     project = null;
     selectedProject = "";
     drawerState = null;
+    lastGraphSignature = "";
+    hoveredNodeId = null;
     findingChange = "all";
     findingData = null;
     findingRequest++;
@@ -230,12 +240,51 @@ async function api(path, body) {
   return payload.data;
 }
 
-function applyTransform() {
+function flushTransform() {
+  transformRaf = 0;
   const canvas = $("graph-canvas");
-  canvas.style.transform = `translate(${tx}px, ${ty}px) scale(${zoom})`;
-  canvas.style.width = `${currentGraph.width}px`;
-  canvas.style.height = `${currentGraph.height}px`;
-  $("zoom-level").textContent = `${Math.round(zoom * 100)}%`;
+  canvas.style.transform = `translate3d(${tx}px, ${ty}px, 0) scale(${zoom})`;
+  const pct = `${Math.round(zoom * 100)}%`;
+  if (pct !== lastZoomPct) {
+    lastZoomPct = pct;
+    $("zoom-level").textContent = pct;
+  }
+}
+
+function scheduleTransform() {
+  if (!transformRaf) transformRaf = requestAnimationFrame(flushTransform);
+}
+
+function applyTransformImmediate() {
+  if (transformRaf) {
+    cancelAnimationFrame(transformRaf);
+    transformRaf = 0;
+  }
+  flushTransform();
+}
+
+function graphSignature(atlas, findings) {
+  const neg = (findings ?? []).filter(isNegativeFinding).map((f) => `${f.id}:${f.kind}:${f.feedback?.disposition ?? ""}`);
+  return JSON.stringify({
+    p: atlas?.projects?.length ?? 0,
+    sp: selectedProject,
+    g: (atlas?.goals ?? []).map((g) => `${g.id}:${g.version}:${g.progress}:${g.plan_state}`),
+    c: (atlas?.changes ?? []).map((c) => `${c.id}:${c.version}:${c.status}:${c.claim?.member ?? ""}:${c.claim_state ?? ""}:${c.waiting_for_coordination ? 1 : 0}:${(c.likely_scope ?? []).join(",")}`),
+    r: (atlas?.collaboration?.relations ?? []).map((r) => `${r.id}:${r.status}`),
+    u: (atlas?.collaboration?.feedback_uses ?? []).map((u) => `${u.id}:${u.outcome}`),
+    d: (atlas?.decisions ?? []).map((d) => `${d.id}:${d.version}:${d.status}`),
+    f: neg,
+  });
+}
+
+function syncSelectionClass() {
+  const selectedId = drawerState?.mode === "node" ? drawerState.nodeId : null;
+  const prev = $("flow-svg").querySelector("g.node.selected");
+  if (prev && prev.dataset.nodeId !== selectedId) prev.classList.remove("selected");
+  if (selectedId) {
+    const next = $("flow-svg").querySelector(`g.node[data-node-id="${CSS.escape(selectedId)}"]`);
+    if (next) next.classList.add("selected");
+  }
 }
 
 function fitCanvas() {
@@ -249,7 +298,7 @@ function fitCanvas() {
   tx = Math.max(16, (w - currentGraph.width * z) / 2);
   ty = Math.max(24, (h - currentGraph.height * z) / 2);
   movedByUser = false;
-  applyTransform();
+  applyTransformImmediate();
 }
 
 function zoomBy(factor, cx, cy) {
@@ -260,7 +309,7 @@ function zoomBy(factor, cx, cy) {
   zoom = nz;
   tx = cx - px * nz;
   ty = cy - py * nz;
-  applyTransform();
+  scheduleTransform();
 }
 
 function revealNode(node) {
@@ -276,13 +325,23 @@ function revealNode(node) {
     tx = (w - nw) / 2 - node.x * zoom;
     ty = (h - nh) / 2 - node.y * zoom;
     movedByUser = true;
-    applyTransform();
+    scheduleTransform();
   }
 }
 
-function renderSvgCanvas() {
+function renderSvgCanvas(force = false) {
+  const sig = graphSignature(project, findingData?.findings ?? []);
+  if (!force && sig === lastGraphSignature) {
+    syncSelectionClass();
+    return;
+  }
+  lastGraphSignature = sig;
   const built = buildCollaborationGraph(project, findingData?.findings ?? []);
   currentGraph = layoutCollaborationGraph(built);
+  nodeById = new Map(currentGraph.placed.map((n) => [n.id, n]));
+  const canvas = $("graph-canvas");
+  canvas.style.width = `${currentGraph.width}px`;
+  canvas.style.height = `${currentGraph.height}px`;
   const svg = $("flow-svg");
   svg.replaceChildren();
   svg.setAttribute("width", String(currentGraph.width));
@@ -469,7 +528,7 @@ function renderSvgCanvas() {
     fitCanvas();
     fittedOnce = true;
   } else {
-    applyTransform();
+    applyTransformImmediate();
   }
 }
 
@@ -550,7 +609,7 @@ function renderTopbar() {
 function selectNode(nodeId) {
   drawerState = { mode: "node", nodeId };
   renderTopbar();
-  renderSvgCanvas();
+  syncSelectionClass();
   renderDrawer();
 }
 
@@ -561,14 +620,14 @@ function openDrawer(next) {
   }
   drawerState = next;
   renderTopbar();
-  renderSvgCanvas();
+  syncSelectionClass();
   renderDrawer();
 }
 
 function closeDrawer() {
   drawerState = null;
   renderTopbar();
-  renderSvgCanvas();
+  syncSelectionClass();
   $("drawer").hidden = true;
 }
 
@@ -895,7 +954,7 @@ function renderDrawer() {
   }
 
   // Node Inspector
-  const node = currentGraph.placed.find((n) => n.id === drawerState.nodeId);
+  const node = nodeById.get(drawerState.nodeId);
   if (!node) {
     closeDrawer();
     return;
@@ -1038,11 +1097,10 @@ function renderAll() {
   renderDrawer();
 }
 
-async function refreshFindings() {
+async function fetchFindingsData() {
   const request = ++findingRequest;
   findingError = "";
   findingsLoading = true;
-  if (drawerState?.mode === "findings") renderDrawer();
   const params =
     findingChange && findingChange !== "all"
       ? { scope: "change", change_id: findingChange }
@@ -1051,18 +1109,23 @@ async function refreshFindings() {
         : { scope: "repo" };
   try {
     const data = await api(`/api/v1/findings?${new URLSearchParams(params)}`);
-    if (request !== findingRequest) return;
+    if (request !== findingRequest) return false;
     if (!Array.isArray(data?.findings)) throw new Error("服务返回的发现数据无效");
     findingData = data;
+    return true;
   } catch (error) {
-    if (request !== findingRequest) return;
+    if (request !== findingRequest) return false;
     findingError = error.message;
+    return true;
   } finally {
-    if (request === findingRequest && project) {
-      findingsLoading = false;
-      renderAll();
-    }
+    if (request === findingRequest) findingsLoading = false;
   }
+}
+
+async function refreshFindings() {
+  if (drawerState?.mode === "findings") renderDrawer();
+  const updated = await fetchFindingsData();
+  if (updated && project) renderAll();
 }
 
 async function refresh(silent = false) {
@@ -1073,13 +1136,14 @@ async function refresh(silent = false) {
   if (silent && (document.activeElement?.closest("form") || $("manage-dialog").open)) return;
   loading = true;
   try {
-    project = await api("/api/v1/atlas" + (selectedProject ? `?project_id=${encodeURIComponent(selectedProject)}` : ""));
+    const atlasUrl = "/api/v1/atlas" + (selectedProject ? `?project_id=${encodeURIComponent(selectedProject)}` : "");
+    const [atlas] = await Promise.all([api(atlasUrl), fetchFindingsData()]);
+    project = atlas;
     $("workspace").hidden = false;
     $("login-screen").hidden = true;
     $("connection").textContent = "已连接";
     $("connection-dot").className = "dot online";
     renderAll();
-    await refreshFindings();
   } catch (error) {
     $("connection").textContent = "未连接";
     $("connection-dot").className = "dot offline";
@@ -1136,30 +1200,51 @@ wrap.addEventListener("pointermove", (e) => {
     if (!drag.moved && Math.hypot(dx, dy) > 4) {
       drag.moved = true;
       wrap.classList.add("dragging");
-      tip.hidden = true;
+      if (hoveredNodeId) {
+        hoveredNodeId = null;
+        tip.hidden = true;
+      }
     }
     if (drag.moved) {
       movedByUser = true;
       tx = drag.tx + dx;
       ty = drag.ty + dy;
-      applyTransform();
+      scheduleTransform();
       return;
     }
   }
   const nodeEl = e.target instanceof Element ? e.target.closest(".node") : null;
-  const node = nodeEl ? currentGraph.placed.find((n) => n.id === nodeEl.dataset.nodeId) : null;
-  if (!node) {
-    tip.hidden = true;
+  const nodeId = nodeEl?.dataset.nodeId ?? null;
+  if (!nodeId) {
+    if (hoveredNodeId) {
+      hoveredNodeId = null;
+      tip.hidden = true;
+    }
     return;
   }
-  tip.replaceChildren(
-    el("strong", "", node.label),
-    el("div", "tip-sub", `${node.headerLeft} · ${statusLabels[node.headerRight] ?? node.headerRight}`),
-    el("div", "tip-sub", node.footer),
-  );
-  tip.hidden = false;
-  tip.style.left = `${Math.max(12, Math.min(innerWidth - 330, e.clientX + 14))}px`;
-  tip.style.top = `${Math.max(12, Math.min(innerHeight - 120, e.clientY + 14))}px`;
+  if (nodeId !== hoveredNodeId) {
+    const node = nodeById.get(nodeId);
+    if (!node) {
+      hoveredNodeId = null;
+      tip.hidden = true;
+      return;
+    }
+    hoveredNodeId = nodeId;
+    tip.replaceChildren(
+      el("strong", "", node.label),
+      el("div", "tip-sub", `${node.headerLeft} · ${statusLabels[node.headerRight] ?? node.headerRight}`),
+      el("div", "tip-sub", node.footer),
+    );
+    tip.hidden = false;
+  }
+  tipX = Math.max(12, Math.min(innerWidth - 330, e.clientX + 14));
+  tipY = Math.max(12, Math.min(innerHeight - 120, e.clientY + 14));
+  if (!tipRaf) {
+    tipRaf = requestAnimationFrame(() => {
+      tipRaf = 0;
+      tip.style.transform = `translate3d(${tipX}px, ${tipY}px, 0)`;
+    });
+  }
 });
 
 function endDrag(e) {
@@ -1176,6 +1261,7 @@ function endDrag(e) {
 wrap.addEventListener("pointerup", endDrag);
 wrap.addEventListener("pointercancel", endDrag);
 wrap.addEventListener("pointerleave", () => {
+  hoveredNodeId = null;
   tip.hidden = true;
 });
 wrap.addEventListener(
@@ -1191,10 +1277,10 @@ wrap.addEventListener("dblclick", () => fitCanvas());
 wrap.addEventListener("keydown", (e) => {
   const step = e.shiftKey ? 140 : 60;
   switch (e.key) {
-    case "ArrowLeft": tx -= step; movedByUser = true; applyTransform(); break;
-    case "ArrowRight": tx += step; movedByUser = true; applyTransform(); break;
-    case "ArrowUp": ty -= step; movedByUser = true; applyTransform(); break;
-    case "ArrowDown": ty += step; movedByUser = true; applyTransform(); break;
+    case "ArrowLeft": tx -= step; movedByUser = true; scheduleTransform(); break;
+    case "ArrowRight": tx += step; movedByUser = true; scheduleTransform(); break;
+    case "ArrowUp": ty -= step; movedByUser = true; scheduleTransform(); break;
+    case "ArrowDown": ty += step; movedByUser = true; scheduleTransform(); break;
     case "+": case "=": zoomBy(1.2, wrap.clientWidth / 2, wrap.clientHeight / 2); break;
     case "-": case "_": zoomBy(1 / 1.2, wrap.clientWidth / 2, wrap.clientHeight / 2); break;
     case "0": fitCanvas(); break;
@@ -1270,6 +1356,8 @@ $("logout").addEventListener("click", async () => {
     project = null;
     selectedProject = "";
     drawerState = null;
+    lastGraphSignature = "";
+    hoveredNodeId = null;
     findingChange = "all";
     findingRequest++;
     findingData = null;

@@ -13,9 +13,14 @@ const LABEL_LINES = 3;
 const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
 const charWidth = (c) => (/^[MWmw@%]$/.test(c) ? 1.8 : /^[A-Z]$/.test(c) ? 1.35 : /^[\x20-\x7e]$/.test(c) ? 1.05 : 2);
 const textWidth = (s) => [...graphemes.segment(s)].reduce((sum, { segment }) => sum + charWidth(segment), 0);
+const wrapCache = new Map();
 
 export function wrapLines(text, chars = LABEL_CHARS, maxLines = LABEL_LINES) {
-  const words = String(text ?? '').replace(/\s+/g, ' ').trim().split(' ').filter(Boolean);
+  const raw = String(text ?? '');
+  const key = `${chars}:${maxLines}:${raw}`;
+  const cached = wrapCache.get(key);
+  if (cached) return cached;
+  const words = raw.replace(/\s+/g, ' ').trim().split(' ').filter(Boolean);
   const lines = [];
   let cur = '';
   for (const w of words) {
@@ -45,7 +50,10 @@ export function wrapLines(text, chars = LABEL_CHARS, maxLines = LABEL_LINES) {
     while (last.length && textWidth(last.join('') + '…') > chars) last.pop();
     lines[maxLines - 1] = last.join('') + '…';
   }
-  return lines.length ? lines : ['(未命名)'];
+  const result = lines.length ? lines : ['(未命名)'];
+  if (wrapCache.size > 500) wrapCache.clear();
+  wrapCache.set(key, result);
+  return result;
 }
 
 export function computeCollisions(changes) {
