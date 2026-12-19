@@ -67,7 +67,18 @@
 
       <div class="stage-layout">
         <section id="canvas-stage" class="canvas-stage" aria-label="多 Agent 协作画板">
-          <div id="status-bar" class="floating-status" hidden></div>
+          <div class="floating-bar">
+            <div id="status-bar" class="floating-status" hidden></div>
+            <div id="canvas-nav" class="canvas-nav" role="search" aria-label="画板检索与筛选" hidden>
+              <label class="sr-only" for="canvas-search">搜索工作或文件</label>
+              <input id="canvas-search" type="search" placeholder="定位工作/文件/成员…" autocomplete="off" />
+              <label class="sr-only" for="filter-member">按成员筛选</label>
+              <select id="filter-member"><option value="">全部成员</option></select>
+              <label class="sr-only" for="filter-module">按模块筛选</label>
+              <select id="filter-module"><option value="">全部模块</option></select>
+              <button id="clear-filters" type="button" class="icon-btn" hidden>重置</button>
+            </div>
+          </div>
 
           <div
             id="graph-wrap"

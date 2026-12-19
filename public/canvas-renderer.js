@@ -37,8 +37,20 @@ function drawRoundedRect(ctx, x, y, w, h, r) {
 
 function edgeStyle(e) {
   if (e.kind === "goal_work") return { stroke: "#cbd5e1", width: 1.5, dash: [5, 4], arrow: true };
-  if (e.kind === "depends_on") return { stroke: "#475467", width: 1.8, dash: [], arrow: true };
-  if (e.kind === "overlap") return { stroke: "#d99a00", width: 2.2, dash: [6, 4], arrow: false, pillFill: "#fff9e6", pillStroke: "#f6d36b" };
+  if (e.kind === "depends_on") return { stroke: "#475467", width: 2, dash: [], arrow: true };
+  if (e.kind === "overlap" || e.kind === "overlap_detail") {
+    if (e.deescalated) {
+      return { stroke: "#64748b", width: 1.4, dash: [4, 4], arrow: false, pillFill: "#f8fafc", pillStroke: "#cbd5e1" };
+    }
+    return {
+      stroke: "#d99a00",
+      width: e.kind === "overlap_detail" ? 2.4 : 2.1,
+      dash: [6, 4],
+      arrow: false,
+      pillFill: "#fff9e6",
+      pillStroke: "#f6d36b",
+    };
+  }
   if (e.kind === "negotiating") return { stroke: "#d99a00", width: 1.8, dash: [3, 3], arrow: false, pillFill: "#fff9e6", pillStroke: "#f6d36b" };
   if (e.kind === "pitfall_link") return { stroke: "#f04438", width: 1.6, dash: [4, 3], arrow: true, pillFill: "#fef3f2", pillStroke: "#fecdca" };
   if (e.kind === "feedback_use") {
@@ -103,7 +115,7 @@ export function hitTestNode(graph, tx, ty, zoom, screenX, screenY) {
 }
 
 export function renderCanvasFrame(canvas, state) {
-  const { graph, tx, ty, zoom, selectedId, hoveredId, statusLabels, viewW, viewH } = state;
+  const { graph, tx, ty, zoom, selectedId, hoveredId, highlightIds, statusLabels, viewW, viewH } = state;
   if (!canvas || viewW <= 0 || viewH <= 0) return;
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
   const targetW = Math.round(viewW * dpr);
@@ -182,38 +194,47 @@ export function renderCanvasFrame(canvas, state) {
 
   // 2. Nodes
   const nodeW = graph.nodeW;
+  const hasSearchHighlight = highlightIds && highlightIds.size > 0;
   for (const n of graph.placed) {
     if (n.x + nodeW < visLeft || n.x > visRight || n.y + n.height < visTop || n.y > visBottom) continue;
     const tone = TONES[n.tone] ?? TONES.goal;
     const selected = n.id === selectedId;
     const hovered = n.id === hoveredId;
+    const matched = hasSearchHighlight && highlightIds.has(n.id);
+    const dimmed = hasSearchHighlight && !matched && !selected;
 
-    // Selection halo ring (pure vector stroke, 0 filter cost!)
-    if (selected) {
+    if (dimmed) ctx.globalAlpha = 0.35;
+
+    // Selection or search-match halo ring (pure vector stroke, 0 filter cost!)
+    if (selected || matched) {
       drawRoundedRect(ctx, n.x - 3, n.y - 3, nodeW + 6, n.height + 6, 13);
-      ctx.strokeStyle = "rgba(22, 110, 85, 0.28)";
+      ctx.strokeStyle = selected ? "rgba(22, 110, 85, 0.34)" : "rgba(37, 99, 201, 0.32)";
       ctx.lineWidth = 3;
       ctx.stroke();
     }
 
-    drawRoundedRect(ctx, n.x, n.y, nodeW, n.height, 10);
+    drawRoundedRect(ctx, n.x, n.y, nodeW, n.height, n.kind === "hub" ? 16 : 10);
     ctx.fillStyle = tone.fill;
     ctx.fill();
-    ctx.strokeStyle = selected ? "#166e55" : tone.stroke;
-    ctx.lineWidth = selected ? 2.4 : hovered ? 2 : 1.5;
+    ctx.strokeStyle = selected ? "#166e55" : matched ? "#2563c9" : tone.stroke;
+    ctx.lineWidth = selected ? 2.4 : hovered || matched ? 2 : 1.5;
     if (n.dashed) ctx.setLineDash([6, 4]);
     ctx.stroke();
     ctx.setLineDash([]);
 
     // Text omitted at extreme zoom-out for crispness + speed
-    if (zoom < 0.28) continue;
+    if (zoom < 0.28) {
+      ctx.globalAlpha = 1;
+      continue;
+    }
 
     ctx.textBaseline = "alphabetic";
     // Header left
     ctx.textAlign = "left";
     ctx.font = `600 11px ${FONT_UI}`;
     ctx.fillStyle = tone.headLeft;
-    const hl = n.headerLeft.length > 20 ? `${n.headerLeft.slice(0, 19)}…` : n.headerLeft;
+    const rawHeaderLeft = n.kind === "hub" ? `◈ ${n.headerLeft}` : n.headerLeft;
+    const hl = rawHeaderLeft.length > 20 ? `${rawHeaderLeft.slice(0, 19)}…` : rawHeaderLeft;
     ctx.fillText(hl, n.x + 14, n.y + 21);
 
     // Header right (status)
@@ -243,6 +264,7 @@ export function renderCanvasFrame(canvas, state) {
     ctx.fillStyle = n.hasOverlap ? "#7a4d00" : "#667085";
     const footer = n.footer.length > 34 ? `${n.footer.slice(0, 33)}…` : n.footer;
     ctx.fillText(footer, n.x + 14, n.y + n.height - 10);
+    ctx.globalAlpha = 1;
   }
 
   ctx.restore();

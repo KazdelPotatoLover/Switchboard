@@ -1,6 +1,7 @@
 import {
   buildCollaborationGraph,
   computeCollisions,
+  extractModulePrefix,
   isNegativeFinding,
   layoutCollaborationGraph,
 } from "/graph.js";
@@ -49,6 +50,11 @@ const statusLabels = {
   failed: "已失败",
   retracted: "已撤回",
   superseded: "已被替代",
+  uncoordinated: "尚未协调",
+  waiting_reply: "等待回应",
+  coordinated: "已分工",
+  reused: "已复用",
+  hub: "热点文件",
 };
 
 const eventLabels = {
@@ -156,6 +162,11 @@ let tipX = 0;
 let tipY = 0;
 let cachedWrapW = 0;
 let cachedWrapH = 0;
+let canvasSearchQuery = "";
+let filterMember = "";
+let filterModule = "";
+let searchHighlightIds = new Set();
+let lastBuiltFileStats = [];
 
 function clampZ(z) {
   return Math.max(MIN_Z, Math.min(MAX_Z, z));
@@ -220,6 +231,12 @@ function clearSession() {
   drawerState = null;
   lastGraphSignature = "";
   hoveredNodeId = null;
+  canvasSearchQuery = "";
+  filterMember = "";
+  filterModule = "";
+  searchHighlightIds = new Set();
+  lastBuiltFileStats = [];
+  if ($("canvas-search")) $("canvas-search").value = "";
   findingChange = "all";
   findingFilter = "all";
   findingData = null;
@@ -260,6 +277,7 @@ function paintNow() {
     zoom,
     selectedId: drawerState?.mode === "node" ? drawerState.nodeId : null,
     hoveredId: hoveredNodeId,
+    highlightIds: searchHighlightIds,
     statusLabels,
     viewW: w,
     viewH: h,
@@ -288,9 +306,12 @@ function graphSignature(atlas, findings) {
   return JSON.stringify({
     p: atlas?.projects?.length ?? 0,
     sp: selectedProject,
+    fm: filterMember,
+    fmod: filterModule,
+    sel: drawerState?.mode === "node" ? drawerState.nodeId : "",
     g: (atlas?.goals ?? []).map((g) => `${g.id}:${g.version}:${g.progress}:${g.plan_state}`),
     c: (atlas?.changes ?? []).map((c) => `${c.id}:${c.version}:${c.status}:${c.claim?.member ?? ""}:${c.claim_state ?? ""}:${c.waiting_for_coordination ? 1 : 0}:${(c.likely_scope ?? []).join(",")}`),
-    r: (atlas?.collaboration?.relations ?? []).map((r) => `${r.id}:${r.status}`),
+    r: (atlas?.collaboration?.relations ?? []).map((r) => `${r.id}:${r.status}:${r.stale ? 1 : 0}`),
     blockers: (atlas?.changes ?? []).map((c) => c.blocked_reasons),
     u: (atlas?.collaboration?.feedback_uses ?? []).map((u) => `${u.id}:${u.outcome}`),
     d: (atlas?.decisions ?? []).map((d) => `${d.id}:${d.version}:${d.status}`),
@@ -347,6 +368,71 @@ function revealNode(node) {
   }
 }
 
+function updateSearchHighlights(jumpToFirst = false) {
+  const q = canvasSearchQuery.trim().toLowerCase();
+  searchHighlightIds = new Set();
+  if (q) {
+    for (const n of currentGraph.placed) {
+      const hay = [
+        n.label,
+        n.headerLeft,
+        n.footer,
+        ...(n.ref?.likely_scope ?? []),
+        n.ref?.file ?? "",
+      ]
+        .join(" ")
+        .toLowerCase();
+      if (hay.includes(q)) searchHighlightIds.add(n.id);
+    }
+    if (jumpToFirst && searchHighlightIds.size > 0) {
+      const firstId = [...searchHighlightIds][0];
+      const target = nodeById.get(firstId);
+      if (target) {
+        revealNode(target);
+        selectNode(target.id);
+      }
+    }
+  }
+  $("clear-filters").hidden = !canvasSearchQuery && !filterMember && !filterModule;
+  schedulePaint();
+}
+
+function renderCanvasNav() {
+  const nav = $("canvas-nav");
+  if (!project || !project.changes?.length) {
+    nav.hidden = true;
+    return;
+  }
+  nav.hidden = false;
+  const members = [...new Set(project.changes.flatMap((c) => [c.claim?.member, c.created_by]).filter(Boolean))].sort();
+  const modules = [...new Set(project.changes.flatMap((c) => (c.likely_scope ?? []).map(extractModulePrefix)))].sort();
+
+  const memSel = $("filter-member");
+  const prevMem = filterMember;
+  memSel.replaceChildren();
+  for (const [val, label] of [["", "全部成员"], ...members.map((m) => [m, m])]) {
+    const opt = document.createElement("option");
+    opt.value = val;
+    opt.textContent = label;
+    memSel.append(opt);
+  }
+  filterMember = members.includes(prevMem) ? prevMem : "";
+  memSel.value = filterMember;
+
+  const modSel = $("filter-module");
+  const prevMod = filterModule;
+  modSel.replaceChildren();
+  for (const [val, label] of [["", "全部模块"], ...modules.map((m) => [m, m])]) {
+    const opt = document.createElement("option");
+    opt.value = val;
+    opt.textContent = label;
+    modSel.append(opt);
+  }
+  filterModule = modules.includes(prevMod) ? prevMod : "";
+  modSel.value = filterModule;
+  $("clear-filters").hidden = !canvasSearchQuery && !filterMember && !filterModule;
+}
+
 function renderCanvas(force = false) {
   const sig = graphSignature(project, findingData?.findings ?? []);
   if (!force && sig === lastGraphSignature) {
@@ -354,9 +440,15 @@ function renderCanvas(force = false) {
     return;
   }
   lastGraphSignature = sig;
-  const built = buildCollaborationGraph(project, findingData?.findings ?? []);
+  const built = buildCollaborationGraph(project, findingData?.findings ?? [], {
+    filterMember,
+    filterModule,
+    selectedNodeId: drawerState?.mode === "node" ? drawerState.nodeId : null,
+  });
+  lastBuiltFileStats = built.fileStats ?? [];
   currentGraph = layoutCollaborationGraph(built);
   nodeById = new Map(currentGraph.placed.map((n) => [n.id, n]));
+  updateSearchHighlights(false);
 
   // Keep lightweight sr-only keyboard buttons synced for accessibility
   const a11y = $("canvas-a11y");
@@ -429,16 +521,34 @@ function renderStatusBar() {
   }
   bar.hidden = false;
   const collisions = computeCollisions(project.changes);
+  const uncoordFiles = lastBuiltFileStats.filter((s) => s.coordState === "uncoordinated" || s.coordState === "waiting_reply");
+  const coordFiles = lastBuiltFileStats.filter((s) => s.coordState === "coordinated" || s.coordState === "reused");
   const negCount = (findingData?.findings ?? []).filter(isNegativeFinding).length;
   const negotiating = project.summary.negotiating_decisions ?? 0;
 
   bar.append(el("span", "status-chip", `进行中 ${project.summary.active_changes} · 完成 ${project.summary.completed_changes}`));
-  if (collisions.length) {
-    const chip = el("button", "status-chip warn", `⚠ ${collisions.length} 处范围重叠：${collisions[0].file}`);
+  if (uncoordFiles.length) {
+    const first = uncoordFiles[0];
+    const chip = el("button", "status-chip warn", `⚠ ${uncoordFiles.length} 处范围重叠（待协调）：${first.file}`);
     chip.type = "button";
     chip.addEventListener("click", () => {
-      const firstChange = collisions[0]?.changes?.[0];
-      if (firstChange) selectNode(`work:${firstChange.id}`);
+      const targetId = nodeById.has(`hub:${first.file}`) ? `hub:${first.file}` : `work:${first.changes[0]?.id}`;
+      if (nodeById.has(targetId)) {
+        revealNode(nodeById.get(targetId));
+        selectNode(targetId);
+      }
+    });
+    bar.append(chip);
+  } else if (coordFiles.length || collisions.length) {
+    const first = coordFiles[0] ?? collisions[0];
+    const chip = el("button", "status-chip ok", `✓ ${coordFiles.length || collisions.length} 处范围重叠（已分工）：${first.file}`);
+    chip.type = "button";
+    chip.addEventListener("click", () => {
+      const targetId = nodeById.has(`hub:${first.file}`) ? `hub:${first.file}` : `work:${first.changes[0]?.id}`;
+      if (nodeById.has(targetId)) {
+        revealNode(nodeById.get(targetId));
+        selectNode(targetId);
+      }
     });
     bar.append(chip);
   }
@@ -497,7 +607,7 @@ function renderTopbar() {
 function selectNode(nodeId) {
   drawerState = { mode: "node", nodeId };
   renderTopbar();
-  schedulePaint();
+  renderCanvas();
   renderDrawer();
 }
 
@@ -513,9 +623,11 @@ function openDrawer(next) {
 }
 
 function closeDrawer() {
+  const wasNode = drawerState?.mode === "node";
   drawerState = null;
   renderTopbar();
-  schedulePaint();
+  if (wasNode) renderCanvas();
+  else schedulePaint();
   $("drawer").hidden = true;
   document.querySelector(".stage-layout")?.classList.remove("drawer-open");
 }
@@ -886,6 +998,42 @@ function renderDrawer() {
     return;
   }
 
+  if (node.kind === "hub") {
+    const stat = node.ref;
+    $("drawer-title").textContent = `热点文件 · ${stat.file}`;
+    const sec = el("section", "drawer-section");
+    const badges = el("div", "badge-row");
+    badges.append(el("span", `badge ${stat.coordState === "coordinated" || stat.coordState === "reused" ? "ok" : "warn"}`, statusLabels[stat.coordState] ?? stat.coordState));
+    badges.append(el("span", "badge", `${stat.changes.length} 项活跃工作`));
+    sec.append(badges);
+    sec.append(el("div", "scope-box", stat.file));
+    sec.append(
+      el(
+        "p",
+        "small muted",
+        `待协调 ${stat.uncoordinatedCount} · 等待回应 ${stat.waitingCount} · 已分工 ${stat.coordinatedCount} · 已复用 ${stat.reusedCount}`,
+      ),
+    );
+    sec.append(el("h3", "", "涉及工作（点击定位）"));
+    for (const work of stat.changes) {
+      const item = el("div", "relation-item");
+      const rRow = el("div", "badge-row");
+      const jumpBtn = el("button", "link-btn", work.title);
+      jumpBtn.type = "button";
+      jumpBtn.addEventListener("click", () => {
+        const wNode = nodeById.get(`work:${work.id}`);
+        if (wNode) revealNode(wNode);
+        selectNode(`work:${work.id}`);
+      });
+      rRow.append(jumpBtn, el("span", `badge ${work.status}`, statusLabels[work.status] ?? work.status));
+      item.append(rRow);
+      item.append(el("p", "small muted", `${work.claim?.member ?? work.created_by} · ${work.id.slice(0, 8)}`));
+      sec.append(item);
+    }
+    body.append(sec);
+    return;
+  }
+
   if (node.kind === "pitfall") {
     $("drawer-title").textContent = "否定与踩坑详情";
     body.append(buildFindingCard(node.ref, true));
@@ -938,19 +1086,72 @@ function renderDrawer() {
   });
   if (rels.length) {
     const relSec = el("section", "drawer-section");
-    relSec.append(el("h3", "", "工作关系"));
+    relSec.append(el("h3", "", "工作关系与追溯"));
     for (const r of rels) {
       const peerId = r.from_change_id === c.id ? r.to_change_id : r.from_change_id;
       const item = el("div", "relation-item");
       const rRow = el("div", "badge-row");
       rRow.append(el("strong", "small", relationLabels[r.relation] ?? r.relation));
       rRow.append(el("span", `badge ${r.status}`, relationStatusLabels[r.status] ?? r.status));
+      if (r.stale) {
+        rRow.append(el("span", "badge warn", `已过时 (${(r.stale_reasons ?? []).join(",") || "stale"})`));
+      }
       item.append(rRow);
-      item.append(el("p", "small", `关联：${workLabel(peerId)}`));
+      const peerRow = el("p", "small");
+      peerRow.append(document.createTextNode("关联："));
+      const peerBtn = el("button", "link-btn", workLabel(peerId));
+      peerBtn.type = "button";
+      peerBtn.addEventListener("click", () => {
+        const pNode = nodeById.get(`work:${peerId}`);
+        if (pNode) revealNode(pNode);
+        selectNode(`work:${peerId}`);
+      });
+      peerRow.append(peerBtn);
+      item.append(peerRow);
       item.append(el("p", "small muted", `${r.rationale}（${r.member} · Agent 上报）`));
+      if (r.evidence?.length) {
+        item.append(
+          el(
+            "div",
+            "scope-box",
+            r.evidence.map((e) => [e.description, e.command, e.result, e.head_sha?.slice(0, 10)].filter(Boolean).join(" · ")).join(" | "),
+          ),
+        );
+      }
+      if (r.supersedes_id || r.superseded_by) {
+        item.append(
+          el(
+            "p",
+            "small muted",
+            [
+              r.supersedes_id ? `替代旧记录：${r.supersedes_id.slice(0, 8)}` : "",
+              r.superseded_by ? `已被新记录替代：${r.superseded_by.slice(0, 8)}` : "",
+            ]
+              .filter(Boolean)
+              .join(" · "),
+          ),
+        );
+      }
       relSec.append(item);
     }
     body.append(relSec);
+  }
+
+  // Adopted / evaluated historical findings by this work
+  const workUses = (project.collaboration?.feedback_uses ?? []).filter((u) => u.change_id === c.id);
+  if (workUses.length) {
+    const useSec = el("section", "drawer-section");
+    useSec.append(el("h3", "", `反馈采用记录 (${workUses.length})`));
+    for (const u of workUses) {
+      const item = el("div", "relation-item");
+      const uRow = el("div", "badge-row");
+      uRow.append(el("span", `badge ${u.outcome === "adopted" ? "ok" : u.outcome === "refuted" ? "warn" : ""}`, outcomeLabels[u.outcome] ?? u.outcome));
+      uRow.append(el("span", "small muted", `${u.member} · Finding ${u.finding_id.slice(0, 8)}`));
+      item.append(uRow);
+      item.append(el("p", "small", u.rationale));
+      useSec.append(item);
+    }
+    body.append(useSec);
   }
 
   // Verification evidence
@@ -1006,8 +1207,9 @@ function renderDrawer() {
 
 function renderAll() {
   renderTopbar();
-  renderStatusBar();
+  renderCanvasNav();
   renderCanvas();
+  renderStatusBar();
   renderDrawer();
 }
 
@@ -1038,6 +1240,11 @@ async function selectProject(id) {
   findingRequest++;
   findingChange = "all";
   findingFilter = "all";
+  canvasSearchQuery = "";
+  filterMember = "";
+  filterModule = "";
+  searchHighlightIds = new Set();
+  if ($("canvas-search")) $("canvas-search").value = "";
   changeFindings = null;
   fittedOnce = false;
   movedByUser = false;
@@ -1273,6 +1480,39 @@ $("edit-project").addEventListener("click", () =>
   openProjectDialog(project.projects.find((p) => p.id === selectedProject)),
 );
 $("close-manage").addEventListener("click", () => $("manage-dialog").close());
+$("canvas-search").addEventListener("input", (e) => {
+  canvasSearchQuery = e.target.value;
+  updateSearchHighlights(false);
+});
+$("canvas-search").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") {
+    e.preventDefault();
+    updateSearchHighlights(true);
+  }
+});
+$("filter-member").addEventListener("change", (e) => {
+  filterMember = e.target.value;
+  movedByUser = false;
+  renderCanvas(true);
+  renderStatusBar();
+});
+$("filter-module").addEventListener("change", (e) => {
+  filterModule = e.target.value;
+  movedByUser = false;
+  renderCanvas(true);
+  renderStatusBar();
+});
+$("clear-filters").addEventListener("click", () => {
+  canvasSearchQuery = "";
+  filterMember = "";
+  filterModule = "";
+  $("canvas-search").value = "";
+  $("filter-member").value = "";
+  $("filter-module").value = "";
+  movedByUser = false;
+  renderCanvas(true);
+  renderStatusBar();
+});
 document.querySelectorAll("[data-drawer]").forEach((btn) =>
   btn.addEventListener("click", () => openDrawer({ mode: btn.dataset.drawer })),
 );

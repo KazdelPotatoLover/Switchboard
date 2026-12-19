@@ -2,28 +2,85 @@ export const NODE_W: number;
 export const NODE_BASE_H: number;
 export const TITLE_LINE_HEIGHT: number;
 export function wrapLines(text: string, chars?: number, maxLines?: number): string[];
+export function extractModulePrefix(path: string): string;
 export function computeCollisions(changes: { id: string; status: string; likely_scope?: string[] }[]): { file: string; changes: unknown[] }[];
 export function isNegativeFinding(f: { kind: string; feedback?: unknown }): boolean;
-export interface PlacedNode {
+export function classifyOverlapCoordination(
+  aId: string,
+  bId: string,
+  freshRelations: { from_change_id: string; to_change_id: string; relation: string; status?: string }[],
+  openDecisionPairs: Set<string>,
+): 'uncoordinated' | 'waiting_reply' | 'coordinated' | 'reused';
+
+export interface GraphNode {
   id: string;
   entityId: string;
-  kind: 'goal' | 'work' | 'pitfall';
+  kind: 'goal' | 'work' | 'hub' | 'pitfall';
+  tone: string;
+  dashed: boolean;
+  hasOverlap?: boolean;
+  hasCoordinatedOverlap?: boolean;
+  headerLeft: string;
+  headerRight: string;
+  label: string;
+  footer: string;
+  lines: string[];
+  ref: unknown;
+}
+
+export interface PlacedNode extends GraphNode {
   col: number;
   x: number;
   y: number;
   height: number;
-  label: string;
 }
-export interface PlacedEdge {
+
+export interface GraphEdge {
   id: string;
   from: string;
   to: string;
   kind: string;
   label: string;
+  aggregated?: boolean;
+  coordState?: 'uncoordinated' | 'waiting_reply' | 'coordinated' | 'reused';
+  deescalated?: boolean;
+  files?: string[];
+  status?: string;
+}
+
+export interface PlacedEdge extends GraphEdge {
+  x1: number;
+  y1: number;
+  c1x: number;
+  c1y: number;
+  c2x: number;
+  c2y: number;
+  x2: number;
+  y2: number;
+  labelX: number;
+  labelY: number;
   path: string;
 }
-export function buildCollaborationGraph(atlas: unknown, findings?: unknown[]): { nodes: unknown[]; edges: unknown[]; collisions: unknown[] };
-export function layoutCollaborationGraph(graph: { nodes: unknown[]; edges: unknown[] }): {
+
+export interface BuildGraphOptions {
+  filterMember?: string;
+  filterModule?: string;
+  selectedNodeId?: string | null;
+}
+
+export function buildCollaborationGraph(
+  atlas: unknown,
+  findings?: unknown[],
+  options?: BuildGraphOptions,
+): {
+  nodes: GraphNode[];
+  edges: GraphEdge[];
+  collisions: { file: string; changes: unknown[] }[];
+  fileStats: unknown[];
+  changeById: Map<string, unknown>;
+};
+
+export function layoutCollaborationGraph(graph: { nodes: GraphNode[]; edges: GraphEdge[] }): {
   placed: PlacedNode[];
   edges: PlacedEdge[];
   width: number;

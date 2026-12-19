@@ -1,6 +1,7 @@
 // Pure layout engine for the Preflight multi-agent collaboration canvas.
-// Inspired by feysh-bb's layered DAG layout: deterministic columns left-to-right,
-// CJK-aware line wrapping, smooth Bézier edges, zero DOM dependencies.
+// Deterministic left-to-right layered DAG layout, hotspot file hub aggregation
+// (linear O(N) edges instead of O(N^2)), alert grading aligned with B1 relations,
+// bounded edge/label geometry, CJK-aware line wrapping, zero DOM dependencies.
 
 export const NODE_W = 280;
 export const NODE_BASE_H = 88;
@@ -9,6 +10,7 @@ export const X_GAP = 128;
 export const Y_GAP = 42;
 const LABEL_CHARS = 32;
 const LABEL_LINES = 3;
+const HUB_THRESHOLD = 3;
 
 const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
 const charWidth = (c) => (/^[MWmw@%]$/.test(c) ? 1.8 : /^[A-Z]$/.test(c) ? 1.35 : /^[\x20-\x7e]$/.test(c) ? 1.05 : 2);
@@ -56,6 +58,12 @@ export function wrapLines(text, chars = LABEL_CHARS, maxLines = LABEL_LINES) {
   return result;
 }
 
+export function extractModulePrefix(path) {
+  const normalized = String(path ?? '').replace(/\\/g, '/').replace(/^\.\//, '');
+  const idx = normalized.lastIndexOf('/');
+  return idx > 0 ? normalized.slice(0, idx) : '(root)';
+}
+
 export function computeCollisions(changes) {
   const active = (changes ?? []).filter((c) => !['completed', 'abandoned'].includes(c.status));
   const byFile = new Map();
@@ -77,22 +85,164 @@ export function isNegativeFinding(f) {
   return f.kind === 'user_feedback' || f.kind === 'failed_attempt' || Boolean(f.feedback);
 }
 
-function shortScope(scope, overlapSet) {
+function pairKeyOf(a, b) {
+  return a < b ? `${a}|${b}` : `${b}|${a}`;
+}
+
+export function classifyOverlapCoordination(aId, bId, freshRelations, openDecisionPairs) {
+  const key = pairKeyOf(aId, bId);
+  const rels = freshRelations.filter((r) => pairKeyOf(r.from_change_id, r.to_change_id) === key);
+  if (rels.some((r) => r.relation === 'reuses')) return 'reused';
+  if (
+    rels.some(
+      (r) =>
+        (r.relation === 'collaborates' && r.status === 'confirmed') ||
+        r.relation === 'intentional_parallel' ||
+        r.relation === 'related_but_distinct' ||
+        r.relation === 'not_related',
+    )
+  ) {
+    return 'coordinated';
+  }
+  if (
+    rels.some((r) => (r.relation === 'collaborates' || r.relation === 'same_work') && r.status === 'proposed') ||
+    openDecisionPairs.has(key)
+  ) {
+    return 'waiting_reply';
+  }
+  return 'uncoordinated';
+}
+
+const COORD_STATE_META = {
+  uncoordinated: { icon: '⚠', label: '尚未协调', deescalated: false },
+  waiting_reply: { icon: '⏳', label: '等待回应', deescalated: false },
+  coordinated: { icon: '✓', label: '已分工', deescalated: true },
+  reused: { icon: '↺', label: '已复用', deescalated: true },
+};
+
+function shortScope(scope, uncoordOverlapSet, coordOverlapSet) {
   if (!scope?.length) return '未声明文件范围';
   const first = scope[0].split('/').slice(-2).join('/');
   const suffix = scope.length > 1 ? ` +${scope.length - 1}` : '';
-  const hit = scope.some((p) => overlapSet.has(p));
-  return `${hit ? '⚠ ' : ''}${first}${suffix}`;
+  const hitUncoord = scope.some((p) => uncoordOverlapSet.has(p));
+  const hitCoord = !hitUncoord && scope.some((p) => coordOverlapSet.has(p));
+  return `${hitUncoord ? '⚠ ' : hitCoord ? '✓ ' : ''}${first}${suffix}`;
 }
 
-export function buildCollaborationGraph(atlas, findings = []) {
-  const goals = atlas?.goals ?? [];
-  const changes = atlas?.changes ?? [];
-  const relations = atlas?.collaboration?.relations ?? [];
+function shortFileName(file) {
+  const parts = String(file).split('/');
+  return parts.length > 2 ? parts.slice(-2).join('/') : file;
+}
+
+export function buildCollaborationGraph(atlas, findings = [], options = {}) {
+  const allGoals = atlas?.goals ?? [];
+  const allChanges = atlas?.changes ?? [];
+  const allRelations = atlas?.collaboration?.relations ?? [];
   const feedbackUses = atlas?.collaboration?.feedback_uses ?? [];
   const decisions = atlas?.decisions ?? [];
+
+  const filterMember = options?.filterMember || '';
+  const filterModule = options?.filterModule || '';
+  const selectedNodeId = options?.selectedNodeId || null;
+
+  // Optional member/module filtering: keep matching works plus their direct dependency neighbors.
+  let changes = allChanges;
+  if (filterMember || filterModule) {
+    const directMatch = new Set();
+    for (const c of allChanges) {
+      const owner = c.claim?.member ?? c.created_by;
+      const memberOk = !filterMember || owner === filterMember || c.created_by === filterMember;
+      const moduleOk =
+        !filterModule || (c.likely_scope ?? []).some((p) => extractModulePrefix(p) === filterModule);
+      if (memberOk && moduleOk) directMatch.add(c.id);
+    }
+    const keep = new Set(directMatch);
+    for (const c of allChanges) {
+      if (directMatch.has(c.id)) {
+        for (const d of c.dependencies ?? []) keep.add(d.change_id);
+      } else if ((c.dependencies ?? []).some((d) => directMatch.has(d.change_id))) {
+        keep.add(c.id);
+      }
+    }
+    changes = allChanges.filter((c) => keep.has(c.id));
+  }
+
+  const visibleGoalIds = new Set(changes.map((c) => c.goal_id));
+  const goals = filterMember || filterModule ? allGoals.filter((g) => visibleGoalIds.has(g.id)) : allGoals;
+  const freshRelations = allRelations.filter((r) => !r.stale);
+
+  const openDecisionPairs = new Set();
+  for (const d of decisions) {
+    if (!['negotiating', 'deferred'].includes(d.status)) continue;
+    const req = d.required_change_ids ?? d.affected_change_ids ?? [];
+    for (let i = 0; i < req.length; i++) {
+      for (let j = i + 1; j < req.length; j++) {
+        openDecisionPairs.add(pairKeyOf(req[i], req[j]));
+      }
+    }
+  }
+
   const collisions = computeCollisions(changes);
-  const overlapFiles = new Set(collisions.map((o) => o.file));
+
+  // Classify every overlapping pair and file so coordinated overlaps downgrade loud alerts
+  // while preserving the objective overlap fact.
+  const pairFiles = new Map();
+  const fileStats = new Map();
+  const workHasUncoordOverlap = new Set();
+  const workHasAnyOverlap = new Set();
+  const uncoordOverlapFiles = new Set();
+  const coordOverlapFiles = new Set();
+
+  for (const { file, changes: list } of collisions) {
+    let uncoordinatedCount = 0;
+    let waitingCount = 0;
+    let coordinatedCount = 0;
+    let reusedCount = 0;
+    for (let i = 0; i < list.length; i++) {
+      workHasAnyOverlap.add(list[i].id);
+      for (let j = i + 1; j < list.length; j++) {
+        const aId = list[i].id;
+        const bId = list[j].id;
+        const state = classifyOverlapCoordination(aId, bId, freshRelations, openDecisionPairs);
+        if (state === 'uncoordinated') {
+          uncoordinatedCount++;
+          workHasUncoordOverlap.add(aId);
+          workHasUncoordOverlap.add(bId);
+        } else if (state === 'waiting_reply') {
+          waitingCount++;
+          workHasUncoordOverlap.add(aId);
+          workHasUncoordOverlap.add(bId);
+        } else if (state === 'reused') {
+          reusedCount++;
+        } else {
+          coordinatedCount++;
+        }
+        const pk = pairKeyOf(aId, bId);
+        const arr = pairFiles.get(pk) ?? [];
+        arr.push(file);
+        pairFiles.set(pk, arr);
+      }
+    }
+    const worstState =
+      uncoordinatedCount > 0
+        ? 'uncoordinated'
+        : waitingCount > 0
+          ? 'waiting_reply'
+          : reusedCount > 0 && coordinatedCount === 0
+            ? 'reused'
+            : 'coordinated';
+    if (worstState === 'uncoordinated' || worstState === 'waiting_reply') uncoordOverlapFiles.add(file);
+    else coordOverlapFiles.add(file);
+    fileStats.set(file, {
+      file,
+      changes: list,
+      uncoordinatedCount,
+      waitingCount,
+      coordinatedCount,
+      reusedCount,
+      coordState: worstState,
+    });
+  }
 
   const nodes = new Map();
   const edges = [];
@@ -106,9 +256,7 @@ export function buildCollaborationGraph(atlas, findings = []) {
     edges.push({ id: key, from, to, kind, label, ...meta });
   };
 
-  // 1. Goal nodes: only show a separate Goal node when it fans out (>=2 works),
-  // has 0 works yet, or has a distinct title from its single work. Single-work
-  // conversation goals stay collapsed into their Work node to keep the canvas crisp.
+  // 1. Goal nodes
   const worksByGoal = new Map();
   for (const c of changes) {
     const list = worksByGoal.get(c.goal_id) ?? [];
@@ -151,13 +299,14 @@ export function buildCollaborationGraph(atlas, findings = []) {
     const id = `work:${c.id}`;
     const waiting = Boolean(c.waiting_for_coordination ?? c.waiting_for_decision);
     const blocked = Boolean(c.blocked_reasons?.length) && !['completed', 'abandoned'].includes(c.status);
-    const hasOverlap = (c.likely_scope ?? []).some((p) => overlapFiles.has(p)) && !['completed', 'abandoned'].includes(c.status);
+    const hasUncoordOverlap = workHasUncoordOverlap.has(c.id) && !['completed', 'abandoned'].includes(c.status);
+    const hasAnyOverlap = workHasAnyOverlap.has(c.id) && !['completed', 'abandoned'].includes(c.status);
     const tone =
       c.status === 'completed'
         ? 'ok'
         : c.status === 'abandoned'
           ? 'muted'
-          : waiting || blocked || hasOverlap
+          : waiting || blocked || hasUncoordOverlap
             ? 'warn'
             : c.status === 'verifying'
               ? 'violet'
@@ -177,17 +326,18 @@ export function buildCollaborationGraph(atlas, findings = []) {
       kind: 'work',
       tone,
       dashed: c.status === 'abandoned',
-      hasOverlap,
+      hasOverlap: hasUncoordOverlap,
+      hasCoordinatedOverlap: hasAnyOverlap && !hasUncoordOverlap,
       headerLeft: claimHint,
       headerRight: waiting ? 'waiting' : blocked ? 'blocked' : c.status,
       label: c.title,
-      footer: shortScope(c.likely_scope, overlapFiles),
+      footer: shortScope(c.likely_scope, uncoordOverlapFiles, coordOverlapFiles),
       lines: wrapLines(c.title),
       ref: c,
     });
   }
 
-  // Connect Goal -> root works (works with no dependencies inside current change set)
+  // Connect Goal -> root works & real dependencies (always visible)
   for (const c of changes) {
     const deps = (c.dependencies ?? []).map((d) => d.change_id).filter((id) => changeSet.has(id) && id !== c.id);
     for (const depId of deps) {
@@ -198,25 +348,24 @@ export function buildCollaborationGraph(atlas, findings = []) {
     }
   }
 
-  // 3. Explicit peer relations (deduplicate symmetric confirmed/proposed pairs cleanly)
+  // 3. Explicit fresh peer relations
   const symmetricSeen = new Set();
-  for (const r of relations) {
+  for (const r of freshRelations) {
     if (!changeSet.has(r.from_change_id) || !changeSet.has(r.to_change_id)) continue;
-    // Dependencies above are current. Relation history also contains removed edges.
     if (r.relation === 'depends_on') continue;
     if (r.relation === 'not_related') continue;
     const pairKey =
       r.relation === 'collaborates' || r.relation === 'same_work'
-        ? `${r.relation}:${[r.from_change_id, r.to_change_id].sort().join('|')}`
+        ? `${r.relation}:${pairKeyOf(r.from_change_id, r.to_change_id)}`
         : `${r.relation}:${r.from_change_id}->${r.to_change_id}`;
     if (symmetricSeen.has(pairKey)) continue;
     symmetricSeen.add(pairKey);
     const labelMap = {
-      collaborates: r.status === 'confirmed' ? '协作分工' : '拟协作',
-      same_work: r.status === 'confirmed' ? '同一工作' : '疑似重复',
-      reuses: '复用结果',
-      intentional_parallel: '并行分工',
-      related_but_distinct: '相关已区分',
+      collaborates: r.status === 'confirmed' ? '✓ 已分工' : '⏳ 等待回应',
+      same_work: r.status === 'confirmed' ? '⚠ 同一工作' : '⏳ 疑似重复',
+      reuses: '↺ 已复用',
+      intentional_parallel: '✓ 并行分工',
+      related_but_distinct: '✓ 已区分',
     };
     addEdge(`work:${r.from_change_id}`, `work:${r.to_change_id}`, `rel_${r.relation}`, labelMap[r.relation] ?? r.relation, {
       status: r.status,
@@ -224,23 +373,117 @@ export function buildCollaborationGraph(atlas, findings = []) {
     });
   }
 
-  // 4. Auto-detected file scope overlaps between active works
-  const overlapPairFiles = new Map();
+  // 4. Auto-detected file scope overlaps:
+  //    - Hotspot files (>= HUB_THRESHOLD works): aggregate via a file hub node -> O(N) edges!
+  //    - 2-work files: direct overlap edge with graded alert semantics.
+  //    - When a work node connected to a hub is selected, expand direct peer edges for ONLY that work.
+  const hubbedFiles = new Set();
   for (const { file, changes: list } of collisions) {
+    if (list.length < HUB_THRESHOLD) continue;
+    hubbedFiles.add(file);
+    const stat = fileStats.get(file);
+    const meta = COORD_STATE_META[stat.coordState] ?? COORD_STATE_META.uncoordinated;
+    const hubId = `hub:${file}`;
+    const shortName = shortFileName(file);
+    const footerText =
+      stat.uncoordinatedCount > 0 || stat.waitingCount > 0
+        ? `${list.length} 项工作 · ${stat.uncoordinatedCount + stat.waitingCount} 处待协调`
+        : `${list.length} 项工作 · ${meta.label}`;
+    nodes.set(hubId, {
+      id: hubId,
+      entityId: file,
+      kind: 'hub',
+      tone: meta.deescalated ? 'muted' : 'warn',
+      dashed: meta.deescalated,
+      hasOverlap: !meta.deescalated,
+      headerLeft: '共享热点文件',
+      headerRight: stat.coordState,
+      label: shortName,
+      footer: footerText,
+      lines: wrapLines(shortName),
+      ref: stat,
+    });
+
+    for (const c of list) {
+      // Determine this work's worst coordination state with peers on this hotspot file
+      let workState = 'coordinated';
+      let sawReused = false;
+      for (const other of list) {
+        if (other.id === c.id) continue;
+        const s = classifyOverlapCoordination(c.id, other.id, freshRelations, openDecisionPairs);
+        if (s === 'uncoordinated') {
+          workState = 'uncoordinated';
+          break;
+        }
+        if (s === 'waiting_reply') workState = 'waiting_reply';
+        if (s === 'reused') sawReused = true;
+      }
+      if (workState === 'coordinated' && sawReused && list.length === 2) workState = 'reused';
+      const wMeta = COORD_STATE_META[workState] ?? COORD_STATE_META.uncoordinated;
+      addEdge(`work:${c.id}`, hubId, 'overlap', `${wMeta.icon} ${wMeta.label}`, {
+        files: [file],
+        aggregated: true,
+        coordState: workState,
+        deescalated: wMeta.deescalated,
+      });
+    }
+  }
+
+  // Pairwise overlap edges for non-hubbed files (<= 2 works)
+  const directPairFiles = new Map();
+  for (const { file, changes: list } of collisions) {
+    if (hubbedFiles.has(file)) continue;
     for (let i = 0; i < list.length; i++) {
       for (let j = i + 1; j < list.length; j++) {
-        const pair = [list[i].id, list[j].id].sort().join('|');
-        const arr = overlapPairFiles.get(pair) ?? [];
+        const pk = pairKeyOf(list[i].id, list[j].id);
+        const arr = directPairFiles.get(pk) ?? [];
         arr.push(file);
-        overlapPairFiles.set(pair, arr);
+        directPairFiles.set(pk, arr);
       }
     }
   }
-  for (const [pair, files] of overlapPairFiles) {
-    const [a, b] = pair.split('|');
+  for (const [pk, files] of directPairFiles) {
+    const [a, b] = pk.split('|');
+    const state = classifyOverlapCoordination(a, b, freshRelations, openDecisionPairs);
+    const meta = COORD_STATE_META[state] ?? COORD_STATE_META.uncoordinated;
     const short = files[0].split('/').pop();
-    const label = files.length > 1 ? `范围重叠: ${short} +${files.length - 1}` : `范围重叠: ${short}`;
-    addEdge(`work:${a}`, `work:${b}`, 'overlap', label, { files });
+    const fileLabel = files.length > 1 ? `${short} +${files.length - 1}` : short;
+    addEdge(`work:${a}`, `work:${b}`, 'overlap', `${meta.icon} ${meta.label} · ${fileLabel}`, {
+      files,
+      aggregated: false,
+      coordState: state,
+      deescalated: meta.deescalated,
+    });
+  }
+
+  // Expand direct overlap links for a selected work node (at most N-1 edges, bounded)
+  if (selectedNodeId && selectedNodeId.startsWith('work:')) {
+    const selChangeId = selectedNodeId.slice(5);
+    if (changeSet.has(selChangeId)) {
+      const peerExpanded = new Map();
+      for (const { file, changes: list } of collisions) {
+        if (!hubbedFiles.has(file)) continue;
+        if (!list.some((c) => c.id === selChangeId)) continue;
+        for (const peer of list) {
+          if (peer.id === selChangeId) continue;
+          const arr = peerExpanded.get(peer.id) ?? [];
+          arr.push(file);
+          peerExpanded.set(peer.id, arr);
+        }
+      }
+      let expandedCount = 0;
+      for (const [peerId, files] of peerExpanded) {
+        if (expandedCount >= 12) break;
+        const state = classifyOverlapCoordination(selChangeId, peerId, freshRelations, openDecisionPairs);
+        const meta = COORD_STATE_META[state] ?? COORD_STATE_META.uncoordinated;
+        addEdge(`work:${selChangeId}`, `work:${peerId}`, 'overlap_detail', `${meta.icon} ${meta.label}`, {
+          files,
+          coordState: state,
+          deescalated: meta.deescalated,
+        });
+        expandedCount++;
+      }
+    }
   }
 
   // 5. Open negotiating decisions connecting affected works
@@ -248,7 +491,7 @@ export function buildCollaborationGraph(atlas, findings = []) {
     if (!['negotiating', 'deferred'].includes(d.status)) continue;
     const req = (d.required_change_ids ?? d.affected_change_ids ?? []).filter((id) => changeSet.has(id));
     for (let i = 0; i + 1 < req.length; i++) {
-      addEdge(`work:${req[i]}`, `work:${req[i + 1]}`, 'negotiating', d.status === 'deferred' ? '待隔离' : '协商中', {
+      addEdge(`work:${req[i]}`, `work:${req[i + 1]}`, 'negotiating', d.status === 'deferred' ? '待隔离' : '⏳ 协商中', {
         decision: d,
       });
     }
@@ -278,7 +521,7 @@ export function buildCollaborationGraph(atlas, findings = []) {
     addEdge(`work:${f.change_id}`, id, 'pitfall_link', '踩坑/否定');
 
     for (const u of feedbackUses.filter((item) => item.finding_id === f.id && changeSet.has(item.change_id) && item.change_id !== f.change_id)) {
-      const outcomeLabel = { adopted: '已采用', not_applicable: '不适用', retest: '复验', refuted: '已反驳' }[u.outcome] ?? u.outcome;
+      const outcomeLabel = { adopted: '✓ 已采用', not_applicable: '不适用', retest: '待复验', refuted: '已反驳' }[u.outcome] ?? u.outcome;
       addEdge(id, `work:${u.change_id}`, 'feedback_use', outcomeLabel, { outcome: u.outcome, use: u });
     }
   }
@@ -287,6 +530,7 @@ export function buildCollaborationGraph(atlas, findings = []) {
     nodes: [...nodes.values()],
     edges,
     collisions,
+    fileStats: [...fileStats.values()],
     changeById,
   };
 }
@@ -298,12 +542,18 @@ export function layoutCollaborationGraph({ nodes, edges }) {
   });
 
   // Topological column assignment:
-  // col 1 = goals (or root works when no separate goal node), col N+1 = downstream works & pitfalls.
+  // col 1 = goals (or root works when no separate goal node),
+  // col N+1 = downstream works, pitfalls, and hotspot file hubs.
   const hasGoals = sized.some((n) => n.kind === 'goal');
   const rootCol = hasGoals ? 2 : 1;
   const depParents = new Map(sized.map((n) => [n.id, []]));
   for (const e of edges) {
-    if (e.kind === 'depends_on' || e.kind === 'goal_work' || e.kind === 'pitfall_link') {
+    if (
+      e.kind === 'depends_on' ||
+      e.kind === 'goal_work' ||
+      e.kind === 'pitfall_link' ||
+      (e.kind === 'overlap' && e.aggregated)
+    ) {
       const list = depParents.get(e.to);
       if (list) list.push(e.from);
     }
@@ -341,16 +591,15 @@ export function layoutCollaborationGraph({ nodes, edges }) {
     if (!layers.has(c)) layers.set(c, []);
     layers.get(c).push(n);
   }
-  // Stable ordering within each column: work before pitfall, then by id.
-  const kindRank = { goal: 0, work: 1, pitfall: 2 };
+  const kindRank = { goal: 0, work: 1, hub: 2, pitfall: 3 };
   for (const list of layers.values()) {
     list.sort((a, b) => (kindRank[a.kind] ?? 9) - (kindRank[b.kind] ?? 9) || a.id.localeCompare(b.id));
   }
 
   const layerHeight = (list) => list.reduce((sum, n) => sum + n.height, 0) + Math.max(0, list.length - 1) * Y_GAP;
   const tallest = Math.max(0, ...[...layers.values()].map(layerHeight));
-  const padX = 36;
-  const padY = 36;
+  const padX = 48;
+  const padY = 42;
   const pos = new Map();
 
   for (const [col, list] of [...layers.entries()].sort((a, b) => a[0] - b[0])) {
@@ -362,18 +611,9 @@ export function layoutCollaborationGraph({ nodes, edges }) {
     }
   }
 
-  let width = 0;
-  let height = 0;
-  for (const p of pos.values()) {
-    width = Math.max(width, p.x + NODE_W);
-    height = Math.max(height, p.y + p.height);
-  }
-  width += padX + 48;
-  height += padY + 24;
-
-  // Compute smooth Bézier paths + numeric control points + midpoint label positions.
-  let sameColPairIdx = 0;
-  const placedEdges = edges
+  // Route edges with endpoints strictly attached to actual card edges and bounded lanes.
+  const sameColCount = new Map();
+  const rawPlacedEdges = edges
     .map((e) => {
       const a = pos.get(e.from);
       const b = pos.get(e.to);
@@ -381,18 +621,28 @@ export function layoutCollaborationGraph({ nodes, edges }) {
       if (a.col === b.col) {
         const upper = a.y <= b.y ? a : b;
         const lower = a.y <= b.y ? b : a;
-        const slot = sameColPairIdx++;
-        const xOff = slot === 0 ? -52 : 52 + (slot - 1) * 44;
-        const x1 = upper.x + NODE_W / 2 + xOff;
-        const y1 = upper.y + upper.height;
-        const x2 = lower.x + NODE_W / 2 + xOff;
-        const y2 = lower.y;
+        const slot = sameColCount.get(a.col) ?? 0;
+        sameColCount.set(a.col, slot + 1);
+        const onRight = slot % 2 === 0;
+        const lane = Math.min(3, Math.floor(slot / 2));
+        const bulge = 28 + lane * 18;
+        const x1 = onRight ? upper.x + NODE_W : upper.x;
+        const y1 = upper.y + upper.height / 2;
+        const x2 = onRight ? lower.x + NODE_W : lower.x;
+        const y2 = lower.y + lower.height / 2;
+        const cx = onRight ? x1 + bulge : x1 - bulge;
         const midY = (y1 + y2) / 2;
         return {
           ...e,
-          x1, y1, c1x: x1, c1y: midY, c2x: x2, c2y: midY, x2, y2,
-          path: `M${x1},${y1} C${x1},${midY} ${x2},${midY} ${x2},${y2}`,
-          labelX: (x1 + x2) / 2,
+          x1,
+          y1,
+          c1x: cx,
+          c1y: y1,
+          c2x: cx,
+          c2y: y2,
+          x2,
+          y2,
+          labelX: onRight ? x1 + bulge * 0.78 : x1 - bulge * 0.78,
           labelY: midY,
         };
       }
@@ -407,19 +657,83 @@ export function layoutCollaborationGraph({ nodes, edges }) {
       const labelShift = e.kind === 'feedback_use' ? 12 : -10;
       return {
         ...e,
-        x1, y1, c1x, c1y: y1, c2x, c2y: y2, x2, y2,
-        path: `M${x1},${y1} C${c1x},${y1} ${c2x},${y2} ${x2},${y2}`,
+        x1,
+        y1,
+        c1x,
+        c1y: y1,
+        c2x,
+        c2y: y2,
+        x2,
+        y2,
         labelX: (x1 + x2) / 2,
         labelY: (y1 + y2) / 2 + labelShift,
       };
     })
     .filter(Boolean);
 
+  // Compute exact bounding box covering ALL nodes, endpoints, Bézier control points, and edge labels.
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const p of pos.values()) {
+    if (p.x < minX) minX = p.x;
+    if (p.y < minY) minY = p.y;
+    if (p.x + NODE_W > maxX) maxX = p.x + NODE_W;
+    if (p.y + p.height > maxY) maxY = p.y + p.height;
+  }
+  for (const e of rawPlacedEdges) {
+    const labelHalfW = e.label ? Math.max(24, textWidth(e.label) * 3.4 + 12) : 0;
+    const labelHalfH = e.label ? 12 : 0;
+    minX = Math.min(minX, e.x1, e.x2, e.c1x, e.c2x, e.labelX - labelHalfW);
+    maxX = Math.max(maxX, e.x1, e.x2, e.c1x, e.c2x, e.labelX + labelHalfW);
+    minY = Math.min(minY, e.y1, e.y2, e.c1y, e.c2y, e.labelY - labelHalfH);
+    maxY = Math.max(maxY, e.y1, e.y2, e.c1y, e.c2y, e.labelY + labelHalfH);
+  }
+
+  const shiftX = Number.isFinite(minX) && minX < padX ? padX - minX : 0;
+  const shiftY = Number.isFinite(minY) && minY < padY ? padY - minY : 0;
+
+  const placedNodes = sized.map((n) => {
+    const p = pos.get(n.id);
+    return { ...n, ...p, x: p.x + shiftX, y: p.y + shiftY };
+  });
+
+  const placedEdges = rawPlacedEdges.map((e) => {
+    const x1 = e.x1 + shiftX;
+    const y1 = e.y1 + shiftY;
+    const c1x = e.c1x + shiftX;
+    const c1y = e.c1y + shiftY;
+    const c2x = e.c2x + shiftX;
+    const c2y = e.c2y + shiftY;
+    const x2 = e.x2 + shiftX;
+    const y2 = e.y2 + shiftY;
+    const labelX = e.labelX + shiftX;
+    const labelY = e.labelY + shiftY;
+    return {
+      ...e,
+      x1,
+      y1,
+      c1x,
+      c1y,
+      c2x,
+      c2y,
+      x2,
+      y2,
+      labelX,
+      labelY,
+      path: `M${x1},${y1} C${c1x},${c1y} ${c2x},${c2y} ${x2},${y2}`,
+    };
+  });
+
+  const width = Number.isFinite(maxX) ? Math.max(400, Math.ceil(maxX + shiftX + padX)) : 400;
+  const height = Number.isFinite(maxY) ? Math.max(260, Math.ceil(maxY + shiftY + padY)) : 260;
+
   return {
-    placed: sized.map((n) => ({ ...n, ...pos.get(n.id) })),
+    placed: placedNodes,
     edges: placedEdges,
-    width: Math.max(width, 400),
-    height: Math.max(height, 260),
+    width,
+    height,
     nodeW: NODE_W,
   };
 }

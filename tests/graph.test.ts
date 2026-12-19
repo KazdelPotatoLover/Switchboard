@@ -56,9 +56,94 @@ describe('collaboration flow canvas graph layout', () => {
     expect(byId.get('pitfall:f1')?.col).toBe(3);
 
     expect(laidOut.edges.some(e => e.kind === 'depends_on' && e.from === 'work:c1' && e.to === 'work:c2')).toBe(true);
-    expect(laidOut.edges.some(e => e.kind === 'overlap')).toBe(true);
+    expect(laidOut.edges.some(e => e.kind === 'overlap' && e.deescalated === true)).toBe(true);
     expect(laidOut.edges.filter(e => e.kind === 'rel_collaborates')).toHaveLength(1);
     expect(laidOut.edges.some(e => e.kind === 'pitfall_link' && e.from === 'work:c1' && e.to === 'pitfall:f1')).toBe(true);
     expect(laidOut.edges.some(e => e.kind === 'feedback_use' && e.from === 'pitfall:f1' && e.to === 'work:c2')).toBe(true);
+  });
+
+  it('aggregates hotspot file overlaps linearly and keeps all endpoints, control points, and labels in bounds for 3..100 works', () => {
+    for (const count of [3, 5, 10, 30, 100]) {
+      const changes = Array.from({ length: count }, (_, i) => ({
+        id: String(i),
+        title: `Task ${i}`,
+        goal_id: `g${i}`,
+        created_by: `m${i % 4}`,
+        status: 'implementing',
+        likely_scope: ['src/shared.ts'],
+        dependencies: [],
+      }));
+      const built = buildCollaborationGraph({ changes });
+      const graph = layoutCollaborationGraph(built);
+      const overlapEdges = graph.edges.filter(e => e.kind === 'overlap');
+      const hubs = graph.placed.filter(n => n.kind === 'hub');
+
+      expect(hubs).toHaveLength(1);
+      expect(overlapEdges).toHaveLength(count);
+
+      const nodeMap = new Map(graph.placed.map(n => [n.id, n]));
+      for (const e of graph.edges) {
+        expect(e.x1).toBeGreaterThanOrEqual(0);
+        expect(e.x1).toBeLessThanOrEqual(graph.width);
+        expect(e.x2).toBeGreaterThanOrEqual(0);
+        expect(e.x2).toBeLessThanOrEqual(graph.width);
+        expect(e.c1x).toBeGreaterThanOrEqual(0);
+        expect(e.c1x).toBeLessThanOrEqual(graph.width);
+        expect(e.c2x).toBeGreaterThanOrEqual(0);
+        expect(e.c2x).toBeLessThanOrEqual(graph.width);
+        expect(e.labelX).toBeGreaterThanOrEqual(0);
+        expect(e.labelX).toBeLessThanOrEqual(graph.width);
+        expect(e.y1).toBeGreaterThanOrEqual(0);
+        expect(e.y1).toBeLessThanOrEqual(graph.height);
+        expect(e.y2).toBeGreaterThanOrEqual(0);
+        expect(e.y2).toBeLessThanOrEqual(graph.height);
+
+        const fromNode = nodeMap.get(e.from)!;
+        const toNode = nodeMap.get(e.to)!;
+        expect(e.x1).toBeGreaterThanOrEqual(fromNode.x - 1);
+        expect(e.x1).toBeLessThanOrEqual(fromNode.x + graph.nodeW + 1);
+        expect(e.x2).toBeGreaterThanOrEqual(toNode.x - 1);
+        expect(e.x2).toBeLessThanOrEqual(toNode.x + graph.nodeW + 1);
+      }
+    }
+  });
+
+  it('grades overlap alerts by coordination state, respects stale relations, and supports member/module filters', () => {
+    const baseChanges = [
+      { id: 'a', goal_id: 'ga', title: 'Auth PKCE', created_by: 'alice', status: 'implementing', likely_scope: ['src/auth/login.ts'], dependencies: [] },
+      { id: 'b', goal_id: 'gb', title: 'Cookie SameSite', created_by: 'bob', status: 'implementing', likely_scope: ['src/auth/login.ts'], dependencies: [] },
+      { id: 'c', goal_id: 'gc', title: 'Billing invoice', created_by: 'carol', status: 'implementing', likely_scope: ['src/billing/invoice.ts'], dependencies: [] },
+    ];
+
+    // Uncoordinated: loud warning tone & non-deescalated overlap edge.
+    const uncoord = buildCollaborationGraph({ changes: baseChanges });
+    expect(uncoord.edges.find(e => e.kind === 'overlap')?.coordState).toBe('uncoordinated');
+    expect(uncoord.edges.find(e => e.kind === 'overlap')?.deescalated).toBe(false);
+    expect(uncoord.nodes.find(n => n.id === 'work:a')?.tone).toBe('warn');
+
+    // Stale related_but_distinct must NOT de-escalate overlap warning.
+    const staleRel = buildCollaborationGraph({
+      changes: baseChanges,
+      collaboration: {
+        relations: [{ from_change_id: 'a', to_change_id: 'b', relation: 'related_but_distinct', status: 'declared', stale: true }],
+      },
+    });
+    expect(staleRel.edges.find(e => e.kind === 'overlap')?.deescalated).toBe(false);
+
+    // Fresh intentional_parallel preserves objective overlap while de-escalating warning tone.
+    const parallel = buildCollaborationGraph({
+      changes: baseChanges,
+      collaboration: {
+        relations: [{ from_change_id: 'a', to_change_id: 'b', relation: 'intentional_parallel', status: 'declared', stale: false }],
+      },
+    });
+    expect(parallel.edges.find(e => e.kind === 'overlap')?.deescalated).toBe(true);
+    expect(parallel.nodes.find(n => n.id === 'work:a')?.tone).toBe('active');
+
+    // Member & module filters narrow visible works cleanly.
+    const filteredMod = buildCollaborationGraph({ changes: baseChanges }, [], { filterModule: 'src/billing' });
+    expect(filteredMod.nodes.map(n => n.id)).toEqual(['work:c']);
+    const filteredMem = buildCollaborationGraph({ changes: baseChanges }, [], { filterMember: 'alice' });
+    expect(filteredMem.nodes.map(n => n.id)).toEqual(['work:a']);
   });
 });
