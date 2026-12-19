@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: preflight
+          POSTGRES_PASSWORD: preflight_ci_password
+          POSTGRES_DB: preflight
+        ports:
+          - 55432:5432
+        options: >-
+          --health-cmd="pg_isready -U preflight -d preflight"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22.13.1"
+
+      - name: Ensure npm 11 and install dependencies
+        run: npx --yes npm@11 ci
+
+      - name: Install Playwright Chromium
+        run: npx playwright install --with-deps chromium
+
+      - name: Create isolated CI .env (no model credentials)
+        run: |
+          cat <<'EOF' > .env
+          DATABASE_URL=postgres://preflight:preflight_ci_password@127.0.0.1:55432/preflight
+          PREFLIGHT_HOST=127.0.0.1
+          PREFLIGHT_PORT=3000
+          PREFLIGHT_ALLOWED_HOSTS=localhost,127.0.0.1
+          EOF
+
+      - name: Run full non-model verification suite
+        run: npm run verify
