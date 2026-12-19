@@ -4,6 +4,7 @@ import { and, desc, eq, gt, inArray, isNull, or, sql } from 'drizzle-orm';
 import * as t from '../db/schema.js';
 import type { QueryDatabase } from '../db/client.js';
 import { DomainError, schemas, type Action, type Actor } from './contracts.js';
+import { CLEARING_CLAIM_RELATIONS, evaluateRelations, relatedWork, type ActiveClaimSummary, type GoalSummary, type RelationSummary } from './related.js';
 
 const closed = (status: string) => ['completed', 'abandoned'].includes(status);
 export class Management {
@@ -93,13 +94,118 @@ export class Management {
     const [s] = await this.db.insert(t.sessions).values({ id: randomUUID(), repo: this.actor.repo, member: this.actor.member, agent_type: agentType, last_seen_at: this.time() }).returning();
     return s!;
   }
-  private claimedDuplicates(ids: string[]) {
-    // Confirmation records both directions. Check all live leases, even outside the board's page.
-    return this.db.selectDistinct({ id: t.workRelations.from_change_id, peer: t.workRelations.to_change_id })
-      .from(t.workRelations).innerJoin(t.claims, eq(t.claims.change_id, t.workRelations.to_change_id))
-      .where(and(eq(t.workRelations.repo, this.actor.repo), inArray(t.workRelations.from_change_id, ids),
-        eq(t.workRelations.relation, 'same_work'), eq(t.workRelations.status, 'confirmed'),
-        isNull(t.claims.released_at), gt(t.claims.expires_at, this.time())));
+  private async claimedDuplicates(ids: string[]) {
+    if (!ids.length) return [] as { id: string; peer: string }[];
+    const idSet = new Set(ids);
+    const sameWorkRows = await this.db.select().from(t.workRelations).where(and(
+      eq(t.workRelations.repo, this.actor.repo),
+      eq(t.workRelations.relation, 'same_work'),
+      eq(t.workRelations.status, 'confirmed'),
+      or(inArray(t.workRelations.from_change_id, ids), inArray(t.workRelations.to_change_id, ids)),
+    ));
+    if (!sameWorkRows.length) return [];
+
+    const involvedIds = [...new Set(sameWorkRows.flatMap(r => [r.from_change_id, r.to_change_id]))];
+    const [allRelations, involvedChanges, liveClaims] = await Promise.all([
+      this.db.select().from(t.workRelations).where(and(
+        eq(t.workRelations.repo, this.actor.repo),
+        or(inArray(t.workRelations.from_change_id, involvedIds), inArray(t.workRelations.to_change_id, involvedIds)),
+      )),
+      this.db.select().from(t.changes).where(and(eq(t.changes.repo, this.actor.repo), inArray(t.changes.id, involvedIds))),
+      this.db.select().from(t.claims).where(and(
+        eq(t.claims.repo, this.actor.repo),
+        inArray(t.claims.change_id, involvedIds),
+        isNull(t.claims.released_at),
+        gt(t.claims.expires_at, this.time()),
+      )),
+    ]);
+    const liveClaimSet = new Set(liveClaims.map(c => c.change_id));
+    if (!liveClaimSet.size) return [];
+
+    const goalIds = [...new Set(involvedChanges.map(c => c.goal_id))];
+    const goalRows = goalIds.length
+      ? await this.db.select().from(t.goals).where(and(eq(t.goals.repo, this.actor.repo), inArray(t.goals.id, goalIds)))
+      : [];
+    const changesById = new Map(involvedChanges.map(c => [c.id, c]));
+    const goalsById = new Map<string, GoalSummary>(goalRows.map(g => [g.id, g]));
+    const evaluated = evaluateRelations(allRelations, changesById, goalsById);
+
+    const pairs = new Map<string, { id: string; peer: string }>();
+    for (const r of evaluated) {
+      if (r.relation !== 'same_work' || r.status !== 'confirmed' || r.stale) continue;
+      if (idSet.has(r.from_change_id) && liveClaimSet.has(r.to_change_id)) {
+        pairs.set(`${r.from_change_id}:${r.to_change_id}`, { id: r.from_change_id, peer: r.to_change_id });
+      }
+      if (idSet.has(r.to_change_id) && liveClaimSet.has(r.from_change_id)) {
+        pairs.set(`${r.to_change_id}:${r.from_change_id}`, { id: r.to_change_id, peer: r.from_change_id });
+      }
+    }
+    return [...pairs.values()];
+  }
+  private async activePeerClaimCheck(c: t.Change, g: typeof t.goals.$inferSelect) {
+    const activeRows = await this.db.select({ claim: t.claims, work: t.changes })
+      .from(t.claims)
+      .innerJoin(t.changes, eq(t.changes.id, t.claims.change_id))
+      .innerJoin(t.goals, eq(t.goals.id, t.changes.goal_id))
+      .where(and(
+        eq(t.claims.repo, this.actor.repo),
+        eq(t.goals.project_id, g.project_id),
+        isNull(t.claims.released_at),
+        gt(t.claims.expires_at, this.time()),
+      ));
+    const peerRows = activeRows.filter(r => r.work.id !== c.id && r.claim.member !== this.actor.member && !closed(r.work.status));
+    if (!peerRows.length) return [];
+
+    const peerChanges = peerRows.map(r => r.work);
+    const allIds = [c.id, ...peerChanges.map(p => p.id)];
+    const goalIds = [...new Set([g.id, ...peerChanges.map(p => p.goal_id)])];
+    const [goalRows, rootFindings, relRows] = await Promise.all([
+      this.db.select().from(t.goals).where(and(eq(t.goals.repo, this.actor.repo), inArray(t.goals.id, goalIds))),
+      this.db.select({ change_id: t.findings.change_id, content: t.findings.content, detail: t.findings.detail })
+        .from(t.findings)
+        .where(and(eq(t.findings.repo, this.actor.repo), eq(t.findings.kind, 'root_cause'), inArray(t.findings.change_id, allIds))),
+      this.db.select().from(t.workRelations).where(and(
+        eq(t.workRelations.repo, this.actor.repo),
+        or(eq(t.workRelations.from_change_id, c.id), eq(t.workRelations.to_change_id, c.id)),
+      )),
+    ]);
+
+    const changesById = new Map<string, t.Change>([[c.id, c], ...peerChanges.map(p => [p.id, p] as const)]);
+    const goalsById = new Map<string, GoalSummary>(goalRows.map(row => [row.id, row]));
+    const rootCausesByChange = new Map<string, string[]>();
+    for (const f of rootFindings) {
+      const list = rootCausesByChange.get(f.change_id) ?? [];
+      list.push(f.detail ? `${f.content} ${f.detail}` : f.content);
+      rootCausesByChange.set(f.change_id, list);
+    }
+    const activeClaimsByChange = new Map<string, ActiveClaimSummary>(
+      peerRows.map(r => [r.work.id, { change_id: r.work.id, member: r.claim.member, session_id: r.claim.session_id, expires_at: r.claim.expires_at }]),
+    );
+    const evaluated = evaluateRelations(relRows, changesById, goalsById);
+    const relationsByPeer = new Map<string, RelationSummary>();
+    const clearedPeers = new Set<string>();
+    for (const r of evaluated) {
+      const peerId = r.from_change_id === c.id ? r.to_change_id : r.from_change_id;
+      if (!r.stale && r.from_change_id === c.id && r.member === this.actor.member && CLEARING_CLAIM_RELATIONS.has(r.relation)) {
+        clearedPeers.add(peerId);
+      }
+      if (!relationsByPeer.has(peerId) || (!r.stale && relationsByPeer.get(peerId)!.stale)) {
+        relationsByPeer.set(peerId, { relation: r.relation, status: r.status, stale: r.stale, stale_reasons: r.stale_reasons });
+      }
+    }
+
+    const matches = relatedWork(c, peerChanges, { goalsById, rootCausesByChange, activeClaimsByChange, relationsByPeer });
+    const blockingMatch = matches.find(m => m.high_confidence_duplicate && !clearedPeers.has(m.change_id));
+    if (blockingMatch) {
+      const owner = activeClaimsByChange.get(blockingMatch.change_id)?.member ?? blockingMatch.member;
+      const reasons = blockingMatch.evidence.map(e => e.kind).join(', ');
+      throw new DomainError(
+        'COORDINATION_REQUIRED',
+        `High-confidence duplicate candidate ${blockingMatch.change_id} is actively claimed by ${owner} (${reasons}). Read preflight_get_context and record a relation via preflight_record_relation before claiming.`,
+        409,
+      );
+    }
+    return matches;
   }
   async claim(c: t.Change, sessionId: string) {
     if (this.actor.role !== 'agent') throw new DomainError('FORBIDDEN', 'Only an agent can claim execution responsibility', 403);
@@ -108,6 +214,7 @@ export class Management {
     if (c.goal_definition_version !== g.definition_version) throw new DomainError('REPLAN_REQUIRED', 'Task must be updated against the current goal definition', 409);
     const [duplicate] = await this.claimedDuplicates([c.id]);
     if (duplicate) throw new DomainError('SAME_WORK_CLAIMED', `Confirmed duplicate ${duplicate.peer} already has an active lease`, 409);
+    const coordination_hints = await this.activePeerClaimCheck(c, g);
     const deps = await this.db.select({ work: t.changes, goal_definition_version: t.goals.definition_version }).from(t.dependencies).innerJoin(t.changes, eq(t.changes.id, t.dependencies.depends_on_id)).innerJoin(t.goals, eq(t.goals.id, t.changes.goal_id)).where(eq(t.dependencies.change_id, c.id));
     if (deps.some(d => d.work.status !== 'completed' || d.work.goal_definition_version !== d.goal_definition_version)) throw new DomainError('DEPENDENCY_PENDING', 'Dependencies must report completion against the current goal definition before this task can be claimed', 409);
     const [runtime] = await this.db.select().from(t.runtimes).where(eq(t.runtimes.session_id, sessionId));
@@ -135,7 +242,7 @@ export class Management {
       }
     }
     await this.event('claim.created', c.id, { lease_id: lease!.id, epoch: lease!.epoch, session_id: sessionId });
-    return { change: change!, claim: lease!, session_id: sessionId };
+    return { change: change!, claim: lease!, session_id: sessionId, coordination_hints };
   }
   async editWork(c: t.Change, d: ReturnType<typeof schemas.preflight_manage_work.parse>) {
     const g = await this.goal(c.goal_id), p = await this.project(g.project_id);

@@ -86,6 +86,9 @@ export const workRelations = pgTable('work_relations', {
   relation: text('relation').notNull(), rationale: text('rationale').notNull(),
   evidence: jsonb('evidence').$type<{ description: string; head_sha?: string; command?: string; result?: string }[]>().notNull().default([]),
   status: text('status').notNull(), report_source: text('report_source').notNull().default('agent_report'),
+  from_version: integer('from_version'), to_version: integer('to_version'),
+  from_scope_hash: text('from_scope_hash'), to_scope_hash: text('to_scope_hash'),
+  supersedes_id: uuid('supersedes_id'),
 });
 export const findingFeedbackUses = pgTable('finding_feedback_uses', {
   ...identity(), change_id: uuid('change_id').notNull().references(() => changes.id),

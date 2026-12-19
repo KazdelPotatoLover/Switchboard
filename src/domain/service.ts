@@ -1,10 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { and, asc, eq, inArray, desc, isNull, ne, or, sql } from 'drizzle-orm';
+import { and, asc, eq, gt, inArray, desc, isNull, or, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import type { Database, QueryDatabase } from '../db/client.js';
 import * as t from '../db/schema.js';
 import { canonical, DomainError, redact, schemas, type Action, type Actor, type FeedbackMeta } from './contracts.js';
-import { projectRelatedWork, relatedWork } from './related.js';
+import { changeScopeHash, evaluateRelations, projectRelatedWork, relatedWork, type ActiveClaimSummary, type GoalSummary, type RelatedContext, type RelationSummary } from './related.js';
 import { Reliability, publish } from './reliability.js';
 import { Management } from './management.js';
 const now = () => new Date().toISOString();
@@ -15,6 +15,58 @@ export class CollaborationService {
   private projectChanges(db: QueryDatabase, actor: Actor, projectId: string) {
     return db.select().from(t.changes).where(and(eq(t.changes.repo, actor.repo),
       inArray(t.changes.goal_id, db.select({ id: t.goals.id }).from(t.goals).where(eq(t.goals.project_id, projectId)))));
+  }
+  private async buildRelatedContext(db: QueryDatabase, actor: Actor, current: t.Change, candidates: t.Change[]): Promise<{
+    ctx: RelatedContext;
+    evaluatedRelations: ReturnType<typeof evaluateRelations>;
+  }> {
+    const allChanges = candidates.some(c => c.id === current.id) ? candidates : [current, ...candidates];
+    const changeIds = allChanges.map(c => c.id);
+    const goalIds = [...new Set(allChanges.map(c => c.goal_id))];
+    const [goalRows, rootRows, liveClaims, relRows] = await Promise.all([
+      goalIds.length ? db.select().from(t.goals).where(and(eq(t.goals.repo, actor.repo), inArray(t.goals.id, goalIds))) : Promise.resolve([]),
+      changeIds.length
+        ? db.select({ change_id: t.findings.change_id, content: t.findings.content, detail: t.findings.detail })
+          .from(t.findings)
+          .where(and(eq(t.findings.repo, actor.repo), eq(t.findings.kind, 'root_cause'), inArray(t.findings.change_id, changeIds)))
+        : Promise.resolve([]),
+      changeIds.length
+        ? db.select().from(t.claims).where(and(
+          eq(t.claims.repo, actor.repo),
+          inArray(t.claims.change_id, changeIds),
+          isNull(t.claims.released_at),
+          gt(t.claims.expires_at, this.clock().toISOString()),
+        ))
+        : Promise.resolve([]),
+      db.select().from(t.workRelations).where(and(
+        eq(t.workRelations.repo, actor.repo),
+        or(eq(t.workRelations.from_change_id, current.id), eq(t.workRelations.to_change_id, current.id)),
+      )).orderBy(desc(t.workRelations.created_at)).limit(100),
+    ]);
+    const changesById = new Map(allChanges.map(c => [c.id, c]));
+    const goalsById = new Map<string, GoalSummary>(goalRows.map(g => [g.id, g]));
+    const rootCausesByChange = new Map<string, string[]>();
+    for (const f of rootRows) {
+      const list = rootCausesByChange.get(f.change_id) ?? [];
+      list.push(f.detail ? `${f.content} ${f.detail}` : f.content);
+      rootCausesByChange.set(f.change_id, list);
+    }
+    const activeClaimsByChange = new Map<string, ActiveClaimSummary>(
+      liveClaims.map(c => [c.change_id, { change_id: c.change_id, member: c.member, session_id: c.session_id, expires_at: c.expires_at }]),
+    );
+    const evaluatedRelations = evaluateRelations(relRows, changesById, goalsById);
+    const relationsByPeer = new Map<string, RelationSummary>();
+    for (const r of evaluatedRelations) {
+      const peerId = r.from_change_id === current.id ? r.to_change_id : r.from_change_id;
+      const existing = relationsByPeer.get(peerId);
+      if (!existing || (existing.stale && !r.stale)) {
+        relationsByPeer.set(peerId, { relation: r.relation, status: r.status, stale: r.stale, stale_reasons: r.stale_reasons });
+      }
+    }
+    return {
+      ctx: { goalsById, rootCausesByChange, activeClaimsByChange, relationsByPeer },
+      evaluatedRelations,
+    };
   }
   private async change(db: QueryDatabase, actor: Actor, id: string) {
     const [change] = await db.select().from(t.changes).where(and(eq(t.changes.id, id), eq(t.changes.repo, actor.repo)));
@@ -181,7 +233,9 @@ export class CollaborationService {
           await this.record(db, actor, 'goal.created', goal.id, { title: goal.title, origin_source: 'agent_report', conversation_key: data.conversation_key, intent_key: data.intent_key });
           await this.record(db, actor, 'change.created', change.id, { goal_id: goal.id, session_id: sessionId, origin_source: 'agent_report' });
         }
-        const related = projectRelatedWork(change, await this.projectChanges(db, actor, project.id));
+        const candidates = await this.projectChanges(db, actor, project.id);
+        const { ctx } = await this.buildRelatedContext(db, actor, change, candidates);
+        const related = projectRelatedWork(change, candidates, ctx);
         const knowledge = await management.search({ project_id: project.id, limit: 20 });
         return { goal, change, session_id: sessionId, claim: null, related_work: related, knowledge, next_action: 'review_context' };
       }
@@ -259,7 +313,8 @@ export class CollaborationService {
         const claimed = data.mode === 'claim' ? await management.claim(change, session.id) : null;
         if (claimed) change = claimed.change;
         const candidates = await this.projectChanges(db, actor, project.id);
-        return { ...(claimed ? { claim: claimed.claim } : {}), session_id: session.id, change, related_work: relatedWork(change, candidates), blocking: (await this.blocking(db, actor, change.id)).length > 0 };
+        const { ctx } = await this.buildRelatedContext(db, actor, change, candidates);
+        return { ...(claimed ? { claim: claimed.claim, coordination_hints: claimed.coordination_hints } : {}), session_id: session.id, change, related_work: relatedWork(change, candidates, ctx), blocking: (await this.blocking(db, actor, change.id)).length > 0 };
       }
       case 'preflight_report_progress': {
         const data = schemas.preflight_report_progress.parse(input);
@@ -311,6 +366,7 @@ export class CollaborationService {
         }
         const [updated] = await db.update(t.changes).set({ status: data.status, summary: data.summary,
           likely_scope: data.likely_scope ?? change.likely_scope,
+          error_fingerprints: data.error_fingerprints ?? change.error_fingerprints,
           verification: data.verification ? { ...data.verification, source: 'agent_report' as const } : null,
           pr_url: data.pr_url ?? change.pr_url, version: change.version + 1, updated_at: now(),
         }).where(eq(t.changes.id, change.id)).returning();
@@ -392,6 +448,20 @@ export class CollaborationService {
         if (changeGoal.project_id !== otherGoal.project_id) {
           throw new DomainError('INVALID_RELATION', 'Related work must belong to the same project');
         }
+        if (data.supersedes_id) {
+          const [prior] = await db.select().from(t.workRelations).where(and(
+            eq(t.workRelations.id, data.supersedes_id),
+            eq(t.workRelations.repo, actor.repo),
+          ));
+          if (!prior) throw new DomainError('RELATION_NOT_FOUND', 'Superseded relation was not found', 404);
+          const samePair =
+            (prior.from_change_id === change.id && prior.to_change_id === other.id) ||
+            (prior.from_change_id === other.id && prior.to_change_id === change.id);
+          if (!samePair) throw new DomainError('VALIDATION_ERROR', 'Superseded relation must reference the same pair of changes');
+          if (prior.member !== actor.member) {
+            throw new DomainError('FORBIDDEN', 'Only the original author may supersede their own relation record', 403);
+          }
+        }
         let updated: t.Change | undefined;
         if (data.relation === 'depends_on') {
           if ((data.lease_id || data.lease_epoch) && data.expected_version === undefined) {
@@ -409,22 +479,34 @@ export class CollaborationService {
             lease_id: data.lease_id, lease_epoch: data.lease_epoch,
           }));
         }
+        const effectiveFrom = updated ?? change;
+        const fromScopeHash = changeScopeHash(effectiveFrom, changeGoal);
+        const toScopeHash = changeScopeHash(other, otherGoal);
         let status: 'proposed' | 'confirmed' | 'declared' = 'declared';
         if (data.relation === 'collaborates' || data.relation === 'same_work') {
-          const reciprocal = and(
+          const pairRelations = await db.select().from(t.workRelations).where(and(
             eq(t.workRelations.repo, actor.repo),
-            eq(t.workRelations.from_change_id, other.id),
-            eq(t.workRelations.to_change_id, change.id),
-            eq(t.workRelations.relation, data.relation),
-            ne(t.workRelations.member, actor.member),
+            or(
+              and(eq(t.workRelations.from_change_id, other.id), eq(t.workRelations.to_change_id, change.id)),
+              and(eq(t.workRelations.from_change_id, change.id), eq(t.workRelations.to_change_id, other.id)),
+            ),
+          ));
+          const pairChanges = new Map([[effectiveFrom.id, effectiveFrom], [other.id, other]]);
+          const pairGoals = new Map<string, GoalSummary>([[changeGoal.id, changeGoal], [otherGoal.id, otherGoal]]);
+          const evaluatedPair = evaluateRelations(pairRelations, pairChanges, pairGoals);
+          const freshPeers = evaluatedPair.filter(r =>
+            !r.stale &&
+            r.from_change_id === other.id &&
+            r.to_change_id === change.id &&
+            r.relation === data.relation &&
+            r.member !== actor.member,
           );
-          const [peer] = await db.select({ id: t.workRelations.id }).from(t.workRelations).where(reciprocal).limit(1);
-          if (peer) {
+          if (freshPeers.length) {
             status = 'confirmed';
-            await db.update(t.workRelations).set({ status: 'confirmed' }).where(and(
-              reciprocal,
-              eq(t.workRelations.status, 'proposed'),
-            ));
+            const toPromote = freshPeers.filter(r => r.status === 'proposed').map(r => r.id);
+            if (toPromote.length) {
+              await db.update(t.workRelations).set({ status: 'confirmed' }).where(inArray(t.workRelations.id, toPromote));
+            }
           } else {
             status = 'proposed';
           }
@@ -433,6 +515,9 @@ export class CollaborationService {
           id: randomUUID(), repo: actor.repo, from_change_id: change.id, to_change_id: other.id,
           member: actor.member, relation: data.relation, rationale: data.rationale,
           evidence: data.evidence, status, report_source: 'agent_report',
+          from_version: effectiveFrom.definition_version, to_version: other.definition_version,
+          from_scope_hash: fromScopeHash, to_scope_hash: toScopeHash,
+          supersedes_id: data.supersedes_id ?? null,
         }).returning();
         if (!relation) throw new Error('Missing inserted relation');
         if (['same_work', 'related_but_distinct', 'not_related', 'intentional_parallel'].includes(data.relation)) {
@@ -442,7 +527,7 @@ export class CollaborationService {
           });
         }
         await db.update(t.sessions).set({ last_seen_at: this.clock().toISOString() }).where(eq(t.sessions.id, data.session_id));
-        await this.record(db, actor, 'relation.recorded', change.id, { other_change_id: other.id, relation: data.relation, status });
+        await this.record(db, actor, 'relation.recorded', change.id, { other_change_id: other.id, relation: data.relation, status, supersedes_id: data.supersedes_id ?? null });
         return updated ? { relation, change: updated } : { relation };
       }
       case 'preflight_propose_decision': {
@@ -551,10 +636,28 @@ export class CollaborationService {
       const management = new Management(db, actor, this.clock);
       const goal = await management.goal(change.goal_id);
       const candidates = await this.projectChanges(db, actor, goal.project_id);
+      const { ctx, evaluatedRelations } = await this.buildRelatedContext(db, actor, change, candidates);
       const feedback = await db.select().from(t.feedback).where(and(eq(t.feedback.repo, actor.repo), eq(t.feedback.from_change_id, change.id))).orderBy(desc(t.feedback.created_at));
       const latestFeedback = new Map<string, string>();
       for (const f of feedback) if (!latestFeedback.has(f.to_change_id)) latestFeedback.set(f.to_change_id, f.relation);
-      const related = relatedWork(change, candidates).filter(r => latestFeedback.get(r.change_id) !== 'not_related').map(r => ({ ...r, feedback: latestFeedback.get(r.change_id) ?? null }));
+      const explicitPeerRelations = new Map<string, ReturnType<typeof evaluateRelations>[number]>();
+      for (const r of evaluatedRelations) {
+        if (r.from_change_id !== change.id || r.member !== actor.member) continue;
+        const existing = explicitPeerRelations.get(r.to_change_id);
+        if (!existing || (existing.stale && !r.stale)) explicitPeerRelations.set(r.to_change_id, r);
+      }
+      const isSuppressedNotRelated = (peerId: string): boolean => {
+        const explicit = explicitPeerRelations.get(peerId);
+        if (explicit) return !explicit.stale && explicit.relation === 'not_related';
+        return latestFeedback.get(peerId) === 'not_related';
+      };
+      const related = projectRelatedWork(change, candidates, ctx)
+        .filter(r => !isSuppressedNotRelated(r.change_id))
+        .map(r => {
+          const explicit = explicitPeerRelations.get(r.change_id);
+          const fb = explicit ? (explicit.stale ? null : explicit.relation) : (latestFeedback.get(r.change_id) ?? null);
+          return { ...r, feedback: fb };
+        });
       const relevantIds = [change.id, ...related.map(r => r.change_id)];
       const findings = await db.select().from(t.findings).where(and(eq(t.findings.repo, actor.repo), inArray(t.findings.change_id, relevantIds))).orderBy(desc(t.findings.created_at)).limit(30);
       const impacted = await db.select({ decision: t.decisions }).from(t.decisionImpacts).innerJoin(t.decisions, eq(t.decisionImpacts.decision_id, t.decisions.id)).where(and(eq(t.decisionImpacts.change_id, change.id), eq(t.decisions.repo, actor.repo))).orderBy(desc(t.decisions.created_at));
@@ -563,10 +666,8 @@ export class CollaborationService {
       const blocking = pending.filter(d => d.urgency === 'blocking');
       const terminal = ['completed', 'abandoned'].includes(change.status);
       const [work] = await management.workViews([change]);
-      const [relations, feedbackUses] = await Promise.all([
-        db.select().from(t.workRelations).where(and(eq(t.workRelations.repo, actor.repo), or(eq(t.workRelations.from_change_id, change.id), eq(t.workRelations.to_change_id, change.id)))).orderBy(desc(t.workRelations.created_at)).limit(50),
-        db.select().from(t.findingFeedbackUses).where(and(eq(t.findingFeedbackUses.repo, actor.repo), eq(t.findingFeedbackUses.change_id, change.id))).orderBy(desc(t.findingFeedbackUses.created_at)).limit(50),
-      ]);
+      const feedbackUses = await db.select().from(t.findingFeedbackUses).where(and(eq(t.findingFeedbackUses.repo, actor.repo), eq(t.findingFeedbackUses.change_id, change.id))).orderBy(desc(t.findingFeedbackUses.created_at)).limit(50);
+      const relations = evaluatedRelations.slice(0, 50);
       const knowledge = await management.search({ project_id: goal.project_id, limit: 20 });
       return { task: work, knowledge, relations, feedback_uses: feedbackUses, version: '1', generated_at: now(), repo: actor.repo, goal, current_change: change,
         related_work: related, findings, pending_decisions: pending,
@@ -633,10 +734,15 @@ export class CollaborationService {
       const riskGoals = goalViews.map(g => ({ ...g, risks: [...risks.filter(r => r.goal_id === g.id), ...stopControls.filter(s => s.aggregate_id === g.id && s.version === g.version && s.outcome !== 'stopped' && s.outcome !== 'superseded').map(s => ({ code: 'execution_stop_unknown', goal_id: g.id, change_id: null, observed_at: s.requested_at, source: 'unacked_plan_control' }))] }));
       const reliability = { risks, runtimes: runtimeViews, pending_updates: pendingStats.reduce((count,s) => count+s.count,0), oldest_unacked_at: pendingStats.flatMap(s => s.oldest ? [s.oldest] : []).sort()[0] ?? null, stop_controls: stopControls, stop_controls_truncated: controls.length>200 };
       const changeIdList = [...changeIds];
-      const [relations, feedbackUses] = changeIdList.length ? await Promise.all([
+      const [rawRelations, feedbackUses] = changeIdList.length ? await Promise.all([
         db.select().from(t.workRelations).where(and(eq(t.workRelations.repo, actor.repo), or(inArray(t.workRelations.from_change_id, changeIdList), inArray(t.workRelations.to_change_id, changeIdList)))).orderBy(desc(t.workRelations.created_at)).limit(200),
         db.select().from(t.findingFeedbackUses).where(and(eq(t.findingFeedbackUses.repo, actor.repo), inArray(t.findingFeedbackUses.change_id, changeIdList))).orderBy(desc(t.findingFeedbackUses.created_at)).limit(200),
       ]) : [[], []];
+      const relations = evaluateRelations(
+        rawRelations,
+        new Map(changes.map(c => [c.id, c])),
+        new Map<string, GoalSummary>(goals.map(g => [g.id, g])),
+      );
       return { reliability, collaboration: { relations, feedback_uses: feedbackUses }, projects, selected_project_id: projectId ?? null, milestones: milestones.filter(m => !projectId || m.project_id === projectId).map(m => {
           const items = riskGoals.filter(g => g.milestone_id === m.id);
           return { ...m, risks: items.flatMap(g => g.risks), goal_count: items.length, reported_completed_goals: items.filter(g => g.progress === 'reported_completed').length, delivery_state: 'not_independently_verified' };
