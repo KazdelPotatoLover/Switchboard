@@ -1,37 +1,43 @@
-# 本地 stdio→HTTP MCP 桥接与可靠同步说明（A2）
+# 本地 stdio → HTTP MCP 桥接
 
-状态：已实现并通过故障注入验收。依据 [docs/plans/collaboration-optimization.md](../plans/collaboration-optimization.md)（A2）与 [docs/plans/agent-prompts/04-client-reliability.md](../plans/agent-prompts/04-client-reliability.md)。
+桥接运行在开发机上。它通过标准输入输出连接编程客户端，通过 HTTP 访问团队的 Preflight 服务。请先完成[本地接入配置](client-onboarding.md)，确保目标仓库已有 `.preflight/connection.json`。
 
-## 1. 启动命令
+## 注册与运行
 
-复用 A1 生成的 `.preflight/connection.json` 与对应环境变量令牌：
-
-```bash
-export PREFLIGHT_AGENT_TOKEN="<agent-token>"
-npm run client:bridge -- --cwd /path/to/repo [--client-id <uuid>] [--heartbeat-ms 25000] [--idle-ms 600000]
-```
-
-Codex CLI 如需切到 stdio 桥接模式，可注册：
+Linux 和 WSL 需要 Node.js、npm 和 `flock`（util-linux）。在 Preflight 根目录执行，`TARGET` 为目标仓库绝对路径。请让客户端向子进程提供连接文件指定的令牌环境变量。使用同一服务名时，先检查现有 HTTP 注册，避免重复配置。
 
 ```bash
-codex mcp add preflight -- node --import tsx /path/to/preflight/scripts/client-bridge.ts --cwd /path/to/repo
+TARGET=/absolute/path/to/your-repo
+codex mcp add preflight -- npm --silent --prefix "$PWD" run client:bridge -- --cwd "$TARGET"
 ```
 
-stdout 严格只输出 MCP JSON-RPC 协议帧，诊断日志全部走 stderr 且自动脱敏令牌。
+也可以在支持 stdio 的客户端中配置以下启动命令。用实际路径替换示例值。`--silent` 用于防止 npm 的启动提示混入协议输出。
 
-## 2. 持久 Journal 与操作分类
+```bash
+npm --silent --prefix /absolute/path/to/preflight run client:bridge -- --cwd /absolute/path/to/your-repo
+```
 
-每个桥接实例按独立 `client_id`（UUID）保存私有日志 `.preflight/bridge-journals/<client_id>.json`（权限 `0600`，原子写入，仅存脱敏摘要与 `request_id`，严禁存令牌、聊天记录或源码）。
+启动参数还包括 `--client-id <UUID>`、`--heartbeat-ms 25000` 和 `--idle-ms 600000`。诊断写入 stderr。
 
-- **允许离线排队与原 ID 补传（Safe Summary Outbox）**：
-  - `preflight_begin_work`、`preflight_record_feedback`、`preflight_record_relation`、`preflight_record_feedback_use`、`preflight_publish_findings`
-  - 断网或服务端提交后丢响应时，持久化原业务输入与 `request_id`，返回显式 `{ queued: true, synced: false }`（绝不伪造认领成功）；重连后使用原 `request_id` 重放，由服务端幂等表保证零重复记录；遇到 4xx 业务冲突记为 `conflict` 不无限重试。
-- **禁止离线伪造或盲目重放（Stateful No-Replay）**：
-  - `preflight_report_progress`、`preflight_manage_claim`、`preflight_ack_updates`、`preflight_update_intent`、`preflight_propose_decision`、`preflight_review_decision`
-  - 断网时显式返回 `isError: true`（`OFFLINE_STATEFUL_REJECTED`），提示模型继续本地编码并在恢复后重读上下文再操作。
+## 多对话与重启
 
-## 3. 生命周期与诚实能力边界
+日志位于目标仓库的 `.preflight/bridge-journals/<client_id>.json`，权限为 `0600`。同一台机器上，桥接用独立锁文件防止多个进程同时写同一份日志。不要删除运行中实例的锁文件。
 
-- **退出释放**：监听 stdin EOF、`SIGINT`、`SIGTERM`，停止续租并尽力释放当前租约及关闭服务端 runtime。
-- **防僵尸租约**：仅依据真实的 MCP 工具调用刷新活跃时间；超过 `--idle-ms`（默认 10 分钟）无模型调用即自动释放主任务租约并上报 `state: waiting`，绝不拿桥接进程存活冒充模型仍在写代码。
-- **未支持能力声明**：`native_turn_hooks: false`、`native_user_message_hooks: false`、`native_interrupt_hooks: false`——桥接不读取客户端私有聊天历史，仅可靠同步模型实际发出的摘要工具调用。
+- **客户端能提供稳定的对话标识**时，可为每个对话指定独立的 `--client-id`。同一对话重启时复用该 UUID，桥接会重新核验原会话。上一个进程仍持有锁时，新进程会拒绝启动。不要把一个固定 UUID 放在所有对话共用的配置中。
+- **未指定标识**时，每次启动创建独立会话。联网后检查同目录、同仓库、同项目和同成员的匿名日志，按原会话补传未发送摘要。新对话不会继承旧租约。升级前无匿名标记的日志，可用文件名中的 UUID 作为 `--client-id` 单独恢复。
+- `client_id` 用于定位桥接日志。业务上的 `conversation_key` 和 `intent_key` 由客户端维护，重试同一写操作须复用 `request_id`。
+
+## 断线与补传
+
+| 操作 | 断线后的处理 |
+| --- | --- |
+| `preflight_begin_work`、`preflight_record_feedback`、`preflight_record_feedback_use`、`preflight_publish_findings` | 首次发送与补传使用同一份脱敏输入和请求 ID。离线响应包含 `queued: true` 和 `synced: false`。业务冲突保留在日志里供核查。 |
+| 认领、续租、进度、关系判断、意图修改、协商和通知确认 | 返回失败，恢复后先读最新上下文。对双方任务范围重新判断后再提交关系。旧版本日志中的待发关系会被标为 `REFRESH_CONTEXT_REQUIRED`。 |
+
+仅共享必要的脱敏摘要。不要把原始聊天、完整代码、凭据或 diff 放入工具输入。服务端按请求 ID 保证同一业务操作幂等。桥接无法恢复从未收到的消息。
+
+## 同伴更新和租约
+
+桥接在心跳和成功的普通工具调用后查询未确认更新，随工具响应返回 `pending_updates`。Agent 在认领、实施和验证前应调用 `preflight_get_updates`，按目标或任务读取最新上下文，处理后再用 `preflight_ack_updates` 确认。未确认的通知可以再次读取。没有客户端消息钩子时，桥接无法主动打断正在进行的推理。
+
+`preflight_manage_claim` 和 `preflight_start_work(mode=claim)` 都由当前桥接会话维护租约。默认 10 分钟没有工具调用就尝试释放，正常退出也会释放并关闭运行实例。异常退出时由服务端到期机制接管。工具活动时间只能反映最近一次调用。
