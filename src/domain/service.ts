@@ -5,6 +5,7 @@ import type { Database, QueryDatabase } from '../db/client.js';
 import * as t from '../db/schema.js';
 import { canonical, DomainError, redact, schemas, type Action, type Actor, type FeedbackMeta } from './contracts.js';
 import { changeScopeHash, evaluateRelations, projectRelatedWork, relatedWork, type ActiveClaimSummary, type GoalSummary, type RelatedContext, type RelationSummary } from './related.js';
+import { queryRankedProjectKnowledge } from './knowledge.js';
 import { Reliability, publish } from './reliability.js';
 import { Management } from './management.js';
 const now = () => new Date().toISOString();
@@ -236,7 +237,7 @@ export class CollaborationService {
         const candidates = await this.projectChanges(db, actor, project.id);
         const { ctx } = await this.buildRelatedContext(db, actor, change, candidates);
         const related = projectRelatedWork(change, candidates, ctx);
-        const knowledge = await management.search({ project_id: project.id, limit: 20 });
+        const knowledge = await queryRankedProjectKnowledge(db, actor, { change, goal, now: this.clock() }, 20);
         return { goal, change, session_id: sessionId, claim: null, related_work: related, knowledge, next_action: 'review_context' };
       }
       case 'preflight_update_intent': {
@@ -668,7 +669,7 @@ export class CollaborationService {
       const [work] = await management.workViews([change]);
       const feedbackUses = await db.select().from(t.findingFeedbackUses).where(and(eq(t.findingFeedbackUses.repo, actor.repo), eq(t.findingFeedbackUses.change_id, change.id))).orderBy(desc(t.findingFeedbackUses.created_at)).limit(50);
       const relations = evaluatedRelations.slice(0, 50);
-      const knowledge = await management.search({ project_id: goal.project_id, limit: 20 });
+      const knowledge = await queryRankedProjectKnowledge(db, actor, { change, goal, now: this.clock() }, 20);
       return { task: work, knowledge, relations, feedback_uses: feedbackUses, version: '1', generated_at: now(), repo: actor.repo, goal, current_change: change,
         related_work: related, findings, pending_decisions: pending,
         resolved_decisions: views.filter(d => ['agent_resolved', 'human_resolved'].includes(d.status)).slice(0, 20),
