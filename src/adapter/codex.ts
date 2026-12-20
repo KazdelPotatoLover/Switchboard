@@ -11,6 +11,19 @@ export function isCheckpointOnlyTurn(turn: Turn) {
   const messages = turn.items?.filter(item => item.type === 'agentMessage' && item.text?.trim()) ?? [];
   return messages.length > 0 && messages.every(item => /^Conversation compacted\. Continue from the encrypted checkpoint\./.test(item.text!.trim()));
 }
+export type CodexClientOptions = {
+  args?: string[];
+  env?: NodeJS.ProcessEnv;
+};
+export type CodexThreadOptions = {
+  sandboxMode?: 'workspace-write' | 'read-only';
+  model?: string;
+  reasoningEffort?: string;
+};
+export function readOnlyPermissions(): Record<string, unknown> {
+  // Strictly read-only: NEVER grant sandbox_workspace_write.writable_roots or Git metadata write access.
+  return { sandbox: 'read-only' };
+}
 export async function workspacePermissions(cwd: string): Promise<Record<string, unknown>> {
   const git = promisify(execFile);
   let root: string, metadata: string, worktreeMetadata: string;
@@ -39,8 +52,12 @@ export class CodexClient {
   private waiters = new Map<string, { resolve: (t: Turn) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }[]>();
   onTool?: (name: string, args: Record<string, unknown>, callId: string, turnId: string) => Promise<unknown>;
   onNotification?: (method: string, params: Record<string, unknown>) => void;
-  constructor(binary = 'codex') {
-    this.process = spawn(binary, ['app-server', '--listen', 'stdio://'], { stdio: 'pipe', detached: true });
+  constructor(binary = 'codex', options: CodexClientOptions = {}) {
+    this.process = spawn(binary, options.args ?? ['app-server', '--listen', 'stdio://'], {
+      stdio: 'pipe',
+      detached: true,
+      ...(options.env ? { env: options.env } : {}),
+    });
     this.process.stderr.on('data', () => {}); // Never persist raw client stderr or inference payloads.
     createInterface({ input: this.process.stdout }).on('line', line => {
       try { void this.receive(JSON.parse(line) as Rpc).catch(() => this.fail(new Error('Codex protocol handler failed'))); } catch { this.fail(new Error('Invalid Codex protocol response')); }
@@ -90,14 +107,29 @@ export class CodexClient {
     await this.request('initialize', { clientInfo: { name: 'preflight', version: '0.1.0' }, capabilities: { experimentalApi: true } });
     this.send({ method: 'initialized', params: {} });
   }
-  async start(cwd: string, tools: ToolSpec[] = [], instructions = '') {
-    const r = await this.request('thread/start', { cwd, approvalPolicy: 'never', ...await workspacePermissions(cwd), developerInstructions: instructions,
-      dynamicTools: tools.map(t => ({ ...t, description: t.description ?? t.name, type: 'function' })) });
+  async start(cwd: string, tools: ToolSpec[] = [], instructions = '', options: CodexThreadOptions = {}) {
+    const perms = options.sandboxMode === 'read-only' ? readOnlyPermissions() : await workspacePermissions(cwd);
+    const r = await this.request('thread/start', {
+      cwd,
+      approvalPolicy: 'never',
+      ...perms,
+      ...(options.model ? { model: options.model } : {}),
+      ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
+      developerInstructions: instructions,
+      ...(tools.length > 0 ? { dynamicTools: tools.map(t => ({ ...t, description: t.description ?? t.name, type: 'function' })) } : {}),
+    });
     this.rememberModel(r);
     return (r.thread as { id: string }).id;
   }
-  async resume(threadId: string, cwd: string) {
-    this.rememberModel(await this.request('thread/resume', { threadId, cwd, approvalPolicy: 'never', ...await workspacePermissions(cwd) }));
+  async resume(threadId: string, cwd: string, options: CodexThreadOptions = {}) {
+    const perms = options.sandboxMode === 'read-only' ? readOnlyPermissions() : await workspacePermissions(cwd);
+    this.rememberModel(await this.request('thread/resume', {
+      threadId,
+      cwd,
+      approvalPolicy: 'never',
+      ...perms,
+      ...(options.model ? { model: options.model } : {}),
+    }));
   }
   async begin(threadId: string, text: string) {
     const r = await this.request('turn/start', { threadId, input: [{ type: 'text', text }] }); return (r.turn as Turn).id;
