@@ -166,7 +166,7 @@ export const schemas = {
     kind: findingKind.optional(), cursor: z.string().max(300).optional(), limit: z.number().int().min(1).max(50).default(20) }).strict(),
   preflight_report_run: z.object({
     ...mutation,
-    operation: z.enum(['register', 'update', 'complete']),
+    operation: z.enum(['register', 'inspect', 'update', 'complete']),
     run_id: id,
     change_id: id,
     session_id: id.optional(),
@@ -174,6 +174,7 @@ export const schemas = {
     lease_epoch: z.number().int().positive().optional(),
     run_epoch: z.number().int().positive().default(1),
     control_version: z.number().int().positive().optional(),
+    expected_requirement_version: z.number().int().positive().optional(),
     template: z.enum(['standard', 'quick_fix', 'audit_only', 'parallel_split']).optional(),
     template_version: z.number().int().positive().optional(),
     base_sha: z.string().regex(/^[0-9a-f]{7,40}$/i).optional(),

@@ -9,6 +9,7 @@ import { queryRankedProjectKnowledge } from './knowledge.js';
 import { Reliability, publish } from './reliability.js';
 import { Management } from './management.js';
 import { OrchestrationDomain } from './orchestration.js';
+import { recordCompletionIsolationAndReleaseLease, validateChangeCompletion } from './completion.js';
 
 const now = () => new Date().toISOString();
 const openDecisionStatuses = ['negotiating', 'deferred', 'needs_input'];
@@ -639,43 +640,36 @@ export class CollaborationService {
             eq(t.workflowRuns.change_id, change.id),
             notInArray(t.workflowRuns.state, ['completed', 'cancelled', 'failed']),
           ));
-          if (activeRun && (data.workflow_run_id !== activeRun.id || data.workflow_run_epoch !== activeRun.run_epoch)) {
+          if (activeRun) {
             throw new DomainError(
               'ORCHESTRATION_ACTIVE',
-              `Change ${change.id} is governed by active workflow run ${activeRun.id}; entry agents cannot bypass testing/audit completion`,
+              `Change ${change.id} is governed by active workflow run ${activeRun.id}; complete via preflight_report_run(operation="complete") after verified tests and audit`,
               409,
             );
           }
-          const blockers = (await this.blocking(db, actor, change)).map(row => row.decision);
-          if (blockers.some(d => d.status === 'needs_input')) throw new DomainError('GOAL_INPUT_REQUIRED', 'Goal boundary or missing information needs input', 409);
-          if (blockers.some(d => d.status === 'negotiating')) throw new DomainError('COORDINATION_PENDING', 'Affected changes must review the blocking decision', 409);
-          const deferredIds = blockers.filter(d => d.status === 'deferred').map(d => d.id);
-          const isolation = data.verification?.isolated_decisions ?? [];
-          if (isolation.some(i => !deferredIds.includes(i.decision_id)) || new Set(isolation.map(i => i.decision_id)).size !== isolation.length) {
-            throw new DomainError('INVALID_ISOLATION', 'Isolation evidence must uniquely reference corresponding deferred blockers');
-          }
-          if (deferredIds.some(id => !isolation.some(i => i.decision_id === id))) {
-            throw new DomainError('ISOLATION_REQUIRED', 'Provide isolation or degradation evidence for every deferred blocker', 409);
-          }
-          const v = data.verification;
-          const acceptance = change.lifecycle === 'managed' ? change.task_acceptance : goal.acceptance;
-          if (change.lifecycle === 'managed' && (v?.definition_version !== change.definition_version || v?.goal_definition_version !== goal.definition_version)) {
-            throw new DomainError('VERIFICATION_REQUIRED', 'Verification must match current task and goal definitions');
-          }
-          if (!v || v.result !== 'passed' || v.criteria.length !== acceptance.length ||
-            new Set(v.criteria.map(c => c.index)).size !== acceptance.length ||
-            v.criteria.some(c => !c.passed || c.index >= acceptance.length)) {
-            throw new DomainError('VERIFICATION_REQUIRED', 'Completion requires a passing SHA-specific verification for every acceptance criterion');
-          }
-          for (const isolated of isolation) {
-            await this.record(db, actor, 'decision.scope_isolated', isolated.decision_id, {
-              change_id: change.id,
-              session_id: data.session_id,
-              ...isolated,
-              source: 'agent_report',
-              head_sha: v.head_sha,
-            });
-          }
+          const { verified, isolation } = await validateChangeCompletion({
+            db,
+            actor,
+            management,
+            clock: this.clock,
+            change,
+            goal,
+            sessionId: data.session_id,
+            expectedVersion: data.expected_version,
+            leaseId: data.lease_id,
+            leaseEpoch: data.lease_epoch,
+            verification: data.verification,
+          });
+          await recordCompletionIsolationAndReleaseLease({
+            db,
+            actor,
+            clock: this.clock,
+            change,
+            sessionId: data.session_id,
+            verified,
+            isolation,
+            releaseReason: 'completed',
+          });
         }
         if (data.feedback) {
           if (data.feedback.change_id === change.id) throw new DomainError('VALIDATION_ERROR', 'Cannot relate work to itself');
@@ -705,10 +699,10 @@ export class CollaborationService {
           version: change.version + 1,
           updated_at: now(),
         }).where(eq(t.changes.id, change.id)).returning();
-        if (change.lifecycle === 'managed' && ['completed', 'abandoned'].includes(data.status)) {
+        if (change.lifecycle === 'managed' && data.status === 'abandoned') {
           await db.update(t.claims)
             .set({ released_at: this.clock().toISOString(), release_reason: data.status })
-            .where(and(eq(t.claims.change_id, change.id), isNull(t.claims.released_at)));
+            .where(and(eq(t.claims.project_id, change.project_id), eq(t.claims.change_id, change.id), isNull(t.claims.released_at)));
         }
         await db.update(t.sessions).set({ last_seen_at: now() }).where(eq(t.sessions.id, data.session_id));
         await this.record(db, actor, 'change.updated', change.id, {

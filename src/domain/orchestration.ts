@@ -1,17 +1,25 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { and, asc, desc, eq, gt, isNull, notInArray } from 'drizzle-orm';
+import { and, asc, desc, eq, notInArray } from 'drizzle-orm';
 import type { Database, QueryDatabase } from '../db/client.js';
 import * as t from '../db/schema.js';
+import { recordCompletionIsolationAndReleaseLease, validateChangeCompletion } from './completion.js';
 import { DomainError, redact, schemas, type Actor } from './contracts.js';
+import { Management } from './management.js';
 import { publish } from './reliability.js';
 
 const TERMINAL_STATES = ['completed', 'cancelled', 'failed'] as const;
+const ACTIVE_EXECUTION_STATES = ['planning', 'plan_review', 'implementing', 'testing', 'code_review', 'finalizing'] as const;
+
+const REQUIRED_TEMPLATE_PHASES: Record<string, string[]> = {
+  standard: ['planning', 'plan_review', 'implementing', 'testing', 'code_review'],
+  quick_fix: ['planning', 'implementing', 'testing', 'code_review'],
+  parallel_split: ['planning', 'plan_review', 'implementing', 'testing', 'code_review'],
+};
 
 type ReportRunInput = ReturnType<typeof schemas.preflight_report_run.parse>;
 
 function stripLocalSensitiveFields(value: unknown): unknown {
   if (typeof value === 'string') {
-    // Strip absolute local filesystem paths from web-bound summaries
     return redact(value).replace(/(?:^|\s)(\/(?:home|Users|root|var|tmp|mnt)\/[^\s"']+)/g, ' [local-path]');
   }
   if (Array.isArray(value)) return value.map(stripLocalSensitiveFields);
@@ -29,7 +37,11 @@ function stripLocalSensitiveFields(value: unknown): unknown {
 }
 
 export class OrchestrationDomain {
-  constructor(private db: QueryDatabase, private actor: Actor, private clock: () => Date) {}
+  private management: Management;
+
+  constructor(private db: QueryDatabase, private actor: Actor, private clock: () => Date) {
+    this.management = new Management(db, actor, clock);
+  }
 
   private async verifyChangeAccess(changeId: string) {
     const [change] = await this.db.select().from(t.changes).where(
@@ -57,36 +69,88 @@ export class OrchestrationDomain {
     return session;
   }
 
-  private async verifyActiveLease(projectId: string, changeId: string, sessionId: string, leaseId: string, leaseEpoch: number) {
-    const [claim] = await this.db.select().from(t.claims).where(and(
-      eq(t.claims.id, leaseId),
-      eq(t.claims.project_id, projectId),
-      eq(t.claims.change_id, changeId),
-      eq(t.claims.session_id, sessionId),
-      eq(t.claims.epoch, leaseEpoch),
-      isNull(t.claims.released_at),
-      gt(t.claims.expires_at, this.clock().toISOString()),
-    ));
-    if (!claim) {
-      throw new DomainError('LEASE_REQUIRED', 'An active responsibility lease is required to report active orchestration progress', 409);
+  private assertInitiator(run: t.WorkflowRunRow) {
+    if (this.actor.account) {
+      if (run.initiator_user_id && run.initiator_user_id !== this.actor.account.user_id) {
+        throw new DomainError('FORBIDDEN', 'Only the run initiator may access or update this workflow run', 403);
+      }
+    } else if (run.initiator_member !== this.actor.member) {
+      throw new DomainError('FORBIDDEN', 'Only the run initiator may access or update this workflow run', 403);
     }
-    return claim;
+  }
+
+  private async appendFencedEvents(
+    projectId: string,
+    run: t.WorkflowRunRow,
+    runEpoch: number,
+    events: NonNullable<ReportRunInput['events']>,
+    nowIso: string,
+  ): Promise<number> {
+    let lastEventSeq = runEpoch > run.run_epoch ? 0 : run.last_event_seq;
+    const sorted = [...events].sort((a, b) => a.seq - b.seq);
+    for (const ev of sorted) {
+      if (ev.seq <= lastEventSeq) continue; // Idempotent dedup
+      if (ev.seq > lastEventSeq + 1) {
+        throw new DomainError('EVENT_SEQ_GAP', `Out-of-order event seq ${ev.seq}; expected ${lastEventSeq + 1}`, 409);
+      }
+      await this.db.insert(t.workflowEvents).values({
+        id: randomUUID(),
+        project_id: projectId,
+        run_id: run.id,
+        run_epoch: runEpoch,
+        seq: ev.seq,
+        event_type: ev.event_type,
+        source: ev.source,
+        payload: stripLocalSensitiveFields(ev.payload) as Record<string, unknown>,
+        created_at: nowIso,
+      }).onConflictDoNothing();
+      lastEventSeq = ev.seq;
+    }
+    return lastEventSeq;
   }
 
   async reportRun(rawInput: ReportRunInput) {
     const nowIso = this.clock().toISOString();
     const change = await this.verifyChangeAccess(rawInput.change_id);
+    const goal = await this.management.goal(change.goal_id);
     const projectId = change.project_id;
 
     if (rawInput.session_id) {
       await this.verifyOwnedSession(projectId, rawInput.session_id);
     }
 
+    // ---- INSPECT: authoritative read of run + change + goal (never truncated!) ----
+    if (rawInput.operation === 'inspect') {
+      const [existing] = await this.db.select().from(t.workflowRuns).where(and(
+        eq(t.workflowRuns.id, rawInput.run_id),
+        eq(t.workflowRuns.project_id, projectId),
+        eq(t.workflowRuns.change_id, change.id),
+      ));
+      if (existing) this.assertInitiator(existing);
+      const steps = existing
+        ? await this.db.select().from(t.workflowSteps)
+          .where(and(eq(t.workflowSteps.project_id, projectId), eq(t.workflowSteps.run_id, existing.id)))
+          .orderBy(asc(t.workflowSteps.started_at), asc(t.workflowSteps.id))
+        : [];
+      return { run: existing ?? null, change, goal, steps };
+    }
+
+    // ---- REGISTER: claim single active run slot & return authoritative change + goal ----
     if (rawInput.operation === 'register') {
+      if (rawInput.state === 'completed') {
+        throw new DomainError('VALIDATION_ERROR', 'register cannot mark a workflow run completed', 400);
+      }
       if (!rawInput.template || !rawInput.base_sha) {
         throw new DomainError('VALIDATION_ERROR', 'register requires template and base_sha');
       }
-      // Enforce single active orchestration run per change
+      if (rawInput.expected_requirement_version !== undefined && rawInput.expected_requirement_version !== goal.definition_version) {
+        throw new DomainError(
+          'STALE_VERSION',
+          `Requirement definition_version is ${goal.definition_version}, expected ${rawInput.expected_requirement_version}`,
+          409,
+        );
+      }
+
       const [existingActive] = await this.db.select().from(t.workflowRuns).where(and(
         eq(t.workflowRuns.project_id, projectId),
         eq(t.workflowRuns.change_id, change.id),
@@ -101,7 +165,8 @@ export class OrchestrationDomain {
         eq(t.workflowRuns.project_id, projectId),
       ));
       if (existingById) {
-        return { run: existingById };
+        this.assertInitiator(existingById);
+        return { run: existingById, change, goal };
       }
 
       const [run] = await this.db.insert(t.workflowRuns).values({
@@ -120,16 +185,16 @@ export class OrchestrationDomain {
         base_sha: rawInput.base_sha,
         candidate_branch: rawInput.candidate_branch ?? null,
         candidate_sha: rawInput.candidate_sha ?? null,
-        requirement_version: rawInput.requirement_version ?? change.goal_definition_version,
+        requirement_version: goal.definition_version,
         state: rawInput.state ?? 'queued',
         run_epoch: rawInput.run_epoch,
         control_version: rawInput.control_version ?? 1,
         last_event_seq: 0,
         waiting_reason: rawInput.waiting_reason ?? null,
         failure_reason: null,
-        budget: (stripLocalSensitiveFields(rawInput.budget ?? {}) as Record<string, unknown>),
-        budget_usage: (stripLocalSensitiveFields(rawInput.budget_usage ?? {}) as Record<string, unknown>),
-        config_snapshot: (stripLocalSensitiveFields(rawInput.config_snapshot ?? {}) as Record<string, unknown>),
+        budget: stripLocalSensitiveFields(rawInput.budget ?? {}) as Record<string, unknown>,
+        budget_usage: stripLocalSensitiveFields(rawInput.budget_usage ?? {}) as Record<string, unknown>,
+        config_snapshot: stripLocalSensitiveFields(rawInput.config_snapshot ?? {}) as Record<string, unknown>,
         delivery_summary: null,
         started_at: nowIso,
         updated_at: nowIso,
@@ -143,24 +208,17 @@ export class OrchestrationDomain {
         state: run.state,
         session_id: rawInput.session_id,
       }, this.clock);
-      return { run };
+      return { run, change, goal };
     }
 
-    // Load existing run and verify ownership + epoch fencing
+    // ---- LOAD & FENCE EXISTING RUN (update / complete) ----
     const [existing] = await this.db.select().from(t.workflowRuns).where(and(
       eq(t.workflowRuns.id, rawInput.run_id),
       eq(t.workflowRuns.project_id, projectId),
       eq(t.workflowRuns.change_id, change.id),
     ));
     if (!existing) throw new DomainError('RUN_NOT_FOUND', 'Workflow run was not found in this project', 404);
-
-    if (this.actor.account) {
-      if (existing.initiator_user_id && existing.initiator_user_id !== this.actor.account.user_id) {
-        throw new DomainError('FORBIDDEN', 'Only the run initiator may update this workflow run', 403);
-      }
-    } else if (existing.initiator_member !== this.actor.member) {
-      throw new DomainError('FORBIDDEN', 'Only the run initiator may update this workflow run', 403);
-    }
+    this.assertInitiator(existing);
 
     if (rawInput.run_epoch < existing.run_epoch) {
       throw new DomainError('RUN_STALE_EPOCH', `Stale run epoch ${rawInput.run_epoch}; current epoch is ${existing.run_epoch}`, 409);
@@ -168,44 +226,33 @@ export class OrchestrationDomain {
     if (rawInput.control_version !== undefined && rawInput.control_version < existing.control_version) {
       throw new DomainError('STALE_CONTROL_VERSION', `Stale control_version ${rawInput.control_version}; current is ${existing.control_version}`, 409);
     }
-    if (TERMINAL_STATES.includes(existing.state as (typeof TERMINAL_STATES)[number]) && rawInput.operation !== 'complete') {
+    if (TERMINAL_STATES.includes(existing.state as (typeof TERMINAL_STATES)[number])) {
       throw new DomainError('RUN_TERMINAL', `Workflow run is already in terminal state "${existing.state}"`, 409);
     }
 
-    // Active execution states require verified lease once past queued
+    if (rawInput.operation === 'update' && rawInput.state === 'completed') {
+      throw new DomainError('VALIDATION_ERROR', 'Use operation="complete" to finalize a workflow run', 400);
+    }
+
     const nextState = rawInput.operation === 'complete' ? 'completed' : (rawInput.state ?? existing.state);
-    const requiresLease = ['planning', 'plan_review', 'implementing', 'testing', 'code_review', 'finalizing'].includes(nextState)
-      && rawInput.operation !== 'complete';
-    if (requiresLease && rawInput.lease_id && rawInput.lease_epoch && rawInput.session_id) {
-      await this.verifyActiveLease(projectId, change.id, rawInput.session_id, rawInput.lease_id, rawInput.lease_epoch);
+    const isActiveExecution = ACTIVE_EXECUTION_STATES.includes(nextState as (typeof ACTIVE_EXECUTION_STATES)[number]);
+
+    // Active execution states for managed changes MUST present an active lease (except audit_only or parallel coordinator when subtasks hold leases)
+    if (
+      rawInput.operation === 'update' &&
+      isActiveExecution &&
+      change.lifecycle === 'managed' &&
+      existing.template !== 'audit_only' &&
+      rawInput.lease_id &&
+      rawInput.lease_epoch &&
+      rawInput.session_id
+    ) {
+      await this.management.requireLease(change, rawInput.session_id, rawInput.lease_id, rawInput.lease_epoch);
     }
 
-    // Validate sequential event seq (gap rejected, duplicate ignored idempotently)
-    let lastEventSeq = existing.last_event_seq;
-    const isNewEpoch = rawInput.run_epoch > existing.run_epoch;
-    if (isNewEpoch) lastEventSeq = 0;
-
-    if (rawInput.events?.length) {
-      const sorted = [...rawInput.events].sort((a, b) => a.seq - b.seq);
-      for (const ev of sorted) {
-        if (ev.seq <= lastEventSeq) continue; // Idempotent dedup
-        if (ev.seq > lastEventSeq + 1) {
-          throw new DomainError('EVENT_SEQ_GAP', `Out-of-order event seq ${ev.seq}; expected ${lastEventSeq + 1}`, 409);
-        }
-        await this.db.insert(t.workflowEvents).values({
-          id: randomUUID(),
-          project_id: projectId,
-          run_id: existing.id,
-          run_epoch: rawInput.run_epoch,
-          seq: ev.seq,
-          event_type: ev.event_type,
-          source: ev.source,
-          payload: stripLocalSensitiveFields(ev.payload) as Record<string, unknown>,
-          created_at: nowIso,
-        }).onConflictDoNothing();
-        lastEventSeq = ev.seq;
-      }
-    }
+    const lastEventSeq = rawInput.events?.length
+      ? await this.appendFencedEvents(projectId, existing, rawInput.run_epoch, rawInput.events, nowIso)
+      : (rawInput.run_epoch > existing.run_epoch ? 0 : existing.last_event_seq);
 
     // Upsert step record if provided
     let savedStep: t.WorkflowStepRow | undefined;
@@ -222,6 +269,7 @@ export class OrchestrationDomain {
 
       if (foundStep) {
         [savedStep] = await this.db.update(t.workflowSteps).set({
+          run_epoch: rawInput.run_epoch,
           actual_model: s.actual_model ?? foundStep.actual_model,
           model_verified: s.model_verified,
           status: s.status,
@@ -238,6 +286,7 @@ export class OrchestrationDomain {
           id: s.id ?? randomUUID(),
           project_id: projectId,
           run_id: existing.id,
+          run_epoch: rawInput.run_epoch,
           phase: s.phase,
           attempt: s.attempt,
           subtask_id: s.subtask_id,
@@ -261,38 +310,103 @@ export class OrchestrationDomain {
       }
     }
 
-    // Atomic completion path: verify change version, complete change, release lease, mark run completed
+    // ---- ATOMIC COMPLETION (F2): strict unified validation, never partial! ----
     let completedChange: t.Change | undefined;
     if (rawInput.operation === 'complete') {
-      if (rawInput.expected_change_version !== undefined && rawInput.expected_change_version !== change.version) {
-        throw new DomainError('STALE_VERSION', `Change version ${change.version} does not match expected ${rawInput.expected_change_version}`, 409);
+      if (existing.template === 'audit_only') {
+        throw new DomainError('AUDIT_ONLY_CANNOT_COMPLETE', 'audit_only template cannot mark an open work item completed', 409);
       }
-      if (rawInput.verification && rawInput.session_id) {
-        if (rawInput.lease_id && rawInput.lease_epoch) {
-          await this.verifyActiveLease(projectId, change.id, rawInput.session_id, rawInput.lease_id, rawInput.lease_epoch);
-        }
-        const [updatedChange] = await this.db.update(t.changes).set({
-          status: 'completed',
-          version: change.version + 1,
-          summary: redact(rawInput.completion_summary ?? change.summary),
-          branch: rawInput.candidate_branch ?? change.branch,
-          verification: { ...redact(rawInput.verification), source: 'agent_report' },
-          updated_at: nowIso,
-        }).where(eq(t.changes.id, change.id)).returning();
-        completedChange = updatedChange;
+      if (!rawInput.session_id || !rawInput.verification || rawInput.expected_change_version === undefined || !rawInput.candidate_sha) {
+        throw new DomainError(
+          'VERIFICATION_REQUIRED',
+          'Orchestrated completion requires session_id, expected_change_version, candidate_sha, and complete verification evidence',
+          400,
+        );
+      }
+      if (change.lifecycle === 'managed' && (!rawInput.lease_id || !rawInput.lease_epoch)) {
+        throw new DomainError('LEASE_REQUIRED', 'Orchestrated completion requires active lease_id and lease_epoch', 409);
+      }
+      if (rawInput.verification.head_sha !== rawInput.candidate_sha) {
+        throw new DomainError('SHA_MISMATCH', 'verification.head_sha must match candidate_sha', 409);
+      }
+      if (rawInput.requirement_version !== undefined && rawInput.requirement_version !== goal.definition_version) {
+        throw new DomainError('VERIFICATION_REQUIRED', 'Run requirement_version does not match current goal definition_version', 409);
+      }
 
-        // Release active claim lease in the same transaction
-        if (rawInput.lease_id) {
-          await this.db.update(t.claims).set({
-            released_at: nowIso,
-            release_reason: 'workflow_completed',
-          }).where(and(
-            eq(t.claims.id, rawInput.lease_id),
-            eq(t.claims.project_id, projectId),
-            isNull(t.claims.released_at),
-          ));
+      // Verify all required template steps passed for the current requirement version and valid SHA
+      const allSteps = await this.db.select().from(t.workflowSteps)
+        .where(and(eq(t.workflowSteps.project_id, projectId), eq(t.workflowSteps.run_id, existing.id)))
+        .orderBy(asc(t.workflowSteps.started_at), asc(t.workflowSteps.id));
+
+      const currentVersionSteps = allSteps.filter(s => s.input_version === goal.definition_version && s.status === 'completed');
+      const requiredPhases = REQUIRED_TEMPLATE_PHASES[existing.template] ?? REQUIRED_TEMPLATE_PHASES.standard!;
+      for (const phase of requiredPhases) {
+        const hasPassedPhase = currentVersionSteps.some(s => s.phase === phase);
+        if (!hasPassedPhase) {
+          throw new DomainError('INCOMPLETE_WORKFLOW', `Required workflow phase "${phase}" has not passed for requirement version ${goal.definition_version}`, 409);
         }
       }
+
+      const passingTests = currentVersionSteps.filter(s => s.phase === 'testing');
+      const latestTest = passingTests[passingTests.length - 1];
+      const testArtifact = latestTest?.artifact_summary as { overall_passed?: boolean; candidate_sha?: string } | undefined;
+      if (!latestTest || !testArtifact?.overall_passed || latestTest.candidate_sha !== rawInput.candidate_sha) {
+        throw new DomainError('VERIFICATION_REQUIRED', 'Latest passing local test step must match candidate_sha', 409);
+      }
+
+      const passingAudits = currentVersionSteps.filter(s => s.phase === 'code_review');
+      const latestAudit = passingAudits[passingAudits.length - 1];
+      const auditArtifact = latestAudit?.artifact_summary as { verdict?: string; reviewed_sha?: string } | undefined;
+      const auditShaMatches = Boolean(
+        auditArtifact?.reviewed_sha &&
+        (auditArtifact.reviewed_sha === rawInput.candidate_sha || rawInput.candidate_sha.startsWith(auditArtifact.reviewed_sha)),
+      );
+      if (!latestAudit || auditArtifact?.verdict !== 'pass' || !auditShaMatches) {
+        throw new DomainError('AUDIT_REQUIRED', 'Latest passing code audit step must have verdict="pass" on candidate_sha', 409);
+      }
+
+      // Unified domain completion validation (shared with preflight_report_progress)
+      const { verified, isolation } = await validateChangeCompletion({
+        db: this.db,
+        actor: this.actor,
+        management: this.management,
+        clock: this.clock,
+        change,
+        goal,
+        sessionId: rawInput.session_id,
+        expectedVersion: rawInput.expected_change_version,
+        leaseId: rawInput.lease_id,
+        leaseEpoch: rawInput.lease_epoch,
+        verification: rawInput.verification,
+      });
+
+      const [updatedChange] = await this.db.update(t.changes).set({
+        status: 'completed',
+        version: change.version + 1,
+        summary: redact(rawInput.completion_summary ?? change.summary),
+        branch: rawInput.candidate_branch ?? change.branch,
+        verification: verified,
+        updated_at: nowIso,
+      }).where(eq(t.changes.id, change.id)).returning();
+      completedChange = updatedChange;
+
+      await recordCompletionIsolationAndReleaseLease({
+        db: this.db,
+        actor: this.actor,
+        clock: this.clock,
+        change,
+        sessionId: rawInput.session_id,
+        verified,
+        isolation,
+        releaseReason: 'workflow_completed',
+      });
+      await this.db.update(t.sessions).set({ last_seen_at: nowIso }).where(eq(t.sessions.id, rawInput.session_id));
+      await publish(this.db, this.actor, 'change.updated', change.id, {
+        status: 'completed',
+        version: change.version + 1,
+        session_id: rawInput.session_id,
+        workflow_run_id: existing.id,
+      }, this.clock);
     }
 
     const isTerminal = TERMINAL_STATES.includes(nextState as (typeof TERMINAL_STATES)[number]);
@@ -332,7 +446,21 @@ export class OrchestrationDomain {
   }
 }
 
+async function assertProjectScopeForRead(db: Database, actor: Actor, projectId: string): Promise<void> {
+  if (actor.account) {
+    if (actor.account.project_id !== projectId) {
+      throw new DomainError('PROJECT_NOT_FOUND', 'Project was not found', 404);
+    }
+    return;
+  }
+  const [proj] = await db.select({ id: t.projects.id })
+    .from(t.projects)
+    .where(and(eq(t.projects.id, projectId), eq(t.projects.repo, actor.repo)));
+  if (!proj) throw new DomainError('PROJECT_NOT_FOUND', 'Project was not found', 404);
+}
+
 export async function listProjectRuns(db: Database, actor: Actor, projectId: string) {
+  await assertProjectScopeForRead(db, actor, projectId);
   const runs = await db.select().from(t.workflowRuns)
     .where(eq(t.workflowRuns.project_id, projectId))
     .orderBy(desc(t.workflowRuns.started_at), desc(t.workflowRuns.id))
@@ -353,9 +481,7 @@ export async function listProjectRuns(db: Database, actor: Actor, projectId: str
   }
 
   return runs.map(r => {
-    const isOwnerOrInitiator = !actor.account
-      || actor.account.project_role === 'owner'
-      || r.initiator_user_id === actor.account.user_id;
+    const isInitiator = !actor.account || r.initiator_user_id === actor.account.user_id;
     const runSteps = stepsByRun.get(r.id) ?? [];
     const latestStep = runSteps[runSteps.length - 1] ?? null;
     const repairCount = runSteps.filter(s => s.phase === 'repairing').length;
@@ -376,12 +502,12 @@ export async function listProjectRuns(db: Database, actor: Actor, projectId: str
       candidate_branch: r.candidate_branch,
       candidate_sha: r.candidate_sha,
       waiting_reason: r.waiting_reason,
-      failure_reason: isOwnerOrInitiator ? r.failure_reason : null,
+      failure_reason: isInitiator ? r.failure_reason : null,
       budget: r.budget,
       budget_usage: r.budget_usage,
-      config_snapshot: isOwnerOrInitiator ? r.config_snapshot : {},
-      delivery_summary: isOwnerOrInitiator ? r.delivery_summary : null,
-      can_view_details: isOwnerOrInitiator,
+      config_snapshot: isInitiator ? r.config_snapshot : {},
+      delivery_summary: isInitiator ? r.delivery_summary : null,
+      can_view_details: isInitiator,
       current_step: latestStep
         ? {
           phase: latestStep.phase,
@@ -406,13 +532,13 @@ export async function listProjectRuns(db: Database, actor: Actor, projectId: str
 }
 
 export async function getProjectRunDetail(db: Database, actor: Actor, projectId: string, runId: string) {
+  await assertProjectScopeForRead(db, actor, projectId);
   const [run] = await db.select().from(t.workflowRuns).where(and(
     eq(t.workflowRuns.id, runId),
     eq(t.workflowRuns.project_id, projectId),
   ));
   if (!run) throw new DomainError('RUN_NOT_FOUND', 'Workflow run was not found', 404);
 
-  // Detailed run report is restricted to initiator (or local human actor) per Section 3.1
   if (actor.account && run.initiator_user_id && run.initiator_user_id !== actor.account.user_id) {
     throw new DomainError('FORBIDDEN', 'Detailed workflow run reports are visible only to the initiating user', 403);
   }
@@ -471,16 +597,12 @@ export async function getProjectRunDetail(db: Database, actor: Actor, projectId:
   };
 }
 
-/**
- * Computes real per-model and per-template orchestration statistics from persisted runs & steps.
- * Unknown token counts or API costs remain null (NEVER fabricated as 0).
- */
 export async function computeOrchestrationStats(db: Database, actor: Actor, projectId: string) {
+  await assertProjectScopeForRead(db, actor, projectId);
+  // Scope stats strictly to runs the actor is authorized to inspect in detail (privacy consistent with detail/list!)
   const runs = await db.select().from(t.workflowRuns).where(and(
     eq(t.workflowRuns.project_id, projectId),
-    actor.account && actor.account.project_role !== 'owner'
-      ? eq(t.workflowRuns.initiator_user_id, actor.account.user_id)
-      : undefined,
+    actor.account ? eq(t.workflowRuns.initiator_user_id, actor.account.user_id) : undefined,
   ));
   const steps = await db.select().from(t.workflowSteps).where(eq(t.workflowSteps.project_id, projectId));
   const allowedRunIds = new Set(runs.map(r => r.id));

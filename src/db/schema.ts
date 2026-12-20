@@ -319,6 +319,7 @@ export const workflowSteps = pgTable('workflow_steps', {
   id: uuid('id').primaryKey(),
   project_id: uuid('project_id').notNull().references(() => projects.id),
   run_id: uuid('run_id').notNull().references(() => workflowRuns.id),
+  run_epoch: integer('run_epoch').notNull().default(1),
   phase: text('phase').notNull(),
   attempt: integer('attempt').notNull(),
   subtask_id: text('subtask_id').notNull().default(''),

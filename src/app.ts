@@ -1,7 +1,7 @@
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { readdirSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { and, eq, sql } from 'drizzle-orm';
+import { eq, sql } from 'drizzle-orm';
 import { Hono, type Context, type MiddlewareHandler } from 'hono';
 import { getCookie, setCookie, deleteCookie } from 'hono/cookie';
 import { bodyLimit } from 'hono/body-limit';
@@ -718,12 +718,7 @@ export function createApp(options: AppOptions) {
       const { projectAccess: pa, web } = requireAccountsMode(c);
       return pa.resolveWebActorForProject(web.user.id, projectId);
     }
-    const actor = c.get('actor')!;
-    const [proj] = await options.service.db.select({ id: t.projects.id })
-      .from(t.projects)
-      .where(and(eq(t.projects.id, projectId), eq(t.projects.repo, actor.repo)));
-    if (!proj) throw new DomainError('PROJECT_NOT_FOUND', 'Project was not found', 404);
-    return actor;
+    return c.get('actor')!;
   };
 
   app.get('/api/v1/projects/:id/runs', async c => {
