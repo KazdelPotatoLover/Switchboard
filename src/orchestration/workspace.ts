@@ -28,6 +28,13 @@ export type ManagedWorktree = {
   created_at: string;
 };
 
+export type WorktreeScopeParams = {
+  worktreePath: string;
+  baseSha: string;
+  allowedWritePaths: string[];
+  denyWritePaths: string[];
+};
+
 export type WorktreeDiffInspection = {
   head_sha: string;
   dirty: boolean;
@@ -138,12 +145,7 @@ function parseNameStatusZ(output: string): string[] {
  * staged index, unstaged worktree, and untracked files. Handles additions, modifications,
  * deletions, renames/copies (both old and new paths), sensitive paths, and symlink escapes.
  */
-export async function inspectWorktreeChanges(params: {
-  worktreePath: string;
-  baseSha: string;
-  allowedWritePaths: string[];
-  denyWritePaths: string[];
-}): Promise<WorktreeDiffInspection> {
+export async function inspectWorktreeChanges(params: WorktreeScopeParams): Promise<WorktreeDiffInspection> {
   const headSha = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: params.worktreePath, timeout: 5000 })).stdout.trim();
   const statusOut = (await execFileAsync('git', ['status', '--porcelain=v1', '-uall', '-z'], { cwd: params.worktreePath, timeout: 5000 })).stdout;
 
@@ -220,19 +222,10 @@ export async function inspectWorktreeChanges(params: {
  * pre-test, pre-audit, and pre-finalization checkpoints (R06).
  * Never deletes user files, reverts user commits, or widens allowlists.
  */
-export async function verifyCandidateWorktreeScope(params: {
-  worktreePath: string;
-  baseSha: string;
-  allowedWritePaths: string[];
-  denyWritePaths: string[];
-  stageLabel: string;
-}): Promise<{ ok: true; inspection: WorktreeDiffInspection } | { ok: false; inspection: WorktreeDiffInspection; reason: string }> {
-  const inspection = await inspectWorktreeChanges({
-    worktreePath: params.worktreePath,
-    baseSha: params.baseSha,
-    allowedWritePaths: params.allowedWritePaths,
-    denyWritePaths: params.denyWritePaths,
-  });
+export async function verifyCandidateWorktreeScope(
+  params: WorktreeScopeParams & { stageLabel: string },
+): Promise<{ ok: true; inspection: WorktreeDiffInspection } | { ok: false; inspection: WorktreeDiffInspection; reason: string }> {
+  const inspection = await inspectWorktreeChanges(params);
   if (inspection.violations.length > 0) {
     return {
       ok: false,
@@ -243,19 +236,10 @@ export async function verifyCandidateWorktreeScope(params: {
   return { ok: true, inspection };
 }
 
-export async function createCheckpointCommit(params: {
-  worktreePath: string;
-  baseSha: string;
-  allowedWritePaths: string[];
-  denyWritePaths: string[];
-  message: string;
-}): Promise<{ committed: boolean; sha: string; changed_files: string[] }> {
-  const inspection = await inspectWorktreeChanges({
-    worktreePath: params.worktreePath,
-    baseSha: params.baseSha,
-    allowedWritePaths: params.allowedWritePaths,
-    denyWritePaths: params.denyWritePaths,
-  });
+export async function createCheckpointCommit(
+  params: WorktreeScopeParams & { message: string },
+): Promise<{ committed: boolean; sha: string; changed_files: string[] }> {
+  const inspection = await inspectWorktreeChanges(params);
   if (inspection.violations.length > 0) {
     throw new Error(`Refusing checkpoint commit due to scope violations: ${inspection.violations.map(v => `${v.file} (${v.reason})`).join('; ')}`);
   }

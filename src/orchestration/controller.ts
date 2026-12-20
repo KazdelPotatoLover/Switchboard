@@ -10,6 +10,7 @@ import {
   enqueueRunControlCommand,
   findActiveLocalRunForChange,
   isPidAlive,
+  isRunServerRegistered,
   listLocalRunJournals,
   loadControlQueue,
   loadRunJournal,
@@ -145,6 +146,8 @@ export function launchLocalOrchestrationRun(
     start_request_id: input.request_id,
     start_params_hash: paramsHash,
     server_url: conn?.server_url,
+    server_registered: false,
+    confirmed_server_epoch: 1,
     instance_id: conn?.instance_id,
     user_id: conn?.user_id,
     membership_id: conn?.membership_id,
@@ -185,6 +188,7 @@ export function launchLocalOrchestrationRun(
     pending_controls: [],
     pending_memory_writes: [],
     parallel_subtasks: [],
+    pending_resume: null,
     pending_server_cancel: null,
     pending_completion: null,
     delivery_report: null,
@@ -323,28 +327,18 @@ export function applyLocalRunControl(input: LocalRunControlInput) {
   if (!ownerAlive && !duplicate) {
     if (input.action === 'cancel' && ['queued', 'paused', 'waiting_input', 'recovery_required', 'cancelling', 'finalizing'].includes(journal.state)) {
       const reason = input.reason ?? 'Cancelled by user';
-      const hasServerConn = (() => {
-        try {
-          readConnection(input.cwd);
-          return true;
-        } catch {
-          return false;
-        }
-      })();
-      const wasRegisteredOnServer = hasServerConn && !(
-        journal.state === 'queued' &&
-        !journal.executor_session_id &&
-        journal.steps.length === 0 &&
-        journal.events.length === 0
-      );
+      // R18: Determine server registration from persisted journal metadata, NEVER by guessing from connection.json parse errors!
+      const wasRegisteredOnServer = isRunServerRegistered(journal);
       if (wasRegisteredOnServer) {
-        // R07: Do NOT claim final `cancelled` until the server confirms!
+        // R07 + R18: Do NOT claim final `cancelled` until the server confirms!
         journal.control_version += 1;
         journal.state = 'cancelling';
         journal.waiting_reason = `Cancellation pending server sync: ${reason}`;
         journal.pending_server_cancel = {
           request_id: input.request_id,
           reason,
+          target_run_epoch: journal.confirmed_server_epoch ?? journal.run_epoch,
+          target_control_version: journal.control_version,
           created_at: new Date().toISOString(),
         };
         saveRunJournal(input.cwd, journal);

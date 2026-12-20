@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { readConnection } from '../client/connection.js';
 import {
   appendRunEvent,
+  isRunServerRegistered,
   listLocalRunJournals,
   loadRunJournal,
   lockRunJournal,
@@ -54,22 +55,34 @@ export async function syncOfflineRunCancellation(params: {
     const pendingCancel = journal.pending_server_cancel ?? {
       request_id: randomUUID(),
       reason: journal.waiting_reason ?? 'Cancelled by user while offline',
+      target_run_epoch: journal.confirmed_server_epoch ?? journal.run_epoch,
+      target_control_version: journal.control_version,
       created_at: new Date().toISOString(),
     };
     journal.pending_server_cancel = pendingCancel;
+    const registeredOnServer = isRunServerRegistered(journal);
 
     let reporter = params.reporter;
     if (!reporter) {
       let conn;
       try {
         conn = readConnection(params.cwd);
-      } catch {
-        // Pure offline local-only repo without server connection
+      } catch (err) {
+        if (registeredOnServer) {
+          // R18: NEVER falsely mark a server-registered run `cancelled` when connection.json is missing or corrupt!
+          const msg = `Cannot read .preflight/connection.json: ${err instanceof Error ? err.message : String(err)}`;
+          journal.state = 'cancelling';
+          journal.waiting_reason = `Cancellation pending server sync: ${msg}`;
+          journal.pending_server_cancel = { ...pendingCancel, last_error: msg };
+          saveRunJournal(params.cwd, journal);
+          return { run_id: journal.run_id, state: 'cancelling', synced: false, error: msg };
+        }
+        // Pure offline local-only run that was never bound/registered with any server
         journal.state = 'cancelled';
         journal.completed_at = journal.completed_at ?? new Date().toISOString();
         journal.pending_server_cancel = null;
         for (const pc of readPendingControlCommands(params.cwd, journal.run_id).filter(c => c.action === 'cancel')) {
-          markControlCommandOutcome(params.cwd, journal.run_id, pc.id, 'applied', 'Cancelled offline (no server connection)');
+          markControlCommandOutcome(params.cwd, journal.run_id, pc.id, 'applied', 'Cancelled offline (local-only run)');
         }
         saveRunJournal(params.cwd, journal);
         return { run_id: journal.run_id, state: 'cancelled', synced: true };
@@ -92,7 +105,8 @@ export async function syncOfflineRunCancellation(params: {
       const res = await reporter.cancelRunOnServer({
         runId: journal.run_id,
         changeId: journal.change_id,
-        controlVersion: journal.control_version,
+        expectedRunEpoch: pendingCancel.target_run_epoch ?? journal.confirmed_server_epoch ?? journal.run_epoch,
+        controlVersion: pendingCancel.target_control_version ?? journal.control_version,
         reason: pendingCancel.reason,
         requestId: pendingCancel.request_id,
       });
@@ -111,6 +125,19 @@ export async function syncOfflineRunCancellation(params: {
         appendRunEvent(journal, 'run.cancel_reconciled_completed', 'local_executor', {});
         saveRunJournal(params.cwd, journal);
         return { run_id: journal.run_id, state: 'completed', synced: true, reconciled_completed: true };
+      }
+      if (res.outcome === 'stale_epoch') {
+        const remoteEpoch = res.serverInspection?.run?.run_epoch;
+        const msg = `Offline cancellation rejected: server run already advanced to epoch ${remoteEpoch ?? 'newer'}`;
+        journal.state = 'recovery_required';
+        journal.waiting_reason = msg;
+        journal.pending_server_cancel = null;
+        for (const pc of pendingCancels) {
+          markControlCommandOutcome(params.cwd, journal.run_id, pc.id, 'rejected', msg);
+        }
+        appendRunEvent(journal, 'run.cancel_rejected_stale_epoch', 'local_executor', { remote_epoch: remoteEpoch ?? null });
+        saveRunJournal(params.cwd, journal);
+        return { run_id: journal.run_id, state: 'recovery_required', synced: false, error: msg };
       }
 
       journal.state = 'cancelled';

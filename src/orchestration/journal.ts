@@ -107,10 +107,22 @@ export type ParallelSubtaskState = z.infer<typeof parallelSubtaskStateSchema>;
 export const pendingServerCancelSchema = z.object({
   request_id: z.uuid(),
   reason: z.string().max(1000),
+  target_run_epoch: z.number().int().positive().optional(),
+  target_control_version: z.number().int().positive().optional(),
   created_at: z.string(),
   last_error: z.string().optional(),
 }).strict();
 export type PendingServerCancel = z.infer<typeof pendingServerCancelSchema>;
+
+export const pendingResumeRequestSchema = z.object({
+  request_id: z.uuid(),
+  expected_server_epoch: z.number().int().positive(),
+  target_epoch: z.number().int().positive(),
+  session_id: z.uuid().nullable().default(null),
+  created_at: z.string(),
+  last_error: z.string().optional(),
+}).strict();
+export type PendingResumeRequest = z.infer<typeof pendingResumeRequestSchema>;
 
 export const pendingCompletionPayloadSchema = z.object({
   request_id: z.uuid(),
@@ -139,6 +151,8 @@ export const orchestrationRunJournalSchema = z.object({
   start_request_id: z.uuid().optional(),
   start_params_hash: z.string().optional(),
   server_url: z.string().optional(),
+  server_registered: z.boolean().default(false),
+  confirmed_server_epoch: z.number().int().positive().optional(),
   instance_id: z.uuid().optional(),
   user_id: z.uuid().optional(),
   membership_id: z.uuid().optional(),
@@ -184,6 +198,7 @@ export const orchestrationRunJournalSchema = z.object({
   pending_controls: z.array(runControlCommandSchema).default([]),
   pending_memory_writes: z.array(pendingMemoryWriteSchema).default([]),
   parallel_subtasks: z.array(parallelSubtaskStateSchema).default([]),
+  pending_resume: pendingResumeRequestSchema.nullable().default(null),
   pending_server_cancel: pendingServerCancelSchema.nullable().default(null),
   pending_completion: pendingCompletionPayloadSchema.nullable().default(null),
   delivery_report: z.record(z.string(), z.unknown()).nullable().default(null),
@@ -397,4 +412,40 @@ export function isPidAlive(pid: number): boolean {
   } catch {
     return false;
   }
+}
+
+/**
+ * Returns true if this run was registered with (or bound to) a Preflight server,
+ * independent of whether `.preflight/connection.json` is currently readable (R18).
+ */
+export function isRunServerRegistered(journal: OrchestrationRunJournal): boolean {
+  if (journal.server_registered) return true;
+  if (journal.executor_session_id) return true;
+  if (journal.server_url) {
+    // Only consider a pre-seeded queued run unregistered if it has never started any session, step, or server event
+    if (journal.state === 'queued' && journal.steps.length === 0 && journal.events.length === 0) {
+      return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Computes the next strictly positive (>= 1) monotonic attempt number for a given
+ * (phase, subtaskId) across all historical steps in the run journal (R11).
+ * Independent from repair budget counters so pause/resume retries NEVER produce attempt <= 0.
+ */
+export function nextStepAttempt(
+  journal: OrchestrationRunJournal,
+  phase: RunStepRecord['phase'],
+  subtaskId = '',
+): number {
+  let maxAttempt = 0;
+  for (const s of journal.steps) {
+    if (s.phase === phase && s.subtask_id === subtaskId && s.attempt > maxAttempt) {
+      maxAttempt = s.attempt;
+    }
+  }
+  return maxAttempt + 1;
 }
