@@ -1,7 +1,7 @@
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { readdirSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { eq, sql } from 'drizzle-orm';
+import { and, eq, sql } from 'drizzle-orm';
 import { Hono, type Context, type MiddlewareHandler } from 'hono';
 import { getCookie, setCookie, deleteCookie } from 'hono/cookie';
 import { bodyLimit } from 'hono/body-limit';
@@ -13,6 +13,7 @@ import { authenticate, type Credential } from './config.js';
 import * as t from './db/schema.js';
 import { DomainError, schemas, type Actor, type Action } from './domain/contracts.js';
 import { ACTION_POLICIES } from './domain/permissions.js';
+import { computeOrchestrationStats, getProjectRunDetail, listProjectRuns } from './domain/orchestration.js';
 import type { CollaborationService } from './domain/service.js';
 import { handleMcp } from './mcp/server.js';
 
@@ -710,6 +711,43 @@ export function createApp(options: AppOptions) {
       actor = c.get('actor')!;
     }
     return c.json({ data: await options.service.readFindings(actor, q), meta: { request_id: c.get('requestId') } });
+  });
+
+  const resolveProjectActor = async (c: Context<AppEnvironment>, projectId: string): Promise<Actor> => {
+    if (authMode === 'accounts') {
+      const { projectAccess: pa, web } = requireAccountsMode(c);
+      return pa.resolveWebActorForProject(web.user.id, projectId);
+    }
+    const actor = c.get('actor')!;
+    const [proj] = await options.service.db.select({ id: t.projects.id })
+      .from(t.projects)
+      .where(and(eq(t.projects.id, projectId), eq(t.projects.repo, actor.repo)));
+    if (!proj) throw new DomainError('PROJECT_NOT_FOUND', 'Project was not found', 404);
+    return actor;
+  };
+
+  app.get('/api/v1/projects/:id/runs', async c => {
+    const projectId = uuidSchema.parse(c.req.param('id'));
+    const actor = await resolveProjectActor(c, projectId);
+    const runs = await listProjectRuns(options.service.db, actor, projectId);
+    return c.json({ data: { runs }, meta: { request_id: c.get('requestId') } });
+  });
+
+  app.get('/api/v1/projects/:id/runs/:runId', async c => {
+    const projectId = uuidSchema.parse(c.req.param('id'));
+    const runId = uuidSchema.parse(c.req.param('runId'));
+    const actor = await resolveProjectActor(c, projectId);
+    const { etag, data } = await getProjectRunDetail(options.service.db, actor, projectId, runId);
+    c.header('ETag', etag);
+    if (c.req.header('if-none-match') === etag) return c.body(null, 304);
+    return c.json({ data, meta: { request_id: c.get('requestId') } });
+  });
+
+  app.get('/api/v1/projects/:id/orchestration/stats', async c => {
+    const projectId = uuidSchema.parse(c.req.param('id'));
+    const actor = await resolveProjectActor(c, projectId);
+    const stats = await computeOrchestrationStats(options.service.db, actor, projectId);
+    return c.json({ data: stats, meta: { request_id: c.get('requestId') } });
   });
 
   app.get('/api/v1/context', async c => {

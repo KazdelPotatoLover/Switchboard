@@ -282,3 +282,76 @@ export const deliveries = pgTable('event_deliveries', {
   event_id: uuid('event_id').notNull().references(() => coordinationEvents.id), session_id: uuid('session_id').notNull().references(() => sessions.id),
   created_at: timestamp('created_at', { withTimezone: true, mode: 'string' }).notNull(), acked_at: timestamp('acked_at', { withTimezone: true, mode: 'string' }), outcome: text('outcome'), observed_version: integer('observed_version'),
 });
+
+export const workflowRuns = pgTable('workflow_runs', {
+  id: uuid('id').primaryKey(),
+  repo: text('repo').notNull(),
+  project_id: uuid('project_id').notNull().references(() => projects.id),
+  change_id: uuid('change_id').notNull().references(() => changes.id),
+  goal_id: uuid('goal_id').notNull().references(() => goals.id),
+  initiator_member: text('initiator_member').notNull(),
+  initiator_user_id: uuid('initiator_user_id').references(() => users.id),
+  membership_id: uuid('membership_id').references(() => projectMemberships.id),
+  credential_id: uuid('credential_id').references(() => agentCredentials.id),
+  executor_session_id: uuid('executor_session_id'),
+  template: text('template').notNull(),
+  template_version: integer('template_version').notNull().default(1),
+  base_sha: text('base_sha').notNull(),
+  candidate_branch: text('candidate_branch'),
+  candidate_sha: text('candidate_sha'),
+  requirement_version: integer('requirement_version').notNull().default(1),
+  state: text('state').notNull(),
+  run_epoch: integer('run_epoch').notNull().default(1),
+  control_version: integer('control_version').notNull().default(1),
+  last_event_seq: integer('last_event_seq').notNull().default(0),
+  waiting_reason: text('waiting_reason'),
+  failure_reason: text('failure_reason'),
+  budget: jsonb('budget').$type<Record<string, unknown>>().notNull().default({}),
+  budget_usage: jsonb('budget_usage').$type<Record<string, unknown>>().notNull().default({}),
+  config_snapshot: jsonb('config_snapshot').$type<Record<string, unknown>>().notNull().default({}),
+  delivery_summary: jsonb('delivery_summary').$type<Record<string, unknown> | null>(),
+  started_at: timestamp('started_at', { withTimezone: true, mode: 'string' }).defaultNow().notNull(),
+  updated_at: timestamp('updated_at', { withTimezone: true, mode: 'string' }).defaultNow().notNull(),
+  completed_at: timestamp('completed_at', { withTimezone: true, mode: 'string' }),
+});
+
+export const workflowSteps = pgTable('workflow_steps', {
+  id: uuid('id').primaryKey(),
+  project_id: uuid('project_id').notNull().references(() => projects.id),
+  run_id: uuid('run_id').notNull().references(() => workflowRuns.id),
+  phase: text('phase').notNull(),
+  attempt: integer('attempt').notNull(),
+  subtask_id: text('subtask_id').notNull().default(''),
+  role: text('role').notNull(),
+  provider_id: text('provider_id').notNull(),
+  runtime_kind: text('runtime_kind').notNull(),
+  requested_model: text('requested_model').notNull(),
+  actual_model: text('actual_model'),
+  model_verified: boolean('model_verified').notNull().default(false),
+  input_version: integer('input_version').notNull().default(1),
+  status: text('status').notNull(),
+  artifact_summary: jsonb('artifact_summary').$type<Record<string, unknown>>().notNull().default({}),
+  candidate_sha: text('candidate_sha'),
+  duration_ms: integer('duration_ms'),
+  usage: jsonb('usage').$type<Record<string, unknown> | null>(),
+  failure_code: text('failure_code'),
+  failure_message: text('failure_message'),
+  started_at: timestamp('started_at', { withTimezone: true, mode: 'string' }).defaultNow().notNull(),
+  completed_at: timestamp('completed_at', { withTimezone: true, mode: 'string' }),
+});
+
+export const workflowEvents = pgTable('workflow_events', {
+  id: uuid('id').primaryKey(),
+  project_id: uuid('project_id').notNull().references(() => projects.id),
+  run_id: uuid('run_id').notNull().references(() => workflowRuns.id),
+  run_epoch: integer('run_epoch').notNull(),
+  seq: integer('seq').notNull(),
+  event_type: text('event_type').notNull(),
+  source: text('source').notNull(),
+  payload: jsonb('payload').$type<Record<string, unknown>>().notNull().default({}),
+  created_at: timestamp('created_at', { withTimezone: true, mode: 'string' }).defaultNow().notNull(),
+});
+
+export type WorkflowRunRow = typeof workflowRuns.$inferSelect;
+export type WorkflowStepRow = typeof workflowSteps.$inferSelect;
+export type WorkflowEventRow = typeof workflowEvents.$inferSelect;

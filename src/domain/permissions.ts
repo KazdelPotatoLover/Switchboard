@@ -298,6 +298,18 @@ export const ACTION_POLICIES: Record<Action, ActionPermissionPolicy> = {
     lockScope: 'none',
     legacyRepoCoupling: 'Omitted project_id searched entire repo; amendments query lacked project_id.',
   },
+  preflight_report_run: {
+    action: 'preflight_report_run',
+    exposedOnMcp: true,
+    exposedOnWebTools: false,
+    accountModeEnabled: true,
+    allowedWebRoles: [],
+    allowedAgentRoles: ['project_agent'],
+    resourceScope: 'project_change',
+    ownershipRule: 'Local executor reports sanitized workflow run state, per-step actual model attribution, and epoch/sequence-fenced events; enforces single active run per change, lease/session ownership, and atomic completion.',
+    lockScope: 'project',
+    legacyRepoCoupling: 'None; project-scoped from inception.',
+  },
   resolve_decision: {
     action: 'resolve_decision',
     exposedOnMcp: false,

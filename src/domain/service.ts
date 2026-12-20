@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { and, asc, eq, gt, inArray, desc, isNull, isNotNull, or, sql } from 'drizzle-orm';
+import { and, asc, eq, gt, inArray, desc, isNull, isNotNull, notInArray, or, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import type { Database, QueryDatabase } from '../db/client.js';
 import * as t from '../db/schema.js';
@@ -8,6 +8,7 @@ import { changeScopeHash, evaluateRelations, projectRelatedWork, relatedWork, ty
 import { queryRankedProjectKnowledge } from './knowledge.js';
 import { Reliability, publish } from './reliability.js';
 import { Management } from './management.js';
+import { OrchestrationDomain } from './orchestration.js';
 
 const now = () => new Date().toISOString();
 const openDecisionStatuses = ['negotiating', 'deferred', 'needs_input'];
@@ -633,6 +634,18 @@ export class CollaborationService {
           throw new DomainError('INVALID_TRANSITION', `Cannot change ${change.status} to ${data.status}`, 409);
         }
         if (data.status === 'completed') {
+          const [activeRun] = await db.select().from(t.workflowRuns).where(and(
+            eq(t.workflowRuns.project_id, change.project_id),
+            eq(t.workflowRuns.change_id, change.id),
+            notInArray(t.workflowRuns.state, ['completed', 'cancelled', 'failed']),
+          ));
+          if (activeRun && (data.workflow_run_id !== activeRun.id || data.workflow_run_epoch !== activeRun.run_epoch)) {
+            throw new DomainError(
+              'ORCHESTRATION_ACTIVE',
+              `Change ${change.id} is governed by active workflow run ${activeRun.id}; entry agents cannot bypass testing/audit completion`,
+              409,
+            );
+          }
           const blockers = (await this.blocking(db, actor, change)).map(row => row.decision);
           if (blockers.some(d => d.status === 'needs_input')) throw new DomainError('GOAL_INPUT_REQUIRED', 'Goal boundary or missing information needs input', 409);
           if (blockers.some(d => d.status === 'negotiating')) throw new DomainError('COORDINATION_PENDING', 'Affected changes must review the blocking decision', 409);
@@ -1120,6 +1133,9 @@ export class CollaborationService {
         await this.record(db, actor, 'decision.resolved', decision.id, { option_id: data.option_id, resolution: data.resolution });
         if (!resolved) throw new Error('Missing resolved decision');
         return { decision: (await this.decisionViews(db, actor, [resolved]))[0] };
+      }
+      case 'preflight_report_run': {
+        return new OrchestrationDomain(db, actor, this.clock).reportRun(schemas.preflight_report_run.parse(input));
       }
       default: throw new DomainError('VALIDATION_ERROR', 'Unsupported mutation');
     }
