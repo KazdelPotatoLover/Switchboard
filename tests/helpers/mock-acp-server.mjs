@@ -90,6 +90,53 @@ function defaultResponseForPrompt(promptText, session) {
   if (scenario === 'invalid_json_always') {
     return 'Still not JSON at all.';
   }
+  if (process.env.MOCK_ACP_PARALLEL_MODE === '1' && promptText.includes('PARALLEL_SPLIT_ARTIFACT')) {
+    return JSON.stringify({
+      summary: 'Two independent parallel modules',
+      subtasks: [
+        {
+          subtask_id: 'server',
+          role: 'implementer_backend',
+          title: 'handle request',
+          objective: 'implement server module',
+          allowed_write_paths: ['src/server.ts'],
+          interface_contracts: [],
+          depends_on: [],
+          criteria_indices: [0],
+        },
+        {
+          subtask_id: 'view',
+          role: 'implementer_frontend',
+          title: 'render widget',
+          objective: 'implement view module',
+          allowed_write_paths: ['src/view.ts'],
+          interface_contracts: [],
+          depends_on: [],
+          criteria_indices: [0],
+        },
+      ],
+      integration_notes: 'Disjoint modules',
+    });
+  }
+  if (process.env.MOCK_ACP_PARALLEL_MODE === '1' && promptText.includes('Implement assigned parallel subtask')) {
+    const marker = 'Subtask:\n';
+    const idx = promptText.indexOf(marker);
+    if (idx !== -1) {
+      const line = promptText.slice(idx + marker.length).split('\n')[0];
+      const sub = JSON.parse(line);
+      const target = resolve(session.cwd, sub.allowed_write_paths[0]);
+      mkdirSync(dirname(target), { recursive: true });
+      writeFileSync(target, `export const ${sub.subtask_id}Ready = true;\n`, 'utf8');
+      return JSON.stringify({
+        summary: `Implemented subtask ${sub.subtask_id} by ${session.model}`,
+        changed_files_claimed: sub.allowed_write_paths,
+        unresolved_items: [],
+        used_feedback: [],
+        recommended_test_ids: ['unit'],
+        addressed_issue_ids: [],
+      });
+    }
+  }
   if (promptText.includes('PLAN_ARTIFACT')) {
     return JSON.stringify({
       summary: `Plan created by ${session.model}`,

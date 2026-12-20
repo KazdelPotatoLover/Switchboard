@@ -763,6 +763,7 @@ try {
       lease_id: f2Claim.claim.id,
       lease_epoch: f2Claim.claim.epoch,
       run_epoch: 1,
+      control_version: 1,
       candidate_sha: 'a'.repeat(40),
       expected_change_version: f2ChangeVersion,
       verification: {
@@ -817,6 +818,7 @@ try {
       runtime_id: f2Sess.runtime.instance_id,
       runtime_epoch: f2Sess.runtime.epoch,
       run_epoch: 1,
+      control_version: 1,
       candidate_sha: 'a'.repeat(40),
       expected_change_version: f2ChangeVersion,
       verification: {
@@ -828,6 +830,18 @@ try {
         criteria: [{ index: 0, passed: true, evidence: 'ok' }],
       },
     }, 'LEASE_REQUIRED');
+
+    // Re-claim workF2 for stdRunId (cancelling auditRunId cleanly released the previous lease per R07!)
+    const f2Claim2 = await mcpCall<{ change: { version: number }; claim: { id: string; epoch: number } }>(mcpClient, 'preflight_manage_claim', {
+      request_id: randomUUID(),
+      operation: 'claim',
+      change_id: workF2.change.id,
+      expected_version: f2ChangeVersion,
+      session_id: f2Sess.session.id,
+      runtime_id: f2Sess.runtime.instance_id,
+      runtime_epoch: f2Sess.runtime.epoch,
+      agent_type: 'codex-chat',
+    });
 
     // --- F3 multi-batch (>50) event sync test on stdRunId ---
     const reporterBatch = new McpOrchestrationReporter({
@@ -850,8 +864,8 @@ try {
       state: 'planning' as const,
       run_epoch: 1,
       executor_session_id: f2Sess.session.id,
-      lease_id: f2Claim.claim.id,
-      lease_epoch: f2Claim.claim.epoch,
+      lease_id: f2Claim2.claim.id,
+      lease_epoch: f2Claim2.claim.epoch,
       last_event_seq: 0,
       events: [] as typeof batchJournal.events,
     };
@@ -877,7 +891,9 @@ try {
       pending_completion: {
         request_id: completedRun.finalize_request_id ?? randomUUID(),
         candidate_sha: completedRun.candidate_sha ?? 'a'.repeat(40),
+        candidate_branch: completedRun.candidate_branch ?? null,
         summary: 'Simulated lost response before local completed write',
+        completed_subtasks: [],
       },
     };
     saveRunJournal(repoEdge1, simulatedLost);
@@ -1050,9 +1066,11 @@ setTimeout(() => process.exit(0), 25000);
       await upgConn.client.unsafe(`CREATE SCHEMA "${upgradeSchema}"`);
       const migDir = resolve('migrations');
       const migFiles = readdirSync(migDir).filter(f => f.endsWith('.sql')).sort();
-      const upTo011 = migFiles.filter(f => !f.startsWith('012_'));
+      const upTo011 = migFiles.filter(f => Number(f.split('_')[0]) <= 11);
       const mig012 = migFiles.find(f => f.startsWith('012_'));
+      const mig013 = migFiles.find(f => f.startsWith('013_'));
       assert.ok(mig012, 'Expected 012_orchestration_step_epoch.sql migration');
+      assert.ok(mig013, 'Expected 013_orchestration_step_history_and_versions.sql migration');
 
       // Apply 001..011 manually matching src/db/migrate.ts schema_migrations table
       await upgConn.client.unsafe(`CREATE TABLE IF NOT EXISTS schema_migrations (version INT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT now())`);
@@ -1062,15 +1080,15 @@ setTimeout(() => process.exit(0), 25000);
         const ver = Number(f.split('_')[0]);
         await upgConn.client`INSERT INTO schema_migrations (version) VALUES (${ver})`;
       }
-      // Verify 012 applies cleanly on top of a 011 database via real migrate()!
+      // Verify 012 & 013 apply cleanly on top of an existing 011 database via real migrate()!
       await migrate(url, upgradeSchema);
       const cols = await upgConn.client`
-        SELECT column_name, column_default
+        SELECT column_name
         FROM information_schema.columns
-        WHERE table_schema = ${upgradeSchema} AND table_name = 'workflow_steps' AND column_name = 'run_epoch'
+        WHERE table_schema = ${upgradeSchema} AND table_name = 'workflow_steps' AND column_name IN ('run_epoch', 'task_definition_version')
       `;
-      assert.equal(cols.length, 1, 'Expected workflow_steps.run_epoch column after incremental 011 -> 012 upgrade');
-      console.log('✓ F8 incremental migration 011 -> 012 verified cleanly');
+      assert.equal(cols.length, 2, 'Expected workflow_steps.run_epoch and task_definition_version columns after incremental upgrade');
+      console.log('✓ F8 incremental migration 011 -> 012 -> 013 verified cleanly');
     } finally {
       await upgConn.client.unsafe(`DROP SCHEMA IF EXISTS "${upgradeSchema}" CASCADE`).catch(() => {});
       await upgConn.client.end();
