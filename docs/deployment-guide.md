@@ -154,9 +154,6 @@ docker compose -f docker-compose.prod.yml --env-file .env.prod up -d --wait app
 
 ## 8. 升级与回滚流程
 
-> [!IMPORTANT]
-> 从改名前的 Preflight 版本升级时，Docker 卷名和环境变量前缀都已变化，必须先按 [从 Preflight 升级到 Switchboard](migration-from-preflight.md) 迁移数据卷，再执行下面的常规升级。
-
 ### 常规升级
 
 1. 先执行完整数据库备份（`./deploy/backup.sh`）。

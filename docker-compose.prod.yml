@@ -4,6 +4,8 @@
 #   docker compose -f docker-compose.prod.yml --env-file .env.prod run --rm migrate
 #   docker compose -f docker-compose.prod.yml --env-file .env.prod up -d app caddy
 
+name: switchboard
+
 services:
   postgres:
     image: postgres:16.6-alpine

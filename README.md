@@ -164,7 +164,7 @@ npm run verify
 ## 更多文档
 
 - [单人多模型协同与官方接入指南](docs/orchestration-guide.md) · [配置示例](templates/orchestration/config.example.json)
-- [生产部署指南](docs/deployment-guide.md) · [用户与协作使用指南](docs/user-guide.md) · [从 Preflight 升级](docs/migration-from-preflight.md)
+- [生产部署指南](docs/deployment-guide.md) · [用户与协作使用指南](docs/user-guide.md)
 - [产品说明](docs/product-spec.md) · [单人多模型协同计划](docs/plans/personal-model-orchestration.md) · [对话驱动协作计划](docs/plans/conversation-first-collaboration.md) · [多用户改造方案](docs/plans/multi-user-server.md)
 - [普通对话接入](docs/implementation/client-onboarding.md) · [本地桥接](docs/implementation/client-reliability.md) · [对话入口实现](docs/implementation/conversation-entry.md)
 - [MCP 工具与效果统计](docs/mcp-tools.md) · [开发指南](docs/development-guide.md) · [Apache-2.0 许可证](LICENSE)
