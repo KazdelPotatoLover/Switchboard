@@ -355,6 +355,20 @@ export const workflowEvents = pgTable('workflow_events', {
   created_at: timestamp('created_at', { withTimezone: true, mode: 'string' }).defaultNow().notNull(),
 });
 
+export const workflowRunSubtasks = pgTable('workflow_run_subtasks', {
+  id: uuid('id').primaryKey(),
+  project_id: uuid('project_id').notNull().references(() => projects.id),
+  run_id: uuid('run_id').notNull().references(() => workflowRuns.id),
+  change_id: uuid('change_id').notNull().references(() => changes.id),
+  subtask_id: text('subtask_id').notNull(),
+  status: text('status').notNull().default('bound'),
+  subtask_sha: text('subtask_sha'),
+  integrated_sha: text('integrated_sha'),
+  created_at: timestamp('created_at', { withTimezone: true, mode: 'string' }).defaultNow().notNull(),
+  updated_at: timestamp('updated_at', { withTimezone: true, mode: 'string' }).defaultNow().notNull(),
+});
+
 export type WorkflowRunRow = typeof workflowRuns.$inferSelect;
 export type WorkflowStepRow = typeof workflowSteps.$inferSelect;
 export type WorkflowEventRow = typeof workflowEvents.$inferSelect;
+export type WorkflowRunSubtaskRow = typeof workflowRunSubtasks.$inferSelect;

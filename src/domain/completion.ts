@@ -140,6 +140,11 @@ export async function recordCompletionIsolationAndReleaseLease(params: {
   if (change.lifecycle === 'managed') {
     await db.update(t.claims)
       .set({ released_at: clock().toISOString(), release_reason: releaseReason })
-      .where(and(eq(t.claims.project_id, change.project_id), eq(t.claims.change_id, change.id), isNull(t.claims.released_at)));
+      .where(and(
+        eq(t.claims.project_id, change.project_id),
+        eq(t.claims.change_id, change.id),
+        eq(t.claims.session_id, sessionId),
+        isNull(t.claims.released_at),
+      ));
   }
 }

@@ -288,14 +288,19 @@ try {
           }),
           /RUN_ALREADY_ACTIVE/,
         );
-        // 2. Event sequence gap must fail with EVENT_SEQ_GAP
+        // 2. Event sequence gap must fail with EVENT_SEQ_GAP (passing active owning session & runtime fence per Section 7.2)
+        const [rtRow] = await connection.client`SELECT instance_id, epoch FROM session_runtimes WHERE session_id = ${j.executor_session_id}`;
         await assert.rejects(
           mcpCall(entryClient, 'preflight_report_run', {
             request_id: randomUUID(),
             operation: 'update',
             run_id: j.run_id,
             change_id: work.change.id,
+            session_id: j.executor_session_id,
+            runtime_id: rtRow!.instance_id,
+            runtime_epoch: Number(rtRow!.epoch),
             run_epoch: j.run_epoch,
+            control_version: j.control_version,
             events: [{ seq: j.last_event_seq + 50, event_type: 'bad.gap', source: 'test', payload: {} }],
           }),
           /EVENT_SEQ_GAP/,
