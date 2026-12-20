@@ -166,7 +166,7 @@ export const schemas = {
     kind: findingKind.optional(), cursor: z.string().max(300).optional(), limit: z.number().int().min(1).max(50).default(20) }).strict(),
   preflight_report_run: z.object({
     ...mutation,
-    operation: z.enum(['register', 'inspect', 'update', 'complete']),
+    operation: z.enum(['register', 'inspect', 'resume', 'update', 'complete']),
     run_id: id,
     change_id: id,
     session_id: id.optional(),
@@ -181,6 +181,7 @@ export const schemas = {
     candidate_branch: z.string().trim().min(1).max(120).nullable().optional(),
     candidate_sha: z.string().regex(/^[0-9a-f]{7,40}$/i).nullable().optional(),
     requirement_version: z.number().int().positive().optional(),
+    task_definition_version: z.number().int().positive().optional(),
     state: z.enum([
       'queued', 'planning', 'plan_review', 'implementing', 'testing', 'code_review',
       'finalizing', 'completed', 'waiting_input', 'paused', 'cancelling', 'cancelled', 'failed', 'recovery_required',
@@ -203,6 +204,7 @@ export const schemas = {
       actual_model: z.string().trim().min(1).max(120).nullable().optional(),
       model_verified: z.boolean().default(false),
       input_version: z.number().int().positive().default(1),
+      task_definition_version: z.number().int().positive().optional(),
       status: z.enum(['running', 'completed', 'failed', 'interrupted', 'waiting_input', 'skipped']),
       artifact_summary: z.record(z.string(), z.unknown()).default({}),
       candidate_sha: z.string().regex(/^[0-9a-f]{7,40}$/i).nullable().optional(),
@@ -222,6 +224,13 @@ export const schemas = {
     expected_change_version: z.number().int().positive().optional(),
     completion_summary: text.optional(),
     verification: verificationSchema.optional(),
+    completed_subtasks: z.array(z.object({
+      change_id: id,
+      expected_version: z.number().int().positive(),
+      subtask_sha: z.string().regex(/^[0-9a-f]{7,40}$/i),
+      summary: text,
+      verification: verificationSchema,
+    }).strict()).max(50).optional(),
   }).strict(),
   resolve_decision: z.object({ ...mutation, decision_id: id,
     expected_version: z.number().int().positive(), option_id: id, resolution: text,

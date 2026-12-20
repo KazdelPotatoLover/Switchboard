@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { and, asc, desc, eq, notInArray } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, isNull, notInArray } from 'drizzle-orm';
 import type { Database, QueryDatabase } from '../db/client.js';
 import * as t from '../db/schema.js';
 import { recordCompletionIsolationAndReleaseLease, validateChangeCompletion } from './completion.js';
@@ -119,7 +119,7 @@ export class OrchestrationDomain {
       await this.verifyOwnedSession(projectId, rawInput.session_id);
     }
 
-    // ---- INSPECT: authoritative read of run + change + goal (never truncated!) ----
+    // ---- INSPECT: authoritative read of run + change + goal + live capacity (never truncated!) ----
     if (rawInput.operation === 'inspect') {
       const [existing] = await this.db.select().from(t.workflowRuns).where(and(
         eq(t.workflowRuns.id, rawInput.run_id),
@@ -130,9 +130,27 @@ export class OrchestrationDomain {
       const steps = existing
         ? await this.db.select().from(t.workflowSteps)
           .where(and(eq(t.workflowSteps.project_id, projectId), eq(t.workflowSteps.run_id, existing.id)))
-          .orderBy(asc(t.workflowSteps.started_at), asc(t.workflowSteps.id))
+          .orderBy(asc(t.workflowSteps.run_epoch), asc(t.workflowSteps.attempt), asc(t.workflowSteps.started_at), asc(t.workflowSteps.id))
         : [];
-      return { run: existing ?? null, change, goal, steps };
+      const activeClaims = await this.db.select({ id: t.claims.id })
+        .from(t.claims)
+        .where(and(
+          eq(t.claims.project_id, projectId),
+          isNull(t.claims.released_at),
+          gt(t.claims.expires_at, nowIso),
+        ));
+      const maxPrimaryTasks = 2;
+      return {
+        run: existing ?? null,
+        change,
+        goal,
+        steps,
+        project_capacity: {
+          max_primary_tasks: maxPrimaryTasks,
+          active_claims: activeClaims.length,
+          available_slots: Math.max(0, maxPrimaryTasks - activeClaims.length),
+        },
+      };
     }
 
     // ---- REGISTER: claim single active run slot & return authoritative change + goal ----
@@ -186,6 +204,7 @@ export class OrchestrationDomain {
         candidate_branch: rawInput.candidate_branch ?? null,
         candidate_sha: rawInput.candidate_sha ?? null,
         requirement_version: goal.definition_version,
+        task_definition_version: change.definition_version,
         state: rawInput.state ?? 'queued',
         run_epoch: rawInput.run_epoch,
         control_version: rawInput.control_version ?? 1,
@@ -211,7 +230,7 @@ export class OrchestrationDomain {
       return { run, change, goal };
     }
 
-    // ---- LOAD & FENCE EXISTING RUN (update / complete) ----
+    // ---- LOAD & FENCE EXISTING RUN (resume / update / complete) ----
     const [existing] = await this.db.select().from(t.workflowRuns).where(and(
       eq(t.workflowRuns.id, rawInput.run_id),
       eq(t.workflowRuns.project_id, projectId),
@@ -220,14 +239,74 @@ export class OrchestrationDomain {
     if (!existing) throw new DomainError('RUN_NOT_FOUND', 'Workflow run was not found in this project', 404);
     this.assertInitiator(existing);
 
-    if (rawInput.run_epoch < existing.run_epoch) {
-      throw new DomainError('RUN_STALE_EPOCH', `Stale run epoch ${rawInput.run_epoch}; current epoch is ${existing.run_epoch}`, 409);
-    }
-    if (rawInput.control_version !== undefined && rawInput.control_version < existing.control_version) {
-      throw new DomainError('STALE_CONTROL_VERSION', `Stale control_version ${rawInput.control_version}; current is ${existing.control_version}`, 409);
+    if (rawInput.operation !== 'resume' && rawInput.run_epoch < existing.run_epoch) {
+      throw new DomainError(
+        'RUN_STALE_EPOCH',
+        `Stale run epoch ${rawInput.run_epoch}; current epoch is ${existing.run_epoch}`,
+        409,
+      );
     }
     if (TERMINAL_STATES.includes(existing.state as (typeof TERMINAL_STATES)[number])) {
       throw new DomainError('RUN_TERMINAL', `Workflow run is already in terminal state "${existing.state}"`, 409);
+    }
+
+    // ---- RESUME: ONLY explicit resume operation may advance run_epoch by +1 ----
+    if (rawInput.operation === 'resume') {
+      if (rawInput.run_epoch !== existing.run_epoch + 1) {
+        throw new DomainError(
+          'INVALID_RUN_EPOCH',
+          `Resume must advance run_epoch to ${existing.run_epoch + 1}; received ${rawInput.run_epoch}`,
+          409,
+        );
+      }
+      if (!rawInput.session_id) {
+        throw new DomainError('VALIDATION_ERROR', 'Resume requires an owned active session_id', 400);
+      }
+      if (rawInput.control_version === undefined) {
+        throw new DomainError('VALIDATION_ERROR', 'Resume requires control_version', 400);
+      }
+      if (rawInput.control_version < existing.control_version) {
+        throw new DomainError('STALE_CONTROL_VERSION', `Stale control_version ${rawInput.control_version}; current is ${existing.control_version}`, 409);
+      }
+      if (rawInput.state === 'completed') {
+        throw new DomainError('VALIDATION_ERROR', 'Use operation="complete" to finalize a workflow run', 400);
+      }
+      const nextResumeState = rawInput.state ?? existing.state;
+      const lastEventSeq = rawInput.events?.length
+        ? await this.appendFencedEvents(projectId, existing, rawInput.run_epoch, rawInput.events, nowIso)
+        : 0;
+      const [resumedRun] = await this.db.update(t.workflowRuns).set({
+        executor_session_id: rawInput.session_id,
+        state: nextResumeState,
+        run_epoch: rawInput.run_epoch,
+        control_version: rawInput.control_version,
+        last_event_seq: lastEventSeq,
+        requirement_version: goal.definition_version,
+        task_definition_version: change.definition_version,
+        waiting_reason: rawInput.waiting_reason !== undefined ? rawInput.waiting_reason : null,
+        failure_reason: null,
+        updated_at: nowIso,
+      }).where(eq(t.workflowRuns.id, existing.id)).returning();
+
+      await publish(this.db, this.actor, 'workflow.run_resumed', existing.id, {
+        change_id: change.id,
+        state: nextResumeState,
+        run_epoch: rawInput.run_epoch,
+        session_id: rawInput.session_id,
+      }, this.clock);
+      return { run: resumedRun!, change, goal };
+    }
+
+    // ---- STRICT EPOCH FENCE FOR UPDATE / COMPLETE: normal mutations may NEVER elevate or downgrade run_epoch! ----
+    if (rawInput.run_epoch !== existing.run_epoch) {
+      throw new DomainError(
+        'RUN_STALE_EPOCH',
+        `Run epoch mismatch: received ${rawInput.run_epoch}, current epoch is ${existing.run_epoch}. Use operation="resume" to switch epochs.`,
+        409,
+      );
+    }
+    if (rawInput.control_version !== undefined && rawInput.control_version < existing.control_version) {
+      throw new DomainError('STALE_CONTROL_VERSION', `Stale control_version ${rawInput.control_version}; current is ${existing.control_version}`, 409);
     }
 
     if (rawInput.operation === 'update' && rawInput.state === 'completed') {
@@ -236,42 +315,77 @@ export class OrchestrationDomain {
 
     const nextState = rawInput.operation === 'complete' ? 'completed' : (rawInput.state ?? existing.state);
     const isActiveExecution = ACTIVE_EXECUTION_STATES.includes(nextState as (typeof ACTIVE_EXECUTION_STATES)[number]);
+    const isActiveMutation = rawInput.operation === 'complete' ||
+      (rawInput.operation === 'update' && isActiveExecution && (rawInput.state !== undefined || rawInput.step !== undefined));
 
-    // Active execution states for managed changes MUST present an active lease (except audit_only or parallel coordinator when subtasks hold leases)
-    if (
-      rawInput.operation === 'update' &&
-      isActiveExecution &&
-      change.lifecycle === 'managed' &&
-      existing.template !== 'audit_only' &&
-      rawInput.lease_id &&
-      rawInput.lease_epoch &&
-      rawInput.session_id
-    ) {
-      await this.management.requireLease(change, rawInput.session_id, rawInput.lease_id, rawInput.lease_epoch);
+    if (isActiveMutation) {
+      if (rawInput.control_version === undefined) {
+        throw new DomainError('VALIDATION_ERROR', 'Active workflow updates and completion require control_version', 400);
+      }
+      if (!rawInput.session_id) {
+        throw new DomainError('VALIDATION_ERROR', 'Active workflow updates and completion require session_id', 400);
+      }
+      if (existing.executor_session_id && rawInput.session_id !== existing.executor_session_id) {
+        throw new DomainError(
+          'STALE_SESSION',
+          `Session ${rawInput.session_id} does not own run epoch ${existing.run_epoch} (owned by ${existing.executor_session_id})`,
+          409,
+        );
+      }
+      // Managed non-audit_only changes MUST present a valid primary lease during active execution
+      // (during parallel_split implementing wave, subtasks own individual leases while coordinator releases primary lease)
+      const needsPrimaryLease =
+        change.lifecycle === 'managed' &&
+        existing.template !== 'audit_only' &&
+        (rawInput.operation === 'complete' || !(existing.template === 'parallel_split' && nextState === 'implementing'));
+      if (needsPrimaryLease) {
+        if (!rawInput.lease_id || !rawInput.lease_epoch) {
+          throw new DomainError('LEASE_REQUIRED', 'Active workflow execution requires active lease_id and lease_epoch', 409);
+        }
+        await this.management.requireLease(change, rawInput.session_id, rawInput.lease_id, rawInput.lease_epoch);
+      }
+    }
+
+    // R07: When cancelling a run (including offline cancel after pause/crash), release any active claim held by its executor session
+    if (rawInput.operation === 'update' && nextState === 'cancelled' && change.lifecycle === 'managed') {
+      const claimSessionId = rawInput.session_id ?? existing.executor_session_id;
+      if (claimSessionId) {
+        await this.db.update(t.claims)
+          .set({ released_at: nowIso, release_reason: 'cancelled' })
+          .where(and(
+            eq(t.claims.project_id, projectId),
+            eq(t.claims.change_id, change.id),
+            eq(t.claims.session_id, claimSessionId),
+            isNull(t.claims.released_at),
+          ));
+      }
     }
 
     const lastEventSeq = rawInput.events?.length
       ? await this.appendFencedEvents(projectId, existing, rawInput.run_epoch, rawInput.events, nowIso)
-      : (rawInput.run_epoch > existing.run_epoch ? 0 : existing.last_event_seq);
+      : existing.last_event_seq;
 
-    // Upsert step record if provided
+    // Upsert step record SCOPED TO run_epoch so newer epochs NEVER overwrite historical epoch steps!
     let savedStep: t.WorkflowStepRow | undefined;
     if (rawInput.step) {
       const s = rawInput.step;
       const [foundStep] = await this.db.select().from(t.workflowSteps).where(and(
         eq(t.workflowSteps.run_id, existing.id),
+        eq(t.workflowSteps.run_epoch, rawInput.run_epoch),
         eq(t.workflowSteps.phase, s.phase),
         eq(t.workflowSteps.attempt, s.attempt),
         eq(t.workflowSteps.subtask_id, s.subtask_id),
       ));
       const sanitizedArtifact = stripLocalSensitiveFields(s.artifact_summary) as Record<string, unknown>;
       const sanitizedUsage = s.usage ? stripLocalSensitiveFields(s.usage) as Record<string, unknown> : null;
+      const stepTaskDefVersion = s.task_definition_version ?? change.definition_version;
 
       if (foundStep) {
         [savedStep] = await this.db.update(t.workflowSteps).set({
-          run_epoch: rawInput.run_epoch,
           actual_model: s.actual_model ?? foundStep.actual_model,
           model_verified: s.model_verified,
+          input_version: s.input_version,
+          task_definition_version: stepTaskDefVersion,
           status: s.status,
           artifact_summary: sanitizedArtifact,
           candidate_sha: s.candidate_sha ?? foundStep.candidate_sha,
@@ -297,6 +411,7 @@ export class OrchestrationDomain {
           actual_model: s.actual_model ?? null,
           model_verified: s.model_verified,
           input_version: s.input_version,
+          task_definition_version: stepTaskDefVersion,
           status: s.status,
           artifact_summary: sanitizedArtifact,
           candidate_sha: s.candidate_sha ?? null,
@@ -310,8 +425,9 @@ export class OrchestrationDomain {
       }
     }
 
-    // ---- ATOMIC COMPLETION (F2): strict unified validation, never partial! ----
+    // ---- ATOMIC COMPLETION (F2 + R09 + Round 2 evidence consistency): strict unified validation, never partial! ----
     let completedChange: t.Change | undefined;
+    const completedSubtaskChanges: t.Change[] = [];
     if (rawInput.operation === 'complete') {
       if (existing.template === 'audit_only') {
         throw new DomainError('AUDIT_ONLY_CANNOT_COMPLETE', 'audit_only template cannot mark an open work item completed', 409);
@@ -332,40 +448,85 @@ export class OrchestrationDomain {
       if (rawInput.requirement_version !== undefined && rawInput.requirement_version !== goal.definition_version) {
         throw new DomainError('VERIFICATION_REQUIRED', 'Run requirement_version does not match current goal definition_version', 409);
       }
+      if (rawInput.task_definition_version !== undefined && rawInput.task_definition_version !== change.definition_version) {
+        throw new DomainError('VERIFICATION_REQUIRED', 'Run task_definition_version does not match current change definition_version', 409);
+      }
 
-      // Verify all required template steps passed for the current requirement version and valid SHA
+      // Order ALL steps chronologically; the LATEST step of each required phase MUST be valid & passing
+      // (a newer failed/interrupted step ALWAYS invalidates earlier passing attempts; both goal & task definition versions must match!)
       const allSteps = await this.db.select().from(t.workflowSteps)
         .where(and(eq(t.workflowSteps.project_id, projectId), eq(t.workflowSteps.run_id, existing.id)))
-        .orderBy(asc(t.workflowSteps.started_at), asc(t.workflowSteps.id));
+        .orderBy(asc(t.workflowSteps.run_epoch), asc(t.workflowSteps.attempt), asc(t.workflowSteps.started_at), asc(t.workflowSteps.id));
 
-      const currentVersionSteps = allSteps.filter(s => s.input_version === goal.definition_version && s.status === 'completed');
       const requiredPhases = REQUIRED_TEMPLATE_PHASES[existing.template] ?? REQUIRED_TEMPLATE_PHASES.standard!;
       for (const phase of requiredPhases) {
-        const hasPassedPhase = currentVersionSteps.some(s => s.phase === phase);
-        if (!hasPassedPhase) {
-          throw new DomainError('INCOMPLETE_WORKFLOW', `Required workflow phase "${phase}" has not passed for requirement version ${goal.definition_version}`, 409);
+        const phaseSteps = allSteps.filter(s => s.phase === phase);
+        const latest = phaseSteps[phaseSteps.length - 1];
+        if (!latest || latest.status !== 'completed') {
+          throw new DomainError(
+            'INCOMPLETE_WORKFLOW',
+            `Latest workflow phase "${phase}" has not completed (status=${latest?.status ?? 'missing'})`,
+            409,
+          );
+        }
+        if (latest.input_version !== goal.definition_version || latest.task_definition_version !== change.definition_version) {
+          throw new DomainError(
+            'VERIFICATION_REQUIRED',
+            `Latest workflow phase "${phase}" was executed against stale definitions (goal=${latest.input_version}/${goal.definition_version}, task=${latest.task_definition_version}/${change.definition_version})`,
+            409,
+          );
+        }
+        if (phase === 'plan_review') {
+          const prArtifact = latest.artifact_summary as { verdict?: string } | undefined;
+          if (prArtifact?.verdict !== 'approve') {
+            throw new DomainError(
+              'PLAN_REVIEW_REQUIRED',
+              `Latest plan_review step verdict is "${prArtifact?.verdict ?? 'missing'}", expected "approve"`,
+              409,
+            );
+          }
         }
       }
 
-      const passingTests = currentVersionSteps.filter(s => s.phase === 'testing');
-      const latestTest = passingTests[passingTests.length - 1];
-      const testArtifact = latestTest?.artifact_summary as { overall_passed?: boolean; candidate_sha?: string } | undefined;
-      if (!latestTest || !testArtifact?.overall_passed || latestTest.candidate_sha !== rawInput.candidate_sha) {
-        throw new DomainError('VERIFICATION_REQUIRED', 'Latest passing local test step must match candidate_sha', 409);
+      const testSteps = allSteps.filter(s => s.phase === 'testing');
+      const latestTest = testSteps[testSteps.length - 1];
+      const testArtifact = latestTest?.artifact_summary as {
+        overall_passed?: boolean;
+        candidate_sha?: string;
+        missing_criteria_indices?: number[];
+      } | undefined;
+      if (
+        !latestTest ||
+        latestTest.status !== 'completed' ||
+        latestTest.input_version !== goal.definition_version ||
+        latestTest.task_definition_version !== change.definition_version ||
+        !testArtifact?.overall_passed ||
+        (Array.isArray(testArtifact.missing_criteria_indices) && testArtifact.missing_criteria_indices.length > 0) ||
+        latestTest.candidate_sha !== rawInput.candidate_sha
+      ) {
+        throw new DomainError('VERIFICATION_REQUIRED', 'Latest local test step must be passing, complete, version-matched, and bound to candidate_sha', 409);
       }
 
-      const passingAudits = currentVersionSteps.filter(s => s.phase === 'code_review');
-      const latestAudit = passingAudits[passingAudits.length - 1];
+      const auditSteps = allSteps.filter(s => s.phase === 'code_review');
+      const latestAudit = auditSteps[auditSteps.length - 1];
       const auditArtifact = latestAudit?.artifact_summary as { verdict?: string; reviewed_sha?: string } | undefined;
       const auditShaMatches = Boolean(
         auditArtifact?.reviewed_sha &&
-        (auditArtifact.reviewed_sha === rawInput.candidate_sha || rawInput.candidate_sha.startsWith(auditArtifact.reviewed_sha)),
+        auditArtifact.reviewed_sha === rawInput.candidate_sha &&
+        latestAudit?.candidate_sha === rawInput.candidate_sha,
       );
-      if (!latestAudit || auditArtifact?.verdict !== 'pass' || !auditShaMatches) {
-        throw new DomainError('AUDIT_REQUIRED', 'Latest passing code audit step must have verdict="pass" on candidate_sha', 409);
+      if (
+        !latestAudit ||
+        latestAudit.status !== 'completed' ||
+        latestAudit.input_version !== goal.definition_version ||
+        latestAudit.task_definition_version !== change.definition_version ||
+        auditArtifact?.verdict !== 'pass' ||
+        !auditShaMatches
+      ) {
+        throw new DomainError('AUDIT_REQUIRED', 'Latest code audit step must have status="completed", verdict="pass", matching versions, and exact candidate_sha', 409);
       }
 
-      // Unified domain completion validation (shared with preflight_report_progress)
+      // Unified domain completion validation for primary change (shared with preflight_report_progress)
       const { verified, isolation } = await validateChangeCompletion({
         db: this.db,
         actor: this.actor,
@@ -379,6 +540,61 @@ export class OrchestrationDomain {
         leaseEpoch: rawInput.lease_epoch,
         verification: rawInput.verification,
       });
+
+      // R09: Atomically complete integrated parallel child subtasks through the exact same domain completion validator!
+      for (const sub of rawInput.completed_subtasks ?? []) {
+        if (sub.change_id === change.id) {
+          throw new DomainError('VALIDATION_ERROR', 'completed_subtasks cannot reference the parent change itself');
+        }
+        const subChange = await this.verifyChangeAccess(sub.change_id);
+        if (subChange.goal_id !== change.goal_id) {
+          throw new DomainError('FORBIDDEN', `Subtask change ${sub.change_id} does not belong to goal ${change.goal_id}`, 403);
+        }
+        if (sub.verification.head_sha !== rawInput.candidate_sha) {
+          throw new DomainError('SHA_MISMATCH', `Subtask ${sub.change_id} verification.head_sha must match integrated candidate_sha`, 409);
+        }
+        const subCheck = await validateChangeCompletion({
+          db: this.db,
+          actor: this.actor,
+          management: this.management,
+          clock: this.clock,
+          change: subChange,
+          goal,
+          sessionId: rawInput.session_id,
+          expectedVersion: sub.expected_version,
+          verification: sub.verification,
+          allowFromStatus: ['verifying'],
+          skipLeaseCheck: true, // Parent primary lease was already verified in this transaction
+        });
+        const [updatedSub] = await this.db.update(t.changes).set({
+          status: 'completed',
+          version: subChange.version + 1,
+          summary: redact(sub.summary),
+          branch: rawInput.candidate_branch ?? subChange.branch,
+          verification: subCheck.verified,
+          updated_at: nowIso,
+        }).where(eq(t.changes.id, subChange.id)).returning();
+        if (updatedSub) completedSubtaskChanges.push(updatedSub);
+
+        await recordCompletionIsolationAndReleaseLease({
+          db: this.db,
+          actor: this.actor,
+          clock: this.clock,
+          change: subChange,
+          sessionId: rawInput.session_id,
+          verified: subCheck.verified,
+          isolation: subCheck.isolation,
+          releaseReason: 'workflow_completed',
+        });
+        await publish(this.db, this.actor, 'change.updated', subChange.id, {
+          status: 'completed',
+          version: subChange.version + 1,
+          session_id: rawInput.session_id,
+          workflow_run_id: existing.id,
+          subtask_sha: sub.subtask_sha,
+          integrated_sha: rawInput.candidate_sha,
+        }, this.clock);
+      }
 
       const [updatedChange] = await this.db.update(t.changes).set({
         status: 'completed',
@@ -413,10 +629,11 @@ export class OrchestrationDomain {
     const [updatedRun] = await this.db.update(t.workflowRuns).set({
       executor_session_id: rawInput.session_id ?? existing.executor_session_id,
       state: nextState,
-      run_epoch: rawInput.run_epoch,
+      run_epoch: existing.run_epoch,
       control_version: rawInput.control_version ?? existing.control_version,
       last_event_seq: lastEventSeq,
       requirement_version: rawInput.requirement_version ?? existing.requirement_version,
+      task_definition_version: rawInput.task_definition_version ?? existing.task_definition_version,
       candidate_branch: rawInput.candidate_branch !== undefined ? rawInput.candidate_branch : existing.candidate_branch,
       candidate_sha: rawInput.candidate_sha !== undefined ? rawInput.candidate_sha : existing.candidate_sha,
       waiting_reason: rawInput.waiting_reason !== undefined ? rawInput.waiting_reason : (isTerminal ? null : existing.waiting_reason),
@@ -433,7 +650,7 @@ export class OrchestrationDomain {
     await publish(this.db, this.actor, rawInput.operation === 'complete' ? 'workflow.run_completed' : 'workflow.run_updated', existing.id, {
       change_id: change.id,
       state: nextState,
-      run_epoch: rawInput.run_epoch,
+      run_epoch: existing.run_epoch,
       step_phase: savedStep?.phase,
       session_id: rawInput.session_id,
     }, this.clock);
@@ -442,6 +659,7 @@ export class OrchestrationDomain {
       run: updatedRun!,
       ...(savedStep ? { step: savedStep } : {}),
       ...(completedChange ? { change: completedChange } : {}),
+      ...(completedSubtaskChanges.length ? { completed_subtasks: completedSubtaskChanges } : {}),
     };
   }
 }

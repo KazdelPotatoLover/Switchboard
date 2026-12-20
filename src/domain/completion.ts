@@ -20,6 +20,11 @@ export type CompletionCheckInput = {
   leaseEpoch?: number;
   verification?: Omit<Verification, 'source'>;
   allowFromStatus?: string[];
+  /**
+   * ONLY true when atomically completing an integrated child subtask inside the same
+   * transaction where the parent change's active primary lease was already verified.
+   */
+  skipLeaseCheck?: boolean;
 };
 
 export async function loadBlockingDecisions(db: QueryDatabase, actor: Actor, change: t.Change) {
@@ -47,7 +52,12 @@ export async function validateChangeCompletion(input: CompletionCheckInput): Pro
   await management.ready(goal);
 
   if (change.lifecycle === 'managed') {
-    await management.requireLease(change, sessionId, leaseId, leaseEpoch);
+    if (!input.skipLeaseCheck) {
+      await management.requireLease(change, sessionId, leaseId, leaseEpoch);
+    }
+    if (change.goal_definition_version !== goal.definition_version) {
+      throw new DomainError('REPLAN_REQUIRED', 'Task must be updated against the current goal definition before completion', 409);
+    }
     const [view] = await management.workViews([change]);
     if (view?.blocked_reasons.length) {
       throw new DomainError('WORK_BLOCKED', view.blocked_reasons.join(', '), 409);
