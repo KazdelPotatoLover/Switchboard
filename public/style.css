@@ -1146,7 +1146,99 @@ dialog select {
   color: var(--warn-text);
 }
 
+/* Multi-Model Orchestration Drawer */
+.orch-subtabs {
+  display: flex;
+  gap: 6px;
+  margin-bottom: 12px;
+  border-bottom: 1px solid var(--line);
+  padding-bottom: 8px;
+}
+.orch-subtab {
+  padding: 5px 10px;
+  font-size: 12px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--panel);
+  color: var(--muted);
+  cursor: pointer;
+}
+.orch-subtab.active {
+  background: var(--text);
+  color: var(--panel);
+  border-color: var(--text);
+}
+.orch-run-card {
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--panel-alt);
+  margin-bottom: 8px;
+  cursor: pointer;
+  transition: border-color 0.15s ease;
+}
+.orch-run-card:hover,
+.orch-run-card.selected {
+  border-color: var(--accent, #2563eb);
+}
+.orch-step-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 8px 0 12px;
+}
+.orch-step-card {
+  padding: 9px 11px;
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--line-strong);
+  border-radius: 7px;
+  background: var(--bg);
+  font-size: 12px;
+}
+.orch-step-card.completed { border-left-color: var(--ok); }
+.orch-step-card.running { border-left-color: var(--accent, #2563eb); }
+.orch-step-card.failed { border-left-color: var(--bad, #dc2626); }
+.orch-step-card.waiting_input,
+.orch-step-card.interrupted { border-left-color: var(--warn); }
+.orch-stat-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.orch-stat-box {
+  padding: 9px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel-alt);
+}
+.orch-stat-label {
+  font-size: 11px;
+  color: var(--muted);
+}
+.orch-stat-value {
+  font-size: 18px;
+  font-weight: 600;
+  margin-top: 2px;
+}
+.orch-issue-item {
+  padding: 7px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  margin-top: 6px;
+  font-size: 12px;
+}
+.orch-mono {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  word-break: break-all;
+}
+
 @media (max-width: 720px) {
+  .orch-stat-grid {
+    grid-template-columns: 1fr;
+  }
   .topbar {
     flex-wrap: wrap;
     height: auto;

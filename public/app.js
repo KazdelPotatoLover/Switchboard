@@ -85,6 +85,35 @@ const eventLabels = {
   "runtime.recovered": "恢复了执行会话",
   "runtime.closed": "关闭了执行会话",
   "runtime.unresponsive": "心跳中断",
+  "workflow.run_registered": "启动了多模型协同运行",
+  "workflow.run_updated": "推进了协同运行阶段",
+  "workflow.run_completed": "完成了多模型协同运行",
+};
+
+const orchStateLabels = {
+  queued: "排队中",
+  planning: "需求规划",
+  plan_review: "方案审查",
+  implementing: "代码实现",
+  integrating: "分支集成",
+  testing: "本地测试",
+  code_review: "独立审计",
+  repairing: "问题返修",
+  finalizing: "校验收尾",
+  completed: "已完成交付",
+  waiting_input: "等待人工处理",
+  paused: "已暂停",
+  cancelling: "正在取消",
+  cancelled: "已取消",
+  failed: "执行失败",
+  recovery_required: "需恢复核对",
+};
+
+const orchTemplateLabels = {
+  standard: "标准串行协同",
+  quick_fix: "快速修复",
+  audit_only: "仅只读审计",
+  parallel_split: "多模型并行",
 };
 
 const findingLabels = {
@@ -138,6 +167,12 @@ let projectCredentialsData = null;
 let mySessionsData = null;
 let issuedTokenBanner = null;
 let activeAbortController = null;
+let orchestrationRunsData = null;
+let orchestrationDetailData = null;
+let orchestrationStatsData = null;
+let selectedOrchRunId = "";
+let orchSubtab = "runs";
+let orchRequest = 0;
 
 let project = null;
 let selectedProject = "";
@@ -283,6 +318,13 @@ function clearSession() {
   projectCredentialsData = null;
   mySessionsData = null;
   issuedTokenBanner = null;
+  orchestrationRunsData = null;
+  orchestrationDetailData = null;
+  orchestrationStatsData = null;
+  selectedOrchRunId = "";
+  orchSubtab = "runs";
+  orchRequest++;
+  if ($("orch-badge")) $("orch-badge").textContent = "0";
   project = null;
   selectedProject = "";
   lastAtlasEtag = "";
@@ -805,6 +847,7 @@ function openDrawer(next) {
     if (next.mode === "account") void loadMySessions();
     if (next.mode === "projects") void loadAccountsOverview();
   }
+  if (next.mode === "orchestration") void loadOrchestrationData();
 }
 
 function closeDrawer() {
@@ -1541,6 +1584,340 @@ function renderAccountDrawer(body) {
   body.append(sessSec);
 }
 
+function activeOrchestrationProjectId() {
+  if (selectedProject) return selectedProject;
+  const fallback = project?.selected_project_id ?? project?.projects?.[0]?.id ?? "";
+  return fallback;
+}
+
+function formatDurationMs(ms) {
+  if (typeof ms !== "number" || !Number.isFinite(ms)) return "未知";
+  if (ms < 1000) return `${ms}ms`;
+  const sec = (ms / 1000).toFixed(1);
+  return `${sec}s`;
+}
+
+async function loadOrchestrationRunDetail(projectId, runId) {
+  const reqId = ++orchRequest;
+  const gen = sessionGeneration;
+  orchestrationDetailData = { loading: true, runId };
+  if (drawerState?.mode === "orchestration") renderDrawer();
+  try {
+    const res = await api(`/api/v1/projects/${encodeURIComponent(projectId)}/runs/${encodeURIComponent(runId)}`);
+    if (reqId !== orchRequest || gen !== sessionGeneration) return;
+    orchestrationDetailData = { loading: false, runId, data: res };
+  } catch (error) {
+    if (reqId !== orchRequest || gen !== sessionGeneration) return;
+    orchestrationDetailData = {
+      loading: false,
+      runId,
+      forbidden: error.status === 403,
+      error: error.status === 403 ? "该协同运行的详细报告仅对发起人可见。" : error.message,
+    };
+  }
+  if (drawerState?.mode === "orchestration") renderDrawer();
+}
+
+async function loadOrchestrationData() {
+  const projectId = activeOrchestrationProjectId();
+  if (!projectId) {
+    orchestrationRunsData = { loading: false, runs: [] };
+    orchestrationStatsData = { loading: false, stats: null };
+    if (drawerState?.mode === "orchestration") renderDrawer();
+    return;
+  }
+  const reqId = ++orchRequest;
+  const gen = sessionGeneration;
+  orchestrationRunsData = { loading: true, runs: orchestrationRunsData?.runs ?? [] };
+  orchestrationStatsData = { loading: true, stats: orchestrationStatsData?.stats ?? null };
+  if (drawerState?.mode === "orchestration") renderDrawer();
+  try {
+    const [runsRes, statsRes] = await Promise.all([
+      api(`/api/v1/projects/${encodeURIComponent(projectId)}/runs`),
+      api(`/api/v1/projects/${encodeURIComponent(projectId)}/orchestration/stats`),
+    ]);
+    if (reqId !== orchRequest || gen !== sessionGeneration) return;
+    const runs = runsRes.runs ?? [];
+    orchestrationRunsData = { loading: false, runs };
+    orchestrationStatsData = { loading: false, stats: statsRes };
+    if ($("orch-badge")) $("orch-badge").textContent = String(runs.length);
+    if (runs.length > 0 && (!selectedOrchRunId || !runs.some((r) => r.id === selectedOrchRunId))) {
+      selectedOrchRunId = runs[0].id;
+    }
+    if (drawerState?.mode === "orchestration") renderDrawer();
+    if (selectedOrchRunId && orchSubtab === "runs") {
+      await loadOrchestrationRunDetail(projectId, selectedOrchRunId);
+    }
+  } catch (error) {
+    if (reqId !== orchRequest || gen !== sessionGeneration) return;
+    orchestrationRunsData = { loading: false, runs: [], error: error.message };
+    orchestrationStatsData = { loading: false, stats: null, error: error.message };
+    if (drawerState?.mode === "orchestration") renderDrawer();
+  }
+}
+
+function renderOrchestrationDrawer(body) {
+  $("drawer-title").textContent = "多模型协同运行";
+  const projectId = activeOrchestrationProjectId();
+  if (!projectId) {
+    body.append(el("p", "small muted", "请先选择一个项目以查看多模型协同运行记录与统计。"));
+    return;
+  }
+
+  const tabs = el("div", "orch-subtabs");
+  for (const [id, label] of [
+    ["runs", "运行与时间线"],
+    ["config", "模型与角色"],
+    ["stats", "使用统计"],
+  ]) {
+    const btn = el("button", `orch-subtab${orchSubtab === id ? " active" : ""}`, label);
+    btn.type = "button";
+    btn.dataset.orchTab = id;
+    btn.addEventListener("click", () => {
+      orchSubtab = id;
+      renderDrawer();
+      if (id === "runs" && selectedOrchRunId && orchestrationDetailData?.runId !== selectedOrchRunId) {
+        void loadOrchestrationRunDetail(projectId, selectedOrchRunId);
+      }
+    });
+    tabs.append(btn);
+  }
+  const reloadBtn = el("button", "ghost compact-btn", "刷新");
+  reloadBtn.type = "button";
+  reloadBtn.addEventListener("click", () => void loadOrchestrationData());
+  tabs.append(reloadBtn);
+  body.append(tabs);
+
+  if (orchSubtab === "runs") {
+    const sec = el("section", "drawer-section");
+    if (!orchestrationRunsData || orchestrationRunsData.loading) {
+      sec.append(el("p", "small muted", "正在加载协同运行记录…"));
+      body.append(sec);
+      return;
+    }
+    if (orchestrationRunsData.error) {
+      sec.append(el("p", "blocked", `加载失败：${orchestrationRunsData.error}`));
+      body.append(sec);
+      return;
+    }
+    const runs = orchestrationRunsData.runs ?? [];
+    if (!runs.length) {
+      sec.append(el("div", "notice-box", "当前项目尚无多模型协同运行记录。在编程对话中说「用协同模式开发这个功能」或本机运行 npm run orch 启动后，过程与证据会自动呈现在此。"));
+      body.append(sec);
+      return;
+    }
+
+    sec.append(el("h3", "", `协同运行（${runs.length}）`));
+    for (const run of runs) {
+      const card = el("div", `orch-run-card${run.id === selectedOrchRunId ? " selected" : ""}`);
+      card.dataset.runId = run.id;
+      const head = el("div", "list-card-head");
+      const badgeTone = run.state === "completed" ? " ok" : run.state === "failed" ? " bad" : ["waiting_input", "paused", "recovery_required"].includes(run.state) ? " warn" : "";
+      head.append(
+        el("strong", "", `${orchTemplateLabels[run.template] ?? run.template} · ${run.id.slice(0, 8)}`),
+        el("span", `badge${badgeTone}`, orchStateLabels[run.state] ?? run.state),
+      );
+      card.append(head);
+
+      const cur = run.current_step;
+      const curModel = cur ? (cur.actual_model ?? `模型未确认 (${cur.requested_model})`) : "等待步骤";
+      card.append(el("p", "small muted", `当前阶段：${cur ? (orchStateLabels[cur.phase] ?? cur.phase) : "-"} · 模型：${curModel} · 返修：${run.repair_count} 次`));
+      if (run.latest_audit_verdict) {
+        card.append(el("p", "small", `最近审计：${run.latest_audit_verdict === "pass" ? "通过" : run.latest_audit_verdict === "changes_requested" ? "退回修复" : "待用户决策"}`));
+      }
+      if (run.candidate_branch) {
+        card.append(el("p", "orch-mono muted", `${run.candidate_branch}${run.candidate_sha ? ` @ ${run.candidate_sha.slice(0, 12)}` : ""}`));
+      }
+      if (run.waiting_reason) {
+        card.append(el("p", "isolation-note", `等待原因：${run.waiting_reason}`));
+      }
+      if (run.failure_reason) {
+        card.append(el("p", "blocked small", `失败原因：${run.failure_reason}`));
+      }
+      card.addEventListener("click", () => {
+        selectedOrchRunId = run.id;
+        renderDrawer();
+        void loadOrchestrationRunDetail(projectId, run.id);
+      });
+      sec.append(card);
+    }
+    body.append(sec);
+
+    // Selected run detail section
+    const detailSec = el("section", "drawer-section");
+    detailSec.append(el("h3", "", "执行详情与时间线"));
+    if (!orchestrationDetailData || orchestrationDetailData.loading) {
+      detailSec.append(el("p", "small muted", "正在读取运行详情…"));
+      body.append(detailSec);
+      return;
+    }
+    if (orchestrationDetailData.error) {
+      detailSec.append(el("div", `notice-box${orchestrationDetailData.forbidden ? " warn" : ""}`, orchestrationDetailData.error));
+      body.append(detailSec);
+      return;
+    }
+    const detail = orchestrationDetailData.data;
+    if (!detail?.run) {
+      detailSec.append(el("p", "small muted", "点击上方某条运行记录查看步骤与证据。"));
+      body.append(detailSec);
+      return;
+    }
+
+    const r = detail.run;
+    const usage = r.budget_usage ?? {};
+    const budget = r.budget ?? {};
+    detailSec.append(el("p", "small muted", `预算使用：模型任务 ${usage.model_tasks ?? 0}/${budget.max_model_tasks ?? "-"} · 方案修订 ${usage.plan_revisions ?? 0}/${budget.max_plan_revisions ?? "-"} · 返修 ${usage.repairs ?? 0}/${budget.max_repairs ?? "-"} · 耗时 ${formatDurationMs(usage.elapsed_ms)}`));
+
+    const stepList = el("div", "orch-step-list");
+    for (const s of detail.steps ?? []) {
+      const sc = el("div", `orch-step-card ${s.status}`);
+      const sh = el("div", "list-card-head");
+      const actualLabel = s.actual_model ? s.actual_model : `模型未确认（请求：${s.requested_model}）`;
+      sh.append(
+        el("strong", "", `${orchStateLabels[s.phase] ?? s.phase} #${s.attempt}${s.subtask_id ? ` [${s.subtask_id}]` : ""}`),
+        el("span", "badge", s.status),
+      );
+      sc.append(sh);
+      sc.append(el("p", "small muted", `角色：${s.role} · 渠道：${s.provider_id} · 模型：${actualLabel} · 耗时：${formatDurationMs(s.duration_ms)}`));
+      if (s.candidate_sha) {
+        sc.append(el("p", "orch-mono muted", `绑定 SHA：${s.candidate_sha.slice(0, 12)}`));
+      }
+      if (s.usage) {
+        const tok = typeof s.usage.total_tokens === "number" ? `${s.usage.total_tokens} tokens` : "tokens 未知";
+        const cost = typeof s.usage.cost_usd === "number" ? `$${s.usage.cost_usd.toFixed(4)}` : "费用未知";
+        sc.append(el("p", "small muted", `用量：${tok} · API 费用：${cost}（${s.usage.billing_mode ?? "unknown"}）`));
+      }
+      if (s.phase === "testing" && Array.isArray(s.artifact_summary?.commands)) {
+        for (const cmd of s.artifact_summary.commands) {
+          sc.append(el("p", "orch-mono", `${cmd.passed ? "✓" : "✕"} ${cmd.command_id} (${cmd.command_display}) exit=${cmd.exit_code ?? "err"} ${formatDurationMs(cmd.duration_ms)}`));
+        }
+      }
+      if (s.phase === "code_review" && s.artifact_summary) {
+        sc.append(el("p", "small", `审计结论：${s.artifact_summary.verdict ?? "unknown"} — ${s.artifact_summary.summary ?? ""}`));
+        for (const issue of s.artifact_summary.issues ?? []) {
+          const item = el("div", "orch-issue-item");
+          item.append(el("strong", "", `[${issue.severity}] ${issue.file}${issue.line ? `:${issue.line}` : ""} · ${issue.summary}`));
+          item.append(el("p", "small muted", `依据：${issue.evidence} · 验证：${issue.verification_method}`));
+          sc.append(item);
+        }
+      }
+      if (s.failure_message) {
+        sc.append(el("p", "blocked small", `${s.failure_code ?? "error"}: ${s.failure_message}`));
+      }
+      stepList.append(sc);
+    }
+    detailSec.append(stepList);
+
+    if (r.delivery_summary) {
+      const ds = r.delivery_summary;
+      const box = el("div", "verification-box");
+      box.append(el("strong", "", "最终交付摘要"));
+      box.append(el("p", "small", `测试：${ds.tests_passed ? "通过" : "未通过"} · 审计：${ds.audit_verdict ?? "not_run"} · 返修：${ds.repair_rounds ?? 0} 轮`));
+      if (Array.isArray(ds.changed_files) && ds.changed_files.length) {
+        box.append(el("p", "orch-mono", `改动文件：${ds.changed_files.join(", ")}`));
+      }
+      if (Array.isArray(ds.remaining_risks) && ds.remaining_risks.length) {
+        box.append(el("p", "small warn", `剩余风险：${ds.remaining_risks.join("；")}`));
+      }
+      detailSec.append(box);
+    }
+
+    if ((detail.events ?? []).length) {
+      detailSec.append(el("h4", "", `事件时间线（${detail.events.length}）`));
+      for (const ev of detail.events) {
+        const row = el("div", "event-row");
+        row.append(
+          el("time", "", `#${ev.seq} (epoch ${ev.run_epoch}) · ${new Date(ev.created_at).toLocaleString()}`),
+          el("span", "", `${ev.event_type} [${ev.source}]`),
+        );
+        detailSec.append(row);
+      }
+    }
+    body.append(detailSec);
+    return;
+  }
+
+  if (orchSubtab === "config") {
+    const sec = el("section", "drawer-section");
+    sec.append(el("h3", "", "脱敏模型与角色配置"));
+    sec.append(el("p", "small muted", "个人模型账号与本机配置保存在开发机 .preflight/orchestration.json，网页仅展示运行上报的脱敏摘要（不含密钥与本地路径）。"));
+    const runs = orchestrationRunsData?.runs ?? [];
+    const snap = runs.find((r) => r.config_snapshot && Object.keys(r.config_snapshot).length > 0)?.config_snapshot ?? null;
+    if (!snap) {
+      sec.append(el("div", "notice-box", "尚未同步到本机配置摘要。在本机运行 npm run orch -- init --enable 与 npm run orch -- doctor 完成检测并启动协同运行后，此处将展示已启用的模型与角色映射。"));
+      body.append(sec);
+      return;
+    }
+    if (Array.isArray(snap.providers)) {
+      sec.append(el("h4", "", "模型提供商"));
+      for (const p of snap.providers) {
+        const card = el("div", "list-card");
+        card.append(
+          el("div", "list-card-head", `${p.id} (${p.kind}) · ${p.enabled ? "已启用" : "默认关闭"}`),
+          el("p", "small muted", `计费模式：${p.billing_mode ?? "unknown"}${p.read_only ? " · 仅只读" : ""}`),
+        );
+        sec.append(card);
+      }
+    }
+    if (Array.isArray(snap.roles)) {
+      sec.append(el("h4", "", "角色分工"));
+      for (const r of snap.roles) {
+        const card = el("div", "list-card");
+        card.append(
+          el("strong", "", `${r.id} → ${r.model_profile}`),
+          el("p", "small muted", `权限：${r.access_mode === "read_only" ? "只读" : "工作树可写"} · ${r.description ?? ""}`),
+        );
+        sec.append(card);
+      }
+    }
+    body.append(sec);
+    return;
+  }
+
+  // Stats tab
+  const statSec = el("section", "drawer-section");
+  statSec.append(el("h3", "", "模型效果与使用统计"));
+  if (!orchestrationStatsData || orchestrationStatsData.loading) {
+    statSec.append(el("p", "small muted", "正在计算统计数据…"));
+    body.append(statSec);
+    return;
+  }
+  if (orchestrationStatsData.error) {
+    statSec.append(el("p", "blocked", `统计读取失败：${orchestrationStatsData.error}`));
+    body.append(statSec);
+    return;
+  }
+  const st = orchestrationStatsData.stats;
+  if (!st || st.total_runs === 0) {
+    statSec.append(el("div", "notice-box", "暂无协同运行统计数据。完成运行后将统计各模型调用次数、耗时、首次通过率、返修与审计命中；无法取得的 Token 或费用将标注为“未知”。"));
+    body.append(statSec);
+    return;
+  }
+
+  const grid = el("div", "orch-stat-grid");
+  for (const [label, val] of [
+    ["总运行数", String(st.total_runs)],
+    ["已完成", String(st.completed_runs)],
+    ["首次通过率", st.first_pass_rate === null ? "未知" : `${Math.round(st.first_pass_rate * 100)}%`],
+    ["累计返修步数", String(st.total_repair_steps)],
+  ]) {
+    const box = el("div", "orch-stat-box");
+    box.append(el("div", "orch-stat-label", label), el("div", "orch-stat-value", val));
+    grid.append(box);
+  }
+  statSec.append(grid);
+
+  statSec.append(el("h4", "", "各模型表现（真实观测）"));
+  for (const m of st.models ?? []) {
+    const card = el("div", "list-card");
+    card.append(el("strong", "", `${m.model_label} (${m.provider_id})`));
+    card.append(el("p", "small muted", `调用 ${m.invocations} 次（成功 ${m.completed} / 失败 ${m.failed}） · 平均耗时 ${formatDurationMs(m.avg_duration_ms)}`));
+    card.append(el("p", "small muted", `审计发现 ${m.audit_findings_reported} 项 · 返修 ${m.repair_steps} 次 · Token：${m.total_tokens === null ? "未知" : m.total_tokens} · API 费用：${m.api_cost_usd === null ? "未知" : `$${m.api_cost_usd.toFixed(4)}`}`));
+    statSec.append(card);
+  }
+  body.append(statSec);
+}
+
 function renderDrawer() {
   const drawer = $("drawer");
   const layout = document.querySelector(".stage-layout");
@@ -1565,6 +1942,10 @@ function renderDrawer() {
   }
   if (authMode === "accounts" && drawerState.mode === "account") {
     renderAccountDrawer(body);
+    return;
+  }
+  if (drawerState.mode === "orchestration") {
+    renderOrchestrationDrawer(body);
     return;
   }
   if (drawerState.mode === "onboarding") {
@@ -2022,6 +2403,12 @@ async function selectProject(id) {
   changeFindings = null;
   projectMembersData = null;
   projectCredentialsData = null;
+  orchestrationRunsData = null;
+  orchestrationDetailData = null;
+  orchestrationStatsData = null;
+  selectedOrchRunId = "";
+  orchRequest++;
+  if ($("orch-badge")) $("orch-badge").textContent = "0";
   if (issuedTokenBanner && issuedTokenBanner.projectId !== id) issuedTokenBanner = null;
   fittedOnce = false;
   movedByUser = false;

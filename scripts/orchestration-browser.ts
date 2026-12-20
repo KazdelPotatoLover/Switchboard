@@ -1,0 +1,196 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { getRequestListener } from '@hono/node-server';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import { chromium } from 'playwright';
+import { AntigravityACPAdapter } from '../src/adapter/antigravity.js';
+import { CodexAppServerAdapter } from '../src/adapter/codex-orchestration.js';
+import { createApp } from '../src/app.js';
+import { AccountService } from '../src/auth/accounts.js';
+import { ProjectAccessService } from '../src/auth/projects.js';
+import { connectDatabase } from '../src/db/client.js';
+import { migrate } from '../src/db/migrate.js';
+import { CollaborationService } from '../src/domain/service.js';
+import { createDefaultOrchestrationConfig } from '../src/orchestration/config.js';
+import { OrchestrationEngine } from '../src/orchestration/engine.js';
+import { McpOrchestrationReporter } from '../src/orchestration/server-reporter.js';
+
+const MOCK_ACP = resolve('tests/helpers/mock-acp-server.mjs');
+const MOCK_CODEX = resolve('tests/helpers/mock-codex-server.mjs');
+
+const url = process.env.DATABASE_URL;
+if (!url) throw new Error('DATABASE_URL required');
+
+const schema = `orch_ui_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+const instanceId = randomUUID();
+const connection = connectDatabase(url, schema);
+
+function makeTempRepo(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'preflight-orch-ui-'));
+  execFileSync('git', ['init', '-b', 'main'], { cwd: dir });
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: dir });
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir });
+  mkdirSync(join(dir, 'src'), { recursive: true });
+  writeFileSync(join(dir, 'src', 'app.ts'), 'export const fixed = false;\n', 'utf8');
+  execFileSync('git', ['add', '.'], { cwd: dir });
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: dir });
+  return dir;
+}
+
+const repo = makeTempRepo();
+let server: ReturnType<typeof createServer> | null = null;
+let browser: Awaited<ReturnType<typeof chromium.launch>> | null = null;
+
+try {
+  await connection.client.unsafe(`CREATE SCHEMA "${schema}"`);
+  await migrate(url, schema);
+
+  const accounts = new AccountService(connection.db);
+  await accounts.verifyInstanceMode('accounts', instanceId);
+  const projectAccess = new ProjectAccessService(connection.db, instanceId);
+  const service = new CollaborationService(connection.db);
+  const app = createApp({
+    service,
+    authMode: 'accounts',
+    instanceId,
+    accounts,
+    projectAccess,
+    allowedHosts: ['127.0.0.1', 'localhost'],
+    secureCookies: false,
+    disableRateLimit: true,
+  });
+
+  server = createServer(getRequestListener(app.fetch));
+  await new Promise<void>(r => server!.listen(0, '127.0.0.1', r));
+  const port = (server.address() as { port: number }).port;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  // Seed Alice & Bob accounts + shared project + one completed multi-model run
+  const invA = await accounts.createInviteTicket({ note: 'alice-ui' });
+  const invB = await accounts.createInviteTicket({ note: 'bob-ui' });
+  const alice = await accounts.register({ ticket: invA.ticket, username: 'alice', displayName: 'Alice', password: 'StrongPassword#123' });
+  const bob = await accounts.register({ ticket: invB.ticket, username: 'bob', displayName: 'Bob', password: 'StrongPassword#456' });
+  const { project } = await projectAccess.createProject(alice.user.id, alice.user.username, { title: 'Orch Demo', repo: 'org/orch-demo' });
+  const inv = await projectAccess.inviteMember(alice.user.id, project.id, { username: 'bob' });
+  await projectAccess.acceptInvitation(bob.user.id, bob.user.username, inv.invitation.id);
+  const cred = await projectAccess.issueAgentCredential(alice.user.id, project.id, { label: 'ui-test-agent' });
+
+  const mcpClient = new Client({ name: 'ui-seed', version: '0.1.0' });
+  await mcpClient.connect(new StreamableHTTPClientTransport(new URL(`${baseUrl}/mcp`), {
+    requestInit: { headers: { Authorization: `Bearer ${cred.token}` } },
+  }));
+  const begin = await mcpClient.callTool({
+    name: 'preflight_begin_work',
+    arguments: {
+      request_id: randomUUID(),
+      project_id: project.id,
+      conversation_key: randomUUID(),
+      intent_key: randomUUID(),
+      title: 'Fix login timeout',
+      objective: 'Resolve timeout cleanly',
+      acceptance: ['src/app.ts exports fixed = true'],
+      agent_type: 'codex-chat',
+      likely_scope: ['src/app.ts'],
+    },
+  });
+  const work = (begin.structuredContent as { data: { goal: { id: string; definition_version: number }; change: { id: string } } }).data;
+  await mcpClient.close();
+
+  const cfg = createDefaultOrchestrationConfig();
+  cfg.enabled = true;
+  cfg.test_commands = [{
+    id: 'unit', label: 'Unit', command: process.execPath,
+    args: ['-e', 'const fs=require("fs"); if(!fs.readFileSync("src/app.ts","utf8").includes("fixed = true")) process.exit(1);'],
+    timeout_seconds: 15, env_allowlist: [],
+  }];
+  cfg.default_test_command_ids = ['unit'];
+
+  const acp = new AntigravityACPAdapter({
+    binary: process.execPath, args: [MOCK_ACP],
+    env: { MOCK_ACP_EDIT_FILE: 'src/app.ts', MOCK_ACP_EDIT_CONTENT: 'export const fixed = true;\n' },
+  });
+  const codex = new CodexAppServerAdapter({
+    binary: process.execPath, args: [MOCK_CODEX],
+    env: { MOCK_CODEX_SCENARIO: 'audit_pass' },
+  });
+  const reporter = new McpOrchestrationReporter({
+    version: 1, server_url: `${baseUrl}/mcp`, project_id: project.id, repo: 'org/orch-demo', member: 'alice', token_env_var: 'PREFLIGHT_AGENT_TOKEN',
+  }, cred.token);
+  const engine = new OrchestrationEngine(cfg, { antigravity: acp, codex }, reporter);
+  await engine.run({
+    repoRoot: repo,
+    requirement: {
+      project_id: project.id, goal_id: work.goal.id, change_id: work.change.id,
+      title: 'Fix login timeout', objective: 'Resolve timeout cleanly',
+      acceptance: [{ index: 0, text: 'src/app.ts exports fixed = true' }],
+      prohibited_changes: [], allowed_write_paths: ['src'], requirement_version: work.goal.definition_version,
+      related_work_ids: [], relevant_feedback: [],
+    },
+  });
+  await engine.dispose();
+
+  browser = await chromium.launch({ executablePath: process.env.PREFLIGHT_CHROMIUM_PATH || undefined });
+  const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  const page = await context.newPage();
+
+  // 1. Alice signs in and inspects Orchestration drawer (Runs, Config, Stats)
+  await page.goto(baseUrl);
+  await page.fill('#login-username', 'alice');
+  await page.fill('#login-password', 'StrongPassword#123');
+  await page.click('#account-login-form button[type="submit"], #account-login-form button.primary');
+  await page.waitForSelector('#workspace:not([hidden])');
+
+  await page.click('#btn-orchestration');
+  await page.waitForSelector('.orch-run-card');
+  await page.waitForSelector('.orch-step-card');
+
+  const runsText = await page.locator('#drawer-body').innerText();
+  assert.ok(runsText.includes('Gemini Neon'), 'Expected Neon step in orchestration timeline');
+  assert.ok(runsText.includes('Gemini Hydrogen'), 'Expected Hydrogen step in orchestration timeline');
+  assert.ok(runsText.includes('gpt-5'), 'Expected GPT audit step in orchestration timeline');
+  assert.ok(runsText.includes('已完成交付'), 'Expected completed state badge');
+  assert.ok(!runsText.includes(repo), 'UI must never display local absolute worktree path');
+
+  // Switch to Config subtab
+  await page.click('[data-orch-tab="config"]');
+  const cfgText = await page.locator('#drawer-body').innerText();
+  assert.ok(cfgText.includes('antigravity_acp') && cfgText.includes('codex_app_server') && cfgText.includes('默认关闭'));
+
+  // Switch to Stats subtab
+  await page.click('[data-orch-tab="stats"]');
+  const statsText = await page.locator('#drawer-body').innerText();
+  assert.ok(statsText.includes('100%'), 'Expected 100% first-pass rate');
+  assert.ok(statsText.includes('API 费用：未知'), 'Unavailable API cost must render as 未知, never $0');
+
+  // Mobile viewport check
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.click('[data-orch-tab="runs"]');
+  await page.waitForSelector('.orch-run-card');
+
+  // 2. Logout and sign in as Bob: verify privacy notice on Alice's detailed run report
+  await page.click('#logout');
+  await page.waitForSelector('#login-screen:not([hidden])');
+  await page.fill('#login-username', 'bob');
+  await page.fill('#login-password', 'StrongPassword#456');
+  await page.click('#account-login-form button.primary');
+  await page.waitForSelector('#workspace:not([hidden])');
+  await page.click('#btn-orchestration');
+  await page.waitForSelector('.orch-run-card');
+  await page.waitForSelector('.notice-box.warn');
+  const bobDrawer = await page.locator('#drawer-body').innerText();
+  assert.ok(bobDrawer.includes('仅对发起人可见'), 'Bob must see privacy notice for Alice detailed run report');
+
+  console.log('✓ D3/T09 Chromium E2E: orchestration runs, multi-model step attribution, sanitized config, real stats with 未知 cost, privacy boundary, and mobile layout verified');
+} finally {
+  await browser?.close();
+  if (server) await new Promise<void>(r => server!.close(() => r()));
+  rmSync(repo, { recursive: true, force: true });
+  await connection.client.unsafe(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`).catch(() => {});
+  await connection.client.end();
+}
