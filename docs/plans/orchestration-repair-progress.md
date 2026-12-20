@@ -2,8 +2,9 @@
 
 - **审计基线**：`4a5c5a0`
 - **修复计划**：[orchestration-repair-plan.md](orchestration-repair-plan.md)
+- **第二轮稳定性修复报告（R04–R09 + 迁移 013 + 领域/证据/恢复加固）**：[orchestration-stability-round2.md](orchestration-stability-round2.md)
 - **原进度报告**：[personal-model-orchestration-progress.md](personal-model-orchestration-progress.md)
-- **当前总体状态**：**F1–F8 全部已完成并在隔离 PostgreSQL + 真实 CLI/桥接子进程 + 真实临时 Git 仓库 + 模拟 ACP/Codex 进程下通过自动化验收**；全量 28 步 `npm run verify` 退出码 `0`（耗时 `2m39s`）。真实官方模型额度调用按边界约束未执行，保留在“尚未完成真实模型验证”清单中。
+- **当前总体状态**：**第一轮 F1–F8（R01–R03）与第二轮稳定性修复（R04–R09 + 迁移 013 + 领域/证据/恢复加固）均已完成并通过自动化验证**；全量 29 步 `npm run verify` 退出码 `0`（耗时 `3m6s`）。真实官方模型额度调用按边界约束未执行，保留在“尚未完成真实模型验证”清单中。
 
 ---
 

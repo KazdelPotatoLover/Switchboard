@@ -137,9 +137,13 @@ npm run orch -- cancel --cwd "$TARGET" --run-id <run-uuid> --control-version 3 -
 npm run orch -- export --cwd "$TARGET" --run-id <run-uuid>
 ```
 
-> **断点恢复与状态一致性**：
-> - 执行器在后台持续维护会话心跳与租约续期；若因网络中断或会话过期无法向服务端确认完成，本机日志会停留在 `finalizing` 或 `recovery_required`，绝不会提前伪造 `completed`。
-> - 进程退出后可通过 `npm run orch -- resume` 或对话中的 `preflight_run_control(resume)` 拉起独立恢复进程：若服务端已提交完成则零重复模型调用直接对账；否则自动递增 `run_epoch`、重新认领租约并保留已消耗预算与历史步骤继续推进。
+> **断点恢复、进程树隔离与状态一致性**：
+> - 执行器在后台持续维护主任务与并行子任务的会话心跳与租约续期；若因网络中断或会话过期无法向服务端确认完成，本机日志会持久化完整 `pending_completion` 并停留在 `finalizing` 或 `recovery_required`，绝不会提前伪造 `completed`。
+> - 测试命令与模型子进程运行在独立 POSIX 进程组内；用户取消或暂停时会终止整个子进程树并确认退出后才释放租约（无法确认停止时转入 `recovery_required` 防止双写）。
+> - 在 `paused` / `waiting_input` / `recovery_required` 状态下离线取消时，本地会同步至服务端并释放运行名额与租约（若网络暂时不可达则保持 `cancelling` 待幂等重试，且不会覆盖服务端已完成任务）；暂停后提交的 `correct` 会按 FIFO 顺序在 `resume` 前生效并同步更新服务端目标与任务定义版本。
+> - 恢复执行、实现后、测试前、审计前与最终交付前均会执行统一工作树范围校验（覆盖已提交、暂存、未暂存、未跟踪、重命名与符号链接）；发现越界文件时保留用户现场并阻断自动完成。
+> - 并行模式遵循项目既有并发上限：余量不足时自动排队或降级串行（不修改项目并发上限），成功集成的子任务在最终交付事务中按领域验收规则携带真实证据原子标记为 `completed`。
+> - 进程退出后可通过 `npm run orch -- resume` 或对话中的 `preflight_run_control(resume)` 拉起独立恢复进程：若服务端已提交完成或存在已持久化的有效 `pending_completion`，零重复模型调用直接对账/重放；否则通过显式 `resume` 递增 `run_epoch`、保留跨代历史与已消耗预算继续推进。
 
 ---
 
