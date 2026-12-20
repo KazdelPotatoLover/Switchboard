@@ -1,8 +1,9 @@
 import { modelNameSchema } from '../domain/contracts.js';
-import { spawn, execFile, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { execFile, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { promisify } from 'node:util';
 import { realpath } from 'node:fs/promises';
+import { spawnInProcessGroup, terminateProcessTree } from '../orchestration/process-tree.js';
 
 type Rpc = { id?: number | string; method?: string; params?: Record<string, unknown>; result?: Record<string, unknown>; error?: { message: string } };
 export type ToolSpec = { name: string; description?: string; inputSchema: Record<string, unknown> };
@@ -53,11 +54,10 @@ export class CodexClient {
   onTool?: (name: string, args: Record<string, unknown>, callId: string, turnId: string) => Promise<unknown>;
   onNotification?: (method: string, params: Record<string, unknown>) => void;
   constructor(binary = 'codex', options: CodexClientOptions = {}) {
-    this.process = spawn(binary, options.args ?? ['app-server', '--listen', 'stdio://'], {
+    this.process = spawnInProcessGroup(binary, options.args ?? ['app-server', '--listen', 'stdio://'], {
       stdio: 'pipe',
-      detached: true,
       ...(options.env ? { env: options.env } : {}),
-    });
+    }) as ChildProcessWithoutNullStreams;
     this.process.stderr.on('data', () => {}); // Never persist raw client stderr or inference payloads.
     createInterface({ input: this.process.stdout }).on('line', line => {
       try { void this.receive(JSON.parse(line) as Rpc).catch(() => this.fail(new Error('Codex protocol handler failed'))); } catch { this.fail(new Error('Invalid Codex protocol response')); }
@@ -150,11 +150,11 @@ export class CodexClient {
     return this.completed(turnId, 30000);
   }
   async close() {
-    if (this.process.exitCode !== null || this.process.signalCode !== null || !this.process.pid) return;
-    const exited = new Promise<void>(resolve => this.process.once('exit', () => resolve()));
-    this.process.stdin.end();
-    const timer = setTimeout(() => this.process.kill('SIGTERM'), 2000);
-    const force = setTimeout(() => this.process.kill('SIGKILL'), 5000);
-    await exited; clearTimeout(timer); clearTimeout(force);
+    if (!this.process.pid) return;
+    try { this.process.stdin.end(); } catch { /* ignore */ }
+    const { confirmedStopped } = await terminateProcessTree(this.process, { graceMs: 800, hardKillMs: 2000 });
+    if (!confirmedStopped) {
+      throw new Error('STOP_UNCONFIRMED: Codex process tree could not be confirmed stopped');
+    }
   }
 }

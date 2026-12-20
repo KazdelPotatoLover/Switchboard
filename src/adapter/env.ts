@@ -1,5 +1,5 @@
-import { lstatSync, realpathSync } from 'node:fs';
-import { isAbsolute, relative, resolve } from 'node:path';
+import { lstatSync, readlinkSync, realpathSync } from 'node:fs';
+import { dirname, isAbsolute, relative, resolve } from 'node:path';
 import {
   AdapterError,
   type AccessMode,
@@ -111,13 +111,23 @@ export function normalizeRepoRelativePath(cwd: string, targetPath: string): { ok
   const abs = isAbsolute(targetPath) ? resolve(targetPath) : resolve(rootReal, targetPath);
   let checkedAbs = abs;
   try {
-    // Check symlink escape if file or parent exists
+    // Check symlink escape if file exists (including dangling symlinks!)
     const st = lstatSync(abs);
     if (st.isSymbolicLink()) {
-      checkedAbs = realpathSync(abs);
+      try {
+        checkedAbs = realpathSync(abs);
+      } catch {
+        const rawLink = readlinkSync(abs);
+        checkedAbs = isAbsolute(rawLink) ? resolve(rawLink) : resolve(dirname(abs), rawLink);
+      }
+      // Also verify the lexical symlink path itself doesn't escape
+      const lexicalRel = relative(rootReal, abs).replace(/\\/g, '/');
+      if (!lexicalRel || lexicalRel.startsWith('..') || isAbsolute(lexicalRel)) {
+        return { ok: false, reason: `Symlink "${targetPath}" escapes worktree boundary` };
+      }
     }
   } catch {
-    // File may not exist yet; verify nearest existing ancestor doesn't escape via symlink
+    // File does not exist (deleted or not yet created); verify nearest existing ancestor doesn't escape via symlink
     let parent = resolve(abs, '..');
     while (parent !== resolve(parent, '..')) {
       try {

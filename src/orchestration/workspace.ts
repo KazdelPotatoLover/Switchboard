@@ -5,6 +5,7 @@ import { resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { buildSanitizedTestEnv, isPathWithinAllowedScopes, normalizeRepoRelativePath } from '../adapter/env.js';
 import type { TestCommandSpec } from './config.js';
+import { runProcessInGroup } from './process-tree.js';
 import type { TestReportArtifact } from './types.js';
 
 const execFileAsync = promisify(execFile);
@@ -107,8 +108,35 @@ export async function createRunWorktree(params: {
 }
 
 /**
- * Inspects actual Git state inside a run worktree, checking for out-of-scope edits,
- * sensitive files, and symlink escapes outside the worktree.
+ * Parses `git diff --name-status -M -z` output accurately, returning every touched path
+ * (including BOTH old and new paths on renames/copies, plus additions/modifications/deletions).
+ */
+function parseNameStatusZ(output: string): string[] {
+  if (!output) return [];
+  const tokens = output.split('\0');
+  const paths: string[] = [];
+  let i = 0;
+  while (i < tokens.length) {
+    const status = tokens[i++];
+    if (!status) continue;
+    const code = status[0];
+    if (code === 'R' || code === 'C') {
+      const oldPath = tokens[i++];
+      const newPath = tokens[i++];
+      if (oldPath) paths.push(oldPath);
+      if (newPath) paths.push(newPath);
+    } else {
+      const filePath = tokens[i++];
+      if (filePath) paths.push(filePath);
+    }
+  }
+  return paths;
+}
+
+/**
+ * Inspects actual Git state inside a run worktree from the trusted baseSha through HEAD,
+ * staged index, unstaged worktree, and untracked files. Handles additions, modifications,
+ * deletions, renames/copies (both old and new paths), sensitive paths, and symlink escapes.
  */
 export async function inspectWorktreeChanges(params: {
   worktreePath: string;
@@ -117,27 +145,42 @@ export async function inspectWorktreeChanges(params: {
   denyWritePaths: string[];
 }): Promise<WorktreeDiffInspection> {
   const headSha = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: params.worktreePath, timeout: 5000 })).stdout.trim();
-  const statusOut = (await execFileAsync('git', ['status', '--porcelain=v1', '-uall'], { cwd: params.worktreePath, timeout: 5000 })).stdout;
+  const statusOut = (await execFileAsync('git', ['status', '--porcelain=v1', '-uall', '-z'], { cwd: params.worktreePath, timeout: 5000 })).stdout;
 
   const untracked: string[] = [];
   const workingTreeFiles = new Set<string>();
-  for (const rawLine of statusOut.split('\n')) {
-    const line = rawLine.trimEnd();
-    if (!line) continue;
-    const code = line.slice(0, 2);
-    const filePath = line.slice(3).trim();
+  const statusTokens = statusOut.split('\0');
+  for (let i = 0; i < statusTokens.length; i++) {
+    const entry = statusTokens[i];
+    if (!entry || entry.length < 4) continue;
+    const xy = entry.slice(0, 2);
+    const filePath = entry.slice(3);
     if (!filePath) continue;
-    if (code === '??') untracked.push(filePath);
+    if (xy === '??') untracked.push(filePath);
     workingTreeFiles.add(filePath);
+    // In porcelain -z, R/C entries are followed by an extra NUL-terminated original path
+    if (xy[0] === 'R' || xy[0] === 'C' || xy[1] === 'R' || xy[1] === 'C') {
+      const origPath = statusTokens[++i];
+      if (origPath) workingTreeFiles.add(origPath);
+    }
   }
 
-  const committedNamesOut = headSha !== params.baseSha
-    ? (await execFileAsync('git', ['diff', '--name-only', `${params.baseSha}..HEAD`], { cwd: params.worktreePath, timeout: 5000 })).stdout
-    : '';
   const allChangedSet = new Set<string>(workingTreeFiles);
-  for (const name of committedNamesOut.split('\n').map(s => s.trim()).filter(Boolean)) {
-    allChangedSet.add(name);
+  // Check committed diffs from trusted baseSha -> HEAD (including renames & deletions!)
+  if (headSha !== params.baseSha) {
+    const committedZ = (await execFileAsync(
+      'git',
+      ['diff', '--name-status', '-M', '-z', `${params.baseSha}..HEAD`],
+      { cwd: params.worktreePath, timeout: 5000 },
+    )).stdout;
+    for (const p of parseNameStatusZ(committedZ)) allChangedSet.add(p);
   }
+  // Also explicitly inspect staged and unstaged name-status for renames/deletes
+  const stagedZ = (await execFileAsync('git', ['diff', '--cached', '--name-status', '-M', '-z'], { cwd: params.worktreePath, timeout: 5000 })).stdout;
+  for (const p of parseNameStatusZ(stagedZ)) allChangedSet.add(p);
+  const unstagedZ = (await execFileAsync('git', ['diff', '--name-status', '-M', '-z'], { cwd: params.worktreePath, timeout: 5000 })).stdout;
+  for (const p of parseNameStatusZ(unstagedZ)) allChangedSet.add(p);
+
   const changedFiles = [...allChangedSet].sort();
 
   const violations: { file: string; reason: string }[] = [];
@@ -148,7 +191,7 @@ export async function inspectWorktreeChanges(params: {
       continue;
     }
     if (!isPathWithinAllowedScopes(norm.relPath, params.allowedWritePaths, params.denyWritePaths)) {
-      violations.push({ file: norm.relPath, reason: `Modified file "${norm.relPath}" is outside allowed write scope` });
+      violations.push({ file: norm.relPath, reason: `Modified file "${norm.relPath}" is outside allowed write scope [${params.allowedWritePaths.join(', ')}]` });
     }
   }
 
@@ -170,6 +213,34 @@ export async function inspectWorktreeChanges(params: {
     diff_text: diffText,
     diff_truncated: diffTruncated,
   };
+}
+
+/**
+ * Unified candidate worktree scope gate used at resume, post-implementation,
+ * pre-test, pre-audit, and pre-finalization checkpoints (R06).
+ * Never deletes user files, reverts user commits, or widens allowlists.
+ */
+export async function verifyCandidateWorktreeScope(params: {
+  worktreePath: string;
+  baseSha: string;
+  allowedWritePaths: string[];
+  denyWritePaths: string[];
+  stageLabel: string;
+}): Promise<{ ok: true; inspection: WorktreeDiffInspection } | { ok: false; inspection: WorktreeDiffInspection; reason: string }> {
+  const inspection = await inspectWorktreeChanges({
+    worktreePath: params.worktreePath,
+    baseSha: params.baseSha,
+    allowedWritePaths: params.allowedWritePaths,
+    denyWritePaths: params.denyWritePaths,
+  });
+  if (inspection.violations.length > 0) {
+    return {
+      ok: false,
+      inspection,
+      reason: `Scope violation detected at ${params.stageLabel}: ${inspection.violations.map(v => `${v.file} (${v.reason})`).join('; ')}. Worktree and user files were preserved without modification.`,
+    };
+  }
+  return { ok: true, inspection };
 }
 
 export async function createCheckpointCommit(params: {
@@ -266,35 +337,32 @@ export async function runApprovedTestCommands(params: {
     }
     const started = Date.now();
     const env = buildSanitizedTestEnv(spec.env_allowlist);
-    let exitCode: number | null = 0;
-    let timedOut = false;
-    let combined = '';
-    let spawnError = false;
+    const procRes = await runProcessInGroup({
+      command: spec.command,
+      args: spec.args,
+      cwd: params.worktreePath,
+      env,
+      timeoutMs: spec.timeout_seconds * 1000,
+      maxBuffer: 2 * 1024 * 1024,
+      signal: params.signal,
+    });
 
-    try {
-      const res = await execFileAsync(spec.command, spec.args, {
-        cwd: params.worktreePath,
-        env,
-        timeout: spec.timeout_seconds * 1000,
-        maxBuffer: 2 * 1024 * 1024,
-        signal: params.signal,
-      });
-      combined = `${res.stdout}${res.stderr}`.trim();
-    } catch (err) {
-      if (params.signal?.aborted) {
-        throw new Error('TEST_INTERRUPTED: Local test execution cancelled by user control');
+    if (procRes.aborted || params.signal?.aborted) {
+      if (!procRes.confirmedStopped) {
+        throw new Error('STOP_UNCONFIRMED: Test process tree could not be confirmed stopped after cancellation');
       }
-      const e = err as NodeJS.ErrnoException & { code?: string | number; killed?: boolean; signal?: string; stdout?: string; stderr?: string };
-      timedOut = Boolean(e.killed && e.signal === 'SIGTERM');
-      if (e.code === 'ENOENT') {
-        spawnError = true;
-        exitCode = null;
-        combined = `Executable "${spec.command}" not found`;
-      } else {
-        exitCode = typeof e.code === 'number' ? e.code : 1;
-        combined = `${e.stdout ?? ''}\n${e.stderr ?? ''}\n${e.message ?? ''}`.trim();
-      }
+      throw new Error('TEST_INTERRUPTED: Local test execution cancelled by user control');
     }
+    if (!procRes.confirmedStopped) {
+      throw new Error(`STOP_UNCONFIRMED: Descendant process tree for test "${spec.id}" remained active after exit/timeout`);
+    }
+
+    const timedOut = procRes.timedOut;
+    const spawnError = procRes.spawnErrorCode === 'ENOENT';
+    const exitCode = spawnError ? null : (timedOut ? 1 : (procRes.exitCode ?? 1));
+    const combined = spawnError
+      ? `Executable "${spec.command}" not found`
+      : `${procRes.stdout}\n${procRes.stderr}${procRes.spawnErrorMessage ? `\n${procRes.spawnErrorMessage}` : ''}`.trim();
 
     const truncated = combined.length > MAX_TEST_EXCERPT;
     const excerpt = truncated ? `${combined.slice(0, MAX_TEST_EXCERPT)}\n...[output truncated]` : combined;

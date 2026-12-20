@@ -320,9 +320,14 @@ export class CodexAppServerAdapter implements AgentAdapter {
     const state = this.sessions.get(session.session_id);
     if (!this.client || !state?.activeTurnId) return;
     try {
-      await this.client.interrupt(session.session_id, state.activeTurnId);
+      await Promise.race([
+        this.client.interrupt(session.session_id, state.activeTurnId),
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Codex interrupt timed out')), 2500)),
+      ]);
     } catch {
-      // Ignore if turn already finished
+      if (state.activeTurnId) {
+        await this.dispose();
+      }
     }
   }
 

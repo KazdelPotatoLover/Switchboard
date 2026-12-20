@@ -1,7 +1,8 @@
-import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { execFile, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { promisify } from 'node:util';
+import { spawnInProcessGroup, terminateProcessTree } from '../orchestration/process-tree.js';
 import {
   AdapterError,
   type AdapterAvailability,
@@ -141,10 +142,10 @@ export class AntigravityACPAdapter implements AgentAdapter {
     await this.dispose();
     this.failure = null;
 
-    const child = spawn(this.binary, this.args, {
+    const child = spawnInProcessGroup(this.binary, this.args, {
       stdio: 'pipe',
       env: buildSanitizedChildEnv(envStripKeys, this.extraEnv),
-    });
+    }) as ChildProcessWithoutNullStreams;
     this.proc = child;
     child.stderr.on('data', () => {
       // Never persist raw stderr or potential token/inference output.
@@ -539,6 +540,7 @@ export class AntigravityACPAdapter implements AgentAdapter {
 
   async interrupt(session: AdapterSessionHandle): Promise<void> {
     if (!this.proc || !this.initialized) return;
+    const state = this.sessions.get(session.session_id);
     try {
       this.sendRaw({
         jsonrpc: '2.0',
@@ -546,7 +548,15 @@ export class AntigravityACPAdapter implements AgentAdapter {
         params: { sessionId: session.session_id },
       });
     } catch {
-      // Ignore if process already closed
+      // Fall through to process-tree verification
+    }
+    // Wait up to 1.5s for graceful ACP cancel; if the turn/tool is still stuck, terminate the entire process group
+    const deadline = Date.now() + 1500;
+    while (state?.activeHandlers && this.proc && Date.now() < deadline) {
+      await new Promise(r => setTimeout(r, 25));
+    }
+    if (state?.activeHandlers && this.proc) {
+      await this.dispose();
     }
   }
 
@@ -602,13 +612,10 @@ export class AntigravityACPAdapter implements AgentAdapter {
     this.initialized = false;
     this.sessions.clear();
     if (!child) return;
-    if (child.exitCode !== null || child.signalCode !== null) return;
-    const exited = new Promise<void>(resolveExit => child.once('exit', () => resolveExit()));
     try { child.stdin.end(); } catch { /* ignore */ }
-    const t1 = setTimeout(() => { try { child.kill('SIGTERM'); } catch { /* ignore */ } }, 1500);
-    const t2 = setTimeout(() => { try { child.kill('SIGKILL'); } catch { /* ignore */ } }, 4000);
-    await exited;
-    clearTimeout(t1);
-    clearTimeout(t2);
+    const { confirmedStopped } = await terminateProcessTree(child, { graceMs: 600, hardKillMs: 1500 });
+    if (!confirmedStopped) {
+      throw new AdapterError('unknown', 'STOP_UNCONFIRMED: Antigravity ACP process tree could not be confirmed stopped', false);
+    }
   }
 }
