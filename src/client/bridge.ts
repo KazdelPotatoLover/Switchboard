@@ -22,6 +22,84 @@ import {
   type BridgeJournal,
 } from './journal.js';
 import { BRIDGE_CAPABILITIES, BridgeLifecycle } from './lifecycle.js';
+import { loadOrchestrationConfig } from '../orchestration/config.js';
+import {
+  applyLocalRunControl,
+  getLocalRunStatus,
+  isOrchestrationSubagentProcess,
+  launchLocalOrchestrationRun,
+} from '../orchestration/controller.js';
+import { WORKFLOW_TEMPLATES, type WorkflowTemplateName } from '../orchestration/types.js';
+
+const LOCAL_ORCHESTRATION_TOOLS: Tool[] = [
+  {
+    name: 'preflight_run_start',
+    description: 'Start a local multi-model orchestration workflow for a registered change_id (local bridge only; returns run_id immediately). Once delegated, stop editing code directly in this conversation.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        change_id: { type: 'string', description: 'UUID of the change registered via preflight_begin_work' },
+        template: { type: 'string', enum: [...WORKFLOW_TEMPLATES], description: 'Workflow template (standard, quick_fix, audit_only, parallel_split)' },
+        implementer_role: { type: 'string', description: 'Optional implementer role override (e.g., implementer_backend or implementer_frontend)' },
+        role_overrides: { type: 'object', additionalProperties: { type: 'string' }, description: 'Optional role -> model_profile overrides' },
+        expected_requirement_version: { type: 'integer', minimum: 1 },
+        request_id: { type: 'string', description: 'Idempotency UUID' },
+      },
+      required: ['change_id'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'preflight_run_status',
+    description: 'Inspect local multi-model orchestration run state, current role/actual model, budget usage, audit verdict, and incremental timeline events.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        run_id: { type: 'string', description: 'Optional run UUID (omit to list recent runs)' },
+        since_seq: { type: 'integer', minimum: 0, description: 'Return only events with seq > since_seq' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'preflight_run_control',
+    description: 'Pause, resume, cancel, correct scope/requirements, or switch a role model on a local multi-model orchestration run.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        run_id: { type: 'string' },
+        action: { type: 'string', enum: ['pause', 'resume', 'cancel', 'correct', 'switch_role_model'] },
+        expected_control_version: { type: 'integer', minimum: 1 },
+        request_id: { type: 'string' },
+        reason: { type: 'string' },
+        correction: {
+          type: 'object',
+          properties: {
+            objective: { type: 'string' },
+            acceptance: { type: 'array', items: { type: 'string' } },
+            allowed_write_paths: { type: 'array', items: { type: 'string' } },
+            prohibited_changes: { type: 'array', items: { type: 'string' } },
+            replan: { type: 'boolean' },
+          },
+          additionalProperties: false,
+        },
+        role_override: {
+          type: 'object',
+          properties: {
+            role: { type: 'string' },
+            model_profile: { type: 'string' },
+          },
+          required: ['role', 'model_profile'],
+          additionalProperties: false,
+        },
+      },
+      required: ['run_id', 'action', 'expected_control_version'],
+      additionalProperties: false,
+    },
+  },
+];
+
+const LOCAL_ORCHESTRATION_TOOL_NAMES = new Set(LOCAL_ORCHESTRATION_TOOLS.map(t => t.name));
 
 const READ_TOOLS = new Set([
   'preflight_get_project',
@@ -372,6 +450,92 @@ export class PreflightStdioBridge {
     }
   }
 
+  private isLocalOrchestrationEnabled(): boolean {
+    if (isOrchestrationSubagentProcess()) return false;
+    try {
+      return loadOrchestrationConfig(this.options.cwd).enabled;
+    } catch {
+      return false;
+    }
+  }
+
+  private async handleLocalOrchestrationTool(name: string, rawArgs: Record<string, unknown>): Promise<UpstreamResult> {
+    if (isOrchestrationSubagentProcess()) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: JSON.stringify({ error: { code: 'POLICY_BLOCKED', message: 'Subagents cannot invoke local orchestration control tools' } }) }],
+      };
+    }
+    try {
+      if (name === 'preflight_run_start') {
+        const changeId = String(rawArgs.change_id ?? '');
+        if (!changeId) throw new Error('change_id is required');
+        // Entry bridge must NOT hold an active primary lease on this change before delegating
+        const held = this.journal.leases.find(l => l.change_id === changeId);
+        if (held) {
+          throw new Error(`HANDOFF_REQUIRED: This conversation currently holds the primary lease on ${changeId}. Release the lease via preflight_manage_claim before delegating to multi-model orchestration.`);
+        }
+        const data = launchLocalOrchestrationRun({
+          cwd: this.options.cwd,
+          change_id: changeId,
+          template: typeof rawArgs.template === 'string' ? rawArgs.template as WorkflowTemplateName : undefined,
+          implementer_role: typeof rawArgs.implementer_role === 'string' ? rawArgs.implementer_role : undefined,
+          role_overrides: rawArgs.role_overrides && typeof rawArgs.role_overrides === 'object'
+            ? rawArgs.role_overrides as Record<string, string>
+            : undefined,
+          expected_requirement_version: typeof rawArgs.expected_requirement_version === 'number' ? rawArgs.expected_requirement_version : undefined,
+          request_id: typeof rawArgs.request_id === 'string' ? rawArgs.request_id : randomUUID(),
+        }, {
+          token: this.options.token,
+          spawnWorker: process.env.PREFLIGHT_ORCH_NO_SPAWN !== '1',
+        });
+        const payload = { data, meta: { source: 'preflight-bridge-local', repo: this.connection.repo } };
+        return { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload };
+      }
+
+      if (name === 'preflight_run_status') {
+        const runId = typeof rawArgs.run_id === 'string' ? rawArgs.run_id : undefined;
+        const sinceSeq = typeof rawArgs.since_seq === 'number' ? rawArgs.since_seq : 0;
+        const data = getLocalRunStatus(this.options.cwd, runId, sinceSeq);
+        const payload = { data, meta: { source: 'preflight-bridge-local', repo: this.connection.repo } };
+        return { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload };
+      }
+
+      if (name === 'preflight_run_control') {
+        const runId = String(rawArgs.run_id ?? '');
+        const action = String(rawArgs.action ?? '') as 'pause' | 'resume' | 'cancel' | 'correct' | 'switch_role_model';
+        const expectedControlVersion = Number(rawArgs.expected_control_version);
+        if (!runId || !action || !Number.isInteger(expectedControlVersion) || expectedControlVersion < 1) {
+          throw new Error('run_id, action, and positive expected_control_version are required');
+        }
+        const data = applyLocalRunControl({
+          cwd: this.options.cwd,
+          run_id: runId,
+          action,
+          expected_control_version: expectedControlVersion,
+          request_id: typeof rawArgs.request_id === 'string' ? rawArgs.request_id : randomUUID(),
+          reason: typeof rawArgs.reason === 'string' ? rawArgs.reason : undefined,
+          correction: rawArgs.correction && typeof rawArgs.correction === 'object'
+            ? rawArgs.correction as { objective?: string; acceptance?: string[]; allowed_write_paths?: string[]; prohibited_changes?: string[]; replan?: boolean }
+            : undefined,
+          role_override: rawArgs.role_override && typeof rawArgs.role_override === 'object'
+            ? rawArgs.role_override as { role: string; model_profile: string }
+            : undefined,
+        });
+        const payload = { data, meta: { source: 'preflight-bridge-local', repo: this.connection.repo } };
+        return { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload };
+      }
+
+      throw new Error(`Unknown local orchestration tool ${name}`);
+    } catch (error) {
+      const msg = sanitizeSecret(error instanceof Error ? error.message : String(error), this.options.token);
+      return {
+        isError: true,
+        content: [{ type: 'text', text: JSON.stringify({ error: { code: 'ORCHESTRATION_LOCAL_ERROR', message: msg } }) }],
+      };
+    }
+  }
+
   public handleListTools(): Promise<{ tools: Tool[] }> {
     return this.serial(async () => {
       try {
@@ -381,7 +545,8 @@ export class PreflightStdioBridge {
       } catch (error) {
         this.log(String(error));
       }
-      return { tools: this.cachedTools };
+      const localTools = this.isLocalOrchestrationEnabled() ? LOCAL_ORCHESTRATION_TOOLS : [];
+      return { tools: [...this.cachedTools, ...localTools] };
     });
   }
 
@@ -397,6 +562,9 @@ export class PreflightStdioBridge {
 
   private async forward(name: string, rawArgs: Record<string, unknown>): Promise<UpstreamResult> {
     this.lifecycle.touch();
+    if (LOCAL_ORCHESTRATION_TOOL_NAMES.has(name)) {
+      return this.handleLocalOrchestrationTool(name, rawArgs);
+    }
     const requestId = typeof rawArgs.request_id === 'string' ? rawArgs.request_id : randomUUID();
     const isSafe = SAFE_OUTBOX_TOOLS.has(name);
     // Persist the chosen model with the original operation, including offline writes.

@@ -1,0 +1,229 @@
+import { randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { readConnection } from '../client/connection.js';
+import { createDefaultOrchestrationConfig, loadOrchestrationConfig, ORCHESTRATION_CONFIG_RELATIVE_PATH, sanitizeConfigForWeb } from '../orchestration/config.js';
+import { applyLocalRunControl, getLocalRunStatus } from '../orchestration/controller.js';
+import { runOfflineDiagnostics } from '../orchestration/diagnostics.js';
+import { createAdaptersFromConfig, OrchestrationEngine } from '../orchestration/engine.js';
+import { loadRunJournal } from '../orchestration/journal.js';
+import { McpOrchestrationReporter } from '../orchestration/server-reporter.js';
+import type { WorkflowTemplateName } from '../orchestration/types.js';
+
+function parseFlags(args: string[]): { subcommand: string; flags: Record<string, string | boolean> } {
+  const subcommand = args[0] && !args[0].startsWith('--') ? args[0] : 'help';
+  const flags: Record<string, string | boolean> = {};
+  for (let i = subcommand === 'help' ? 0 : 1; i < args.length; i++) {
+    const arg = args[i]!;
+    if (!arg.startsWith('--')) continue;
+    const key = arg.slice(2);
+    const next = args[i + 1];
+    if (!next || next.startsWith('--')) flags[key] = true;
+    else {
+      flags[key] = next;
+      i++;
+    }
+  }
+  return { subcommand, flags };
+}
+
+function strFlag(flags: Record<string, string | boolean>, name: string, fallback = ''): string {
+  const v = flags[name];
+  return typeof v === 'string' ? v : fallback;
+}
+
+async function runOnlineProbe(cwd: string, configPath?: string) {
+  const offline = await runOfflineDiagnostics({ cwd, configPath });
+  const config = loadOrchestrationConfig(cwd, configPath);
+  const adapters = createAdaptersFromConfig(config);
+  try {
+    for (const p of offline.providers) {
+      if (!p.enabled || !p.installed) continue;
+      const adapter = adapters[p.provider_id];
+      if (!adapter) continue;
+      const avail = await adapter.checkAvailability();
+      p.online_probed = true;
+      p.authenticated = avail.authenticated;
+      p.discovered_models = avail.models ?? [];
+      p.status = avail.available ? 'ready' : 'unavailable';
+      if (!avail.available && avail.reason) p.remediation = avail.reason;
+      p.limitations = adapter.getCapabilities().limitations;
+    }
+    offline.mode = 'online';
+    return offline;
+  } finally {
+    await Promise.all(Object.values(adapters).map(a => a.dispose().catch(() => {})));
+  }
+}
+
+async function main() {
+  const { subcommand, flags } = parseFlags(process.argv.slice(2));
+  const cwd = resolve(strFlag(flags, 'cwd', process.cwd()));
+  const configPath = strFlag(flags, 'config') || undefined;
+
+  if (subcommand === 'help' || flags.help) {
+    console.log([
+      'Preflight Local Multi-Model Orchestration CLI',
+      '',
+      'Usage: npm run orch -- <command> [options]',
+      'Commands:',
+      '  init     [--cwd <repo>] [--enable]                      Create .preflight/orchestration.json from safe defaults',
+      '  doctor   [--cwd <repo>] [--online]                      Run offline diagnostics (or explicit --online capability probe)',
+      '  models   [--cwd <repo>]                                 Show sanitized configured providers, models, and role bindings',
+      '  list     [--cwd <repo>]                                 List local orchestration runs',
+      '  status   --run-id <uuid> [--cwd <repo>]                 Inspect run status, steps, and timeline events',
+      '  exec     --change-id <uuid> [--run-id <uuid>] [--template standard|quick_fix|audit_only|parallel_split] [--implementer <role>] [--allow-dirty]',
+      '  pause    --run-id <uuid> --control-version <n> [--reason <text>]',
+      '  cancel   --run-id <uuid> --control-version <n> [--reason <text>]',
+      '  correct  --run-id <uuid> --control-version <n> --objective <text> [--scope <a,b>]',
+      '  export   --run-id <uuid> [--cwd <repo>]                 Export sanitized JSON delivery summary',
+    ].join('\n'));
+    return;
+  }
+
+  if (subcommand === 'init') {
+    const target = resolve(cwd, ORCHESTRATION_CONFIG_RELATIVE_PATH);
+    if (existsSync(target) && !flags.force) {
+      console.error(`Config already exists at ${target}. Use --force to overwrite.`);
+      process.exit(1);
+    }
+    const cfg = createDefaultOrchestrationConfig();
+    if (flags.enable) cfg.enabled = true;
+    mkdirSync(resolve(cwd, '.preflight'), { recursive: true, mode: 0o700 });
+    writeFileSync(target, `${JSON.stringify(cfg, null, 2)}\n`, { mode: 0o600 });
+    console.log(JSON.stringify({ ok: true, path: target, enabled: cfg.enabled }, null, 2));
+    return;
+  }
+
+  if (subcommand === 'doctor') {
+    const report = flags.online
+      ? await runOnlineProbe(cwd, configPath)
+      : await runOfflineDiagnostics({ cwd, configPath });
+    console.log(JSON.stringify(report, null, 2));
+    if (!report.overall_ready_offline) process.exit(1);
+    return;
+  }
+
+  if (subcommand === 'models') {
+    const cfg = loadOrchestrationConfig(cwd, configPath);
+    console.log(JSON.stringify(sanitizeConfigForWeb(cfg), null, 2));
+    return;
+  }
+
+  if (subcommand === 'list') {
+    console.log(JSON.stringify(getLocalRunStatus(cwd), null, 2));
+    return;
+  }
+
+  if (subcommand === 'status') {
+    const runId = strFlag(flags, 'run-id');
+    if (!runId) throw new Error('--run-id is required');
+    console.log(JSON.stringify(getLocalRunStatus(cwd, runId), null, 2));
+    return;
+  }
+
+  if (subcommand === 'export') {
+    const runId = strFlag(flags, 'run-id');
+    if (!runId) throw new Error('--run-id is required');
+    const j = loadRunJournal(cwd, runId);
+    if (!j) throw new Error(`Run ${runId} not found`);
+    console.log(JSON.stringify({
+      run_id: j.run_id,
+      project_id: j.project_id,
+      change_id: j.change_id,
+      template: j.template,
+      state: j.state,
+      candidate_branch: j.candidate_branch,
+      candidate_sha: j.candidate_sha,
+      delivery_report: j.delivery_report,
+    }, null, 2));
+    return;
+  }
+
+  if (subcommand === 'pause' || subcommand === 'cancel' || subcommand === 'correct') {
+    const runId = strFlag(flags, 'run-id');
+    const cv = Number(strFlag(flags, 'control-version'));
+    if (!runId || !Number.isInteger(cv) || cv < 1) {
+      throw new Error('--run-id and positive integer --control-version are required');
+    }
+    const scopeStr = strFlag(flags, 'scope');
+    const result = applyLocalRunControl({
+      cwd,
+      run_id: runId,
+      action: subcommand,
+      expected_control_version: cv,
+      request_id: randomUUID(),
+      reason: strFlag(flags, 'reason') || undefined,
+      ...(subcommand === 'correct'
+        ? {
+          correction: {
+            objective: strFlag(flags, 'objective') || undefined,
+            allowed_write_paths: scopeStr ? scopeStr.split(',').map(s => s.trim()).filter(Boolean) : undefined,
+            replan: true,
+          },
+        }
+        : {}),
+    });
+    console.log(JSON.stringify(result, null, 2));
+    return;
+  }
+
+  if (subcommand === 'exec') {
+    const changeId = strFlag(flags, 'change-id');
+    if (!changeId) throw new Error('--change-id is required');
+    const runId = strFlag(flags, 'run-id') || randomUUID();
+    const config = loadOrchestrationConfig(cwd, configPath);
+    const conn = readConnection(cwd);
+    const token = process.env[conn.token_env_var]?.trim() ?? process.env.PREFLIGHT_AGENT_TOKEN?.trim() ?? '';
+    if (!token) throw new Error(`Missing token in ${conn.token_env_var} or PREFLIGHT_AGENT_TOKEN`);
+
+    const reporter = new McpOrchestrationReporter(conn, token);
+    const engine = new OrchestrationEngine(config, undefined, reporter);
+    try {
+      const result = await engine.run({
+        runId,
+        repoRoot: cwd,
+        template: (strFlag(flags, 'template') || config.default_template) as WorkflowTemplateName,
+        implementerRole: strFlag(flags, 'implementer') || undefined,
+        allowDirtyBase: Boolean(flags['allow-dirty']),
+        requirement: {
+          project_id: conn.project_id,
+          goal_id: randomUUID(),
+          change_id: changeId,
+          title: 'Loaded from Preflight server',
+          objective: 'Loaded from Preflight server',
+          acceptance: [{ index: 0, text: 'Verified by local tests and audit' }],
+          prohibited_changes: [],
+          allowed_write_paths: config.workspace.allowed_write_paths,
+          requirement_version: 1,
+          related_work_ids: [],
+          relevant_feedback: [],
+        },
+        identity: {
+          serverUrl: conn.server_url,
+          instanceId: conn.instance_id,
+          userId: conn.user_id,
+          membershipId: conn.membership_id,
+          credentialId: conn.credential_id,
+          repoBindingVersion: conn.repo_binding_version,
+          member: conn.member,
+          repo: conn.repo,
+        },
+      });
+      console.log(JSON.stringify(result.delivery, null, 2));
+    } finally {
+      await engine.dispose();
+    }
+    return;
+  }
+
+  throw new Error(`Unknown subcommand "${subcommand}". Run with --help for usage.`);
+}
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  main().catch(err => {
+    console.error(err instanceof Error ? err.message : String(err));
+    process.exit(1);
+  });
+}

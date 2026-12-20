@@ -1,0 +1,482 @@
+import { execFileSync } from 'node:child_process';
+import { createServer } from 'node:http';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { describe, expect, it } from 'vitest';
+import { AntigravityACPAdapter } from '../src/adapter/antigravity.js';
+import { CodexAppServerAdapter } from '../src/adapter/codex-orchestration.js';
+import { CompanyGPTAPIAdapter } from '../src/adapter/company-gpt.js';
+import { createDefaultOrchestrationConfig } from '../src/orchestration/config.js';
+import { OrchestrationEngine } from '../src/orchestration/engine.js';
+import { enqueueRunControlCommand } from '../src/orchestration/journal.js';
+import { detectParallelScopeOverlaps, integrateParallelBranches } from '../src/orchestration/parallel.js';
+import type {
+  AdapterAvailability,
+  AdapterCapabilities,
+  AdapterInstallStatus,
+  AdapterSessionHandle,
+  AgentAdapter,
+  CreateSessionOptions,
+  DiscoveredModel,
+  RequirementSnapshot,
+  RunTaskInput,
+  RunTaskResult,
+} from '../src/orchestration/types.js';
+import { createRunWorktree, inspectRepoBaseline } from '../src/orchestration/workspace.js';
+
+const MOCK_ACP = resolve('tests/helpers/mock-acp-server.mjs');
+const MOCK_CODEX = resolve('tests/helpers/mock-codex-server.mjs');
+
+function makeTempRepo(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'preflight-orch-eng-'));
+  execFileSync('git', ['init', '-b', 'main'], { cwd: dir });
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: dir });
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir });
+  mkdirSync(join(dir, 'src'), { recursive: true });
+  mkdirSync(join(dir, 'public'), { recursive: true });
+  writeFileSync(join(dir, 'src', 'app.ts'), 'export const fixed = false;\n', 'utf8');
+  writeFileSync(join(dir, 'public', 'ui.js'), 'export const uiReady = false;\n', 'utf8');
+  execFileSync('git', ['add', '.'], { cwd: dir });
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: dir });
+  return dir;
+}
+
+function makeRequirement(projectId = randomUUID(), goalId = randomUUID(), changeId = randomUUID()): RequirementSnapshot {
+  return {
+    project_id: projectId,
+    goal_id: goalId,
+    change_id: changeId,
+    title: 'Fix login timeout',
+    objective: 'Fix timeout while keeping existing API compatible',
+    acceptance: [{ index: 0, text: 'src/app.ts exports fixed = true and tests pass' }],
+    prohibited_changes: ['Do not break existing API'],
+    allowed_write_paths: ['src', 'public'],
+    requirement_version: 1,
+    related_work_ids: [],
+    relevant_feedback: [],
+  };
+}
+
+class ScriptedAdapter implements AgentAdapter {
+  public readonly kind: 'antigravity_acp' | 'codex_app_server';
+  public calls = 0;
+  private sessions = new Map<string, CreateSessionOptions>();
+
+  constructor(
+    public readonly providerId: string,
+    kind: 'antigravity_acp' | 'codex_app_server',
+    private readonly handler: (opts: CreateSessionOptions, input: RunTaskInput, callIndex: number) => Promise<RunTaskResult> | RunTaskResult,
+  ) {
+    this.kind = kind;
+  }
+
+  async detectInstalled(): Promise<AdapterInstallStatus> { return { installed: true }; }
+  async checkAvailability(): Promise<AdapterAvailability> { return { available: true, authenticated: true }; }
+  async listModels(): Promise<DiscoveredModel[]> { return []; }
+  getCapabilities(): AdapterCapabilities {
+    return {
+      provider_id: this.providerId, kind: this.kind, protocol: 'scripted',
+      supports_model_discovery: true, supports_model_selection: true, supports_reasoning_effort: false,
+      supports_read_only_enforcement: true, supports_permission_callbacks: true, supports_interrupt: true,
+      supports_session_resume: false, supports_usage_reporting: true, supports_workspace_write: true, limitations: [],
+    };
+  }
+  async createSession(options: CreateSessionOptions): Promise<AdapterSessionHandle> {
+    const id = `s-${randomUUID()}`;
+    this.sessions.set(id, options);
+    return {
+      session_id: id, provider_id: this.providerId, kind: this.kind, role: options.role,
+      access_mode: options.access_mode, cwd: options.cwd, requested_model: options.requested_model,
+      actual_model: options.requested_model, model_verified: true, resumable: false, created_at: new Date().toISOString(),
+    };
+  }
+  async selectModel(session: AdapterSessionHandle, modelId: string): Promise<AdapterSessionHandle> {
+    return { ...session, requested_model: modelId, actual_model: modelId, model_verified: true };
+  }
+  async runTask(session: AdapterSessionHandle, input: RunTaskInput): Promise<RunTaskResult> {
+    const opts = this.sessions.get(session.session_id)!;
+    this.calls++;
+    return this.handler(opts, input, this.calls);
+  }
+  async interrupt(): Promise<void> {}
+  async resumeSession(session: AdapterSessionHandle): Promise<AdapterSessionHandle> { return session; }
+  async closeSession(session: AdapterSessionHandle): Promise<void> { this.sessions.delete(session.session_id); }
+  async dispose(): Promise<void> { this.sessions.clear(); }
+}
+
+function makeTestConfig() {
+  const cfg = createDefaultOrchestrationConfig();
+  cfg.enabled = true;
+  cfg.test_commands = [
+    {
+      id: 'unit',
+      label: 'Check fixed flag',
+      command: process.execPath,
+      args: ['-e', 'const fs=require("fs"); if(!fs.readFileSync("src/app.ts","utf8").includes("fixed = true")) process.exit(1); console.log("OK");'],
+      timeout_seconds: 15,
+      env_allowlist: [],
+    },
+  ];
+  cfg.default_test_command_ids = ['unit'];
+  return cfg;
+}
+
+describe('OrchestrationEngine serial, audit/repair, SHA invalidation, parallel, and Company API', () => {
+  it('T02: executes full serial workflow via real mock ACP + Codex subprocesses in isolated worktree', async () => {
+    const repo = makeTempRepo();
+    try {
+      const cfg = makeTestConfig();
+      const acp = new AntigravityACPAdapter({
+        binary: process.execPath,
+        args: [MOCK_ACP],
+        env: {
+          MOCK_ACP_EDIT_FILE: 'src/app.ts',
+          MOCK_ACP_EDIT_CONTENT: 'export const fixed = true;\n',
+        },
+      });
+      const codex = new CodexAppServerAdapter({
+        binary: process.execPath,
+        args: [MOCK_CODEX],
+        env: { MOCK_CODEX_SCENARIO: 'audit_pass' },
+      });
+      const engine = new OrchestrationEngine(cfg, { antigravity: acp, codex });
+      try {
+        const { journal, delivery } = await engine.run({ repoRoot: repo, requirement: makeRequirement() });
+        expect(journal.state).toBe('completed');
+        expect(delivery.tests_passed).toBe(true);
+        expect(delivery.audit_verdict).toBe('pass');
+        expect(delivery.repair_rounds).toBe(0);
+        expect(delivery.changed_files).toContain('src/app.ts');
+        expect(journal.steps.map(s => `${s.phase}:${s.actual_model}`)).toEqual([
+          'planning:Gemini Neon',
+          'plan_review:gpt-5',
+          'implementing:Gemini Hydrogen',
+          'testing:local-test-runner',
+          'code_review:gpt-5',
+        ]);
+        // Main repo untouched!
+        expect(readFileSync(join(repo, 'src', 'app.ts'), 'utf8')).toBe('export const fixed = false;\n');
+      } finally {
+        await engine.dispose();
+      }
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it('T03 & T04: handles audit rejection -> repair -> re-test -> re-audit pass, and catches invalid JSON format repair', async () => {
+    const repo = makeTempRepo();
+    try {
+      const cfg = makeTestConfig();
+      let implRuns = 0;
+      let auditRuns = 0;
+      let planCalls = 0;
+
+      const agy = new ScriptedAdapter('antigravity', 'antigravity_acp', (opts) => {
+        if (opts.role === 'planner') {
+          planCalls++;
+          // First call returns invalid JSON to verify single format-repair retry!
+          if (planCalls === 1) {
+            return { status: 'completed', final_text: 'not valid json', actual_model: opts.requested_model, model_verified: true, usage: null, duration_ms: 5, events_count: 1 };
+          }
+          return {
+            status: 'completed',
+            final_text: JSON.stringify({
+              summary: 'Plan', steps: [{ id: 's1', title: 'Fix', description: 'Edit app.ts', expected_files: ['src/app.ts'], depends_on: [] }],
+              expected_files: ['src/app.ts'], risks: [], verification_plan: [{ criterion_index: 0, method: 'unit' }], referenced_feedback_ids: [], open_questions: [],
+            }),
+            actual_model: opts.requested_model, model_verified: true, usage: null, duration_ms: 5, events_count: 1,
+          };
+        }
+        implRuns++;
+        if (implRuns === 1) {
+          writeFileSync(join(opts.cwd, 'src', 'app.ts'), 'export const fixed = true; // missing null guard\n', 'utf8');
+        } else {
+          writeFileSync(join(opts.cwd, 'src', 'app.ts'), 'export const fixed = true; export const guarded = true;\n', 'utf8');
+        }
+        return {
+          status: 'completed',
+          final_text: JSON.stringify({
+            summary: implRuns === 1 ? 'Initial fix' : 'Fixed audit null guard',
+            changed_files_claimed: ['src/app.ts'], unresolved_items: [], used_feedback: [], recommended_test_ids: ['unit'],
+            addressed_issue_ids: implRuns === 2 ? ['audit-npe-1'] : [],
+          }),
+          actual_model: opts.requested_model, model_verified: true, usage: null, duration_ms: 5, events_count: 1,
+        };
+      });
+
+      const codex = new ScriptedAdapter('codex', 'codex_app_server', (opts, input) => {
+        if (opts.role === 'plan_reviewer') {
+          return {
+            status: 'completed',
+            final_text: JSON.stringify({ verdict: 'approve', summary: 'OK', issues: [], questions_for_user: [] }),
+            actual_model: opts.requested_model, model_verified: true, usage: null, duration_ms: 5, events_count: 1,
+          };
+        }
+        auditRuns++;
+        const sha = input.prompt.match(/CANDIDATE_SHA:\s*([0-9a-f]+)/i)?.[1] ?? '0000000';
+        if (auditRuns === 1) {
+          return {
+            status: 'completed',
+            final_text: JSON.stringify({
+              verdict: 'changes_requested', reviewed_sha: sha, summary: 'Null guard missing',
+              issues: [{ id: 'audit-npe-1', severity: 'blocking', file: 'src/app.ts', line: 1, summary: 'Missing guard', rationale: 'NPE', affected_criteria: [0], verification_method: 'check guarded export', evidence: 'missing guarded' }],
+              resolved_previous_issue_ids: [], questions_for_user: [],
+            }),
+            actual_model: opts.requested_model, model_verified: true, usage: null, duration_ms: 5, events_count: 1,
+          };
+        }
+        return {
+          status: 'completed',
+          final_text: JSON.stringify({
+            verdict: 'pass', reviewed_sha: sha, summary: 'Guard verified', issues: [], resolved_previous_issue_ids: ['audit-npe-1'], questions_for_user: [],
+          }),
+          actual_model: opts.requested_model, model_verified: true, usage: null, duration_ms: 5, events_count: 1,
+        };
+      });
+
+      const engine = new OrchestrationEngine(cfg, { antigravity: agy, codex });
+      const { journal, delivery } = await engine.run({ repoRoot: repo, requirement: makeRequirement() });
+      expect(journal.state).toBe('completed');
+      expect(delivery.repair_rounds).toBe(1);
+      expect(auditRuns).toBe(2);
+      expect(planCalls).toBe(2); // 1 invalid + 1 format repair
+      expect(journal.steps.some(s => s.phase === 'repairing')).toBe(true);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it('T05: invalidates old test & audit when worktree is modified post-audit and when user sends mid-run correction', async () => {
+    const repo = makeTempRepo();
+    try {
+      const cfg = makeTestConfig();
+      let mutatedOnce = false;
+      let correctedOnce = false;
+      let testRuns = 0;
+
+      const agy = new ScriptedAdapter('antigravity', 'antigravity_acp', (opts) => {
+        if (opts.role === 'planner') {
+          return {
+            status: 'completed',
+            final_text: JSON.stringify({
+              summary: 'Plan', steps: [{ id: 's1', title: 'Fix', description: 'Edit', expected_files: ['src/app.ts'], depends_on: [] }],
+              expected_files: ['src/app.ts'], risks: [], verification_plan: [{ criterion_index: 0, method: 'unit' }], referenced_feedback_ids: [], open_questions: [],
+            }),
+            actual_model: opts.requested_model, model_verified: true, usage: null, duration_ms: 5, events_count: 1,
+          };
+        }
+        writeFileSync(join(opts.cwd, 'src', 'app.ts'), `export const fixed = true; // v${Date.now()}\n`, 'utf8');
+        return {
+          status: 'completed',
+          final_text: JSON.stringify({ summary: 'Done', changed_files_claimed: ['src/app.ts'], unresolved_items: [], used_feedback: [], recommended_test_ids: ['unit'], addressed_issue_ids: [] }),
+          actual_model: opts.requested_model, model_verified: true, usage: null, duration_ms: 5, events_count: 1,
+        };
+      });
+      const codex = new ScriptedAdapter('codex', 'codex_app_server', (opts, input) => {
+        if (opts.role === 'plan_reviewer') {
+          return { status: 'completed', final_text: JSON.stringify({ verdict: 'approve', summary: 'OK', issues: [], questions_for_user: [] }), actual_model: opts.requested_model, model_verified: true, usage: null, duration_ms: 5, events_count: 1 };
+        }
+        const sha = input.prompt.match(/CANDIDATE_SHA:\s*([0-9a-f]+)/i)?.[1] ?? '0000000';
+        return { status: 'completed', final_text: JSON.stringify({ verdict: 'pass', reviewed_sha: sha, summary: 'Pass', issues: [], resolved_previous_issue_ids: [], questions_for_user: [] }), actual_model: opts.requested_model, model_verified: true, usage: null, duration_ms: 5, events_count: 1 };
+      });
+
+      const engine = new OrchestrationEngine(cfg, { antigravity: agy, codex });
+      const { journal } = await engine.run({
+        repoRoot: repo,
+        requirement: makeRequirement(),
+        template: 'quick_fix', // E3 quick_fix template
+        afterStepHook: (phase, j, wtPath) => {
+          if (phase === 'testing') testRuns++;
+          if (phase === 'planning' && !correctedOnce) {
+            correctedOnce = true;
+            enqueueRunControlCommand(repo, j.run_id, {
+              id: randomUUID(),
+              action: 'correct',
+              expected_control_version: j.control_version,
+              reason: 'Only modify src/',
+              correction: { allowed_write_paths: ['src'], replan: true },
+              created_at: new Date().toISOString(),
+              applied: false,
+            });
+          }
+          if (phase === 'code_review' && !mutatedOnce) {
+            mutatedOnce = true;
+            // Sneaky post-audit modification -> must invalidate stale evidence and re-run testing + audit!
+            writeFileSync(join(wtPath, 'src', 'app.ts'), 'export const fixed = true; // late edit\n', 'utf8');
+          }
+        },
+      });
+      expect(journal.state).toBe('completed');
+      expect(journal.requirement_version).toBe(2);
+      expect(testRuns).toBeGreaterThanOrEqual(2);
+      expect(journal.events.some(e => e.event_type === 'verification.invalidated')).toBe(true);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it('E1: detects overlapping parallel scopes, runs disjoint parallel subtasks, and preserves conflicting branches', async () => {
+    // 1. Overlap detection
+    const overlaps = detectParallelScopeOverlaps({
+      summary: 'Bad split',
+      subtasks: [
+        { subtask_id: 'a', role: 'implementer_backend', title: 'A', objective: 'A', allowed_write_paths: ['src'], interface_contracts: [], depends_on: [], criteria_indices: [0] },
+        { subtask_id: 'b', role: 'implementer_frontend', title: 'B', objective: 'B', allowed_write_paths: ['src/auth'], interface_contracts: [], depends_on: [], criteria_indices: [0] },
+      ],
+      integration_notes: '',
+    });
+    expect(overlaps.length).toBe(1);
+
+    // 2. Clean disjoint parallel execution (Hydrogen -> src, Helium -> public)
+    const repo = makeTempRepo();
+    try {
+      const cfg = makeTestConfig();
+      const agy = new ScriptedAdapter('antigravity', 'antigravity_acp', (opts, input) => {
+        if (input.prompt.includes('PARALLEL_SPLIT_ARTIFACT')) {
+          return {
+            status: 'completed',
+            final_text: JSON.stringify({
+              summary: 'Split backend and frontend',
+              subtasks: [
+                { subtask_id: 'be', role: 'implementer_backend', title: 'Backend fix', objective: 'Update src/app.ts', allowed_write_paths: ['src'], interface_contracts: ['export fixed=true'], depends_on: [], criteria_indices: [0] },
+                { subtask_id: 'fe', role: 'implementer_frontend', title: 'Frontend fix', objective: 'Update public/ui.js', allowed_write_paths: ['public'], interface_contracts: ['export uiReady=true'], depends_on: [], criteria_indices: [0] },
+              ],
+              integration_notes: 'Disjoint directories',
+            }),
+            actual_model: opts.requested_model, model_verified: true, usage: null, duration_ms: 5, events_count: 1,
+          };
+        }
+        if (opts.role === 'planner') {
+          return {
+            status: 'completed',
+            final_text: JSON.stringify({
+              summary: 'Parallel plan', steps: [{ id: 's1', title: 'Both', description: 'BE+FE', expected_files: ['src/app.ts', 'public/ui.js'], depends_on: [] }],
+              expected_files: ['src/app.ts', 'public/ui.js'], risks: [], verification_plan: [{ criterion_index: 0, method: 'unit' }], referenced_feedback_ids: [], open_questions: [],
+            }),
+            actual_model: opts.requested_model, model_verified: true, usage: null, duration_ms: 5, events_count: 1,
+          };
+        }
+        if (opts.role === 'implementer_backend') {
+          writeFileSync(join(opts.cwd, 'src', 'app.ts'), 'export const fixed = true;\n', 'utf8');
+        } else {
+          writeFileSync(join(opts.cwd, 'public', 'ui.js'), 'export const uiReady = true;\n', 'utf8');
+        }
+        return {
+          status: 'completed',
+          final_text: JSON.stringify({ summary: `Done ${opts.role}`, changed_files_claimed: [], unresolved_items: [], used_feedback: [], recommended_test_ids: ['unit'], addressed_issue_ids: [] }),
+          actual_model: opts.requested_model, model_verified: true, usage: null, duration_ms: 5, events_count: 1,
+        };
+      });
+      const codex = new ScriptedAdapter('codex', 'codex_app_server', (opts, input) => {
+        if (opts.role === 'plan_reviewer') {
+          return { status: 'completed', final_text: JSON.stringify({ verdict: 'approve', summary: 'OK', issues: [], questions_for_user: [] }), actual_model: opts.requested_model, model_verified: true, usage: null, duration_ms: 5, events_count: 1 };
+        }
+        const sha = input.prompt.match(/CANDIDATE_SHA:\s*([0-9a-f]+)/i)?.[1] ?? '0000000';
+        return { status: 'completed', final_text: JSON.stringify({ verdict: 'pass', reviewed_sha: sha, summary: 'Integrated audit pass', issues: [], resolved_previous_issue_ids: [], questions_for_user: [] }), actual_model: opts.requested_model, model_verified: true, usage: null, duration_ms: 5, events_count: 1 };
+      });
+
+      const engine = new OrchestrationEngine(cfg, { antigravity: agy, codex });
+      const { journal, delivery } = await engine.run({ repoRoot: repo, requirement: makeRequirement(), template: 'parallel_split' });
+      expect(journal.state).toBe('completed');
+      expect(delivery.changed_files).toEqual(['public/ui.js', 'src/app.ts']);
+      expect(journal.steps.some(s => s.subtask_id === 'be' && s.actual_model === 'Gemini Hydrogen')).toBe(true);
+      expect(journal.steps.some(s => s.subtask_id === 'fe' && s.actual_model === 'Gemini Helium')).toBe(true);
+
+      // 3. Merge conflict preservation test
+      const base = await inspectRepoBaseline(repo);
+      const wt1 = await createRunWorktree({ repoRoot: repo, worktreesDir: '.preflight/worktrees', branchPrefix: 'codex/run-', runId: randomUUID(), subtaskId: 'c1', baseSha: base.head_sha });
+      const wt2 = await createRunWorktree({ repoRoot: repo, worktreesDir: '.preflight/worktrees', branchPrefix: 'codex/run-', runId: randomUUID(), subtaskId: 'c2', baseSha: base.head_sha });
+      writeFileSync(join(wt1.worktree_path, 'src', 'app.ts'), 'export const fixed = "branch-1";\n', 'utf8');
+      execFileSync('git', ['commit', '-am', 'b1'], { cwd: wt1.worktree_path });
+      writeFileSync(join(wt2.worktree_path, 'src', 'app.ts'), 'export const fixed = "branch-2";\n', 'utf8');
+      execFileSync('git', ['commit', '-am', 'b2'], { cwd: wt2.worktree_path });
+      const mergeRes = await integrateParallelBranches({
+        repoRoot: repo, worktreesDir: '.preflight/worktrees', branchPrefix: 'codex/run-',
+        runId: randomUUID(), baseSha: base.head_sha,
+        subtaskBranches: [{ subtaskId: 'c1', branchName: wt1.branch_name }, { subtaskId: 'c2', branchName: wt2.branch_name }],
+      });
+      expect(mergeRes.ok).toBe(false);
+      if (!mergeRes.ok) {
+        expect(mergeRes.conflicting_files).toContain('src/app.ts');
+        expect(mergeRes.preserved_branches).toEqual([wt1.branch_name, wt2.branch_name]);
+      }
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it('T06 & E2: blocks recursive subagent runs and enforces CompanyGPTAPIAdapter allowlist + redaction', async () => {
+    // Anti-recursion check
+    process.env.PREFLIGHT_ORCHESTRATION_SUBAGENT = '1';
+    const engine = new OrchestrationEngine(makeTestConfig(), {});
+    try {
+      await expect(engine.run({ repoRoot: resolve('.'), requirement: makeRequirement() })).rejects.toMatchObject({ code: 'policy_blocked' });
+    } finally {
+      delete process.env.PREFLIGHT_ORCHESTRATION_SUBAGENT;
+    }
+
+    // Company GPT API mock server test
+    const allowedProject = randomUUID();
+    const personalProject = randomUUID();
+    let seenBody = '';
+    const srv = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', c => chunks.push(c));
+      req.on('end', () => {
+        seenBody = Buffer.concat(chunks).toString('utf8');
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+          model: 'gpt-5-company-review',
+          choices: [{ message: { content: '{"verdict":"pass"}' }, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 50, completion_tokens: 10, total_tokens: 60 },
+        }));
+      });
+    });
+    await new Promise<void>(r => srv.listen(0, '127.0.0.1', r));
+    const port = (srv.address() as { port: number }).port;
+    process.env.TEST_COMPANY_KEY = 'company-test-key';
+
+    try {
+      const disabledAdapter = new CompanyGPTAPIAdapter({
+        enabled: false, endpointUrl: `http://127.0.0.1:${port}/v1/chat/completions`, apiKeyEnv: 'TEST_COMPANY_KEY',
+        allowedProjectIds: [allowedProject], allowedModels: ['gpt-5-company-review'], allowedDataCategories: ['diff_summary'],
+      });
+      await expect(disabledAdapter.createSession({
+        role: 'auditor', cwd: resolve('.'), access_mode: 'read_only', requested_model: 'gpt-5-company-review', project_id: allowedProject,
+      })).rejects.toMatchObject({ code: 'policy_blocked' });
+
+      const adapter = new CompanyGPTAPIAdapter({
+        enabled: true, endpointUrl: `http://127.0.0.1:${port}/v1/chat/completions`, apiKeyEnv: 'TEST_COMPANY_KEY',
+        allowedProjectIds: [allowedProject], allowedModels: ['gpt-5-company-review'], allowedDataCategories: ['diff_summary'], maxRequestsPerRun: 1,
+      });
+      // Personal project blocked!
+      await expect(adapter.createSession({
+        role: 'auditor', cwd: resolve('.'), access_mode: 'read_only', requested_model: 'gpt-5-company-review', project_id: personalProject,
+      })).rejects.toMatchObject({ code: 'policy_blocked' });
+      // Write role blocked!
+      await expect(adapter.createSession({
+        role: 'implementer_backend', cwd: resolve('.'), access_mode: 'workspace_write', requested_model: 'gpt-5-company-review', project_id: allowedProject,
+      })).rejects.toMatchObject({ code: 'policy_blocked' });
+
+      const session = await adapter.createSession({
+        role: 'auditor', cwd: resolve('.'), access_mode: 'read_only', requested_model: 'gpt-5-company-review', project_id: allowedProject,
+      });
+      const res = await adapter.runTask(session, { prompt: 'Review diff with leaked token sk-1234567890abcdefghijklmnop', timeout_ms: 5000 });
+      expect(res.status).toBe('completed');
+      expect(res.usage?.billing_mode).toBe('api');
+      expect(res.usage?.total_tokens).toBe(60);
+      expect(res.usage?.cost_usd).toBeNull();
+      expect(seenBody).not.toContain('sk-1234567890abcdefghijklmnop');
+      expect(seenBody).toContain('[REDACTED TOKEN]');
+
+      // Per-run cap enforced
+      await expect(adapter.runTask(session, { prompt: 'Second request', timeout_ms: 5000 })).rejects.toMatchObject({ code: 'quota_exhausted' });
+    } finally {
+      delete process.env.TEST_COMPANY_KEY;
+      await new Promise<void>(r => srv.close(() => r()));
+    }
+  });
+});

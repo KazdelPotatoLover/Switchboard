@@ -14,5 +14,10 @@
   4. 确认开工后调用 `preflight_manage_claim` 认领执行责任并定期续租；按阶段调用 `preflight_report_progress` 更新状态、范围与带提交 SHA 的验证证据。仅在有依据时用 `collaboration_effect` 记录本阶段新增的用户额外操作次数和实际省去的重复调查或开发步骤，附脱敏证据。未知项留空，避免重复累计。
   5. 遇到重要踩坑、测试失败或用户明确否定方向时，调用 `preflight_record_feedback`（若不存在则降级用 `preflight_publish_findings` 并注明来源）写清适用条件与原因（用户未给原因时传 `null`），不要将单次意见当成全项目永久禁令。
   6. 普通工程实现分歧通过 `preflight_propose_decision` / `preflight_review_decision` 协商；若涉及改变用户明确需求边界，回到当前对话向用户澄清。
+- 多模型协同模式（仅用户明确要求“用协同模式 / 让多模型协同”且本地桥接启用时使用）：
+  1. 先调用 `preflight_begin_work` 登记目标与未认领工作（**不要**提前认领主租约），再调用本地工具 `preflight_run_start` 传入 `change_id` 与模板（默认 `standard`，可选 `quick_fix` / `audit_only` / `parallel_split`）。
+  2. 一旦委派给本地执行器，**立即停止在本对话直接修改代码**，避免与执行器重复写入；通过 `preflight_run_status` 查询阶段、实际模型、测试与审计进展，并在原对话汇报候选分支与结果。
+  3. 用户在原对话发出控制指令时映射为明确操作：「暂停/继续/取消」→ `preflight_run_control(pause|resume|cancel)`；「换 Hydrogen/Helium 实现」→ `preflight_run_control(switch_role_model)`；「只改前端 / 换个方向 / 补充约束」→ 先同步 `preflight_update_intent` 或 `preflight_record_feedback`，再调用 `preflight_run_control(correct)` 使旧方案/测试/审计失效并重算。
+  4. 被编排的子 Agent 严禁递归调用 `preflight_run_start` 或 `preflight_run_control`。直接 HTTP MCP 模式无本地桥接时，提示用户通过本机 `npm run orch` 启动或控制，不声称可远程操控本机进程。
 - 能力边界（直接 HTTP 模式）：Preflight MCP 不会自动监听聊天消息，上述登记、续租和反馈同步依赖本会话遵守规则；若服务不可达，不要阻塞正常编码，但向用户说明本次未完成共享查重与同步，恢复后补查。
 <!-- PREFLIGHT:MANAGED:END -->

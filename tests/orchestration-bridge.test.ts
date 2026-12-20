@@ -1,0 +1,115 @@
+import { randomUUID } from 'node:crypto';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, expect, it } from 'vitest';
+import { writeConnection } from '../src/client/connection.js';
+import { PreflightStdioBridge } from '../src/client/bridge.js';
+import { createDefaultOrchestrationConfig, ORCHESTRATION_CONFIG_RELATIVE_PATH } from '../src/orchestration/config.js';
+
+function makeBridgeWorkspace(enabled: boolean): string {
+  const dir = mkdtempSync(join(tmpdir(), 'preflight-bridge-orch-'));
+  mkdirSync(join(dir, '.preflight'), { recursive: true, mode: 0o700 });
+  writeConnection(dir, {
+    version: 1,
+    server_url: 'http://127.0.0.1:1/mcp', // offline / never called for local tools
+    project_id: randomUUID(),
+    repo: 'org/demo',
+    member: 'alice',
+    token_env_var: 'PREFLIGHT_AGENT_TOKEN',
+  });
+  const cfg = createDefaultOrchestrationConfig();
+  cfg.enabled = enabled;
+  writeFileSync(join(dir, ORCHESTRATION_CONFIG_RELATIVE_PATH), JSON.stringify(cfg, null, 2), 'utf8');
+  return dir;
+}
+
+describe('Bridge local orchestration tools (D1/D2/T06/T07/T10)', () => {
+  it('hides local orchestration tools when orchestration is disabled (T10 regression guard)', async () => {
+    const dir = makeBridgeWorkspace(false);
+    const bridge = new PreflightStdioBridge({ cwd: dir, token: 'test-tok', clientId: randomUUID(), log: () => {} });
+    try {
+      const listed = await bridge.handleListTools();
+      expect(listed.tools.some(t => t.name === 'preflight_run_start')).toBe(false);
+      expect(listed.tools.some(t => t.name === 'preflight_run_status')).toBe(false);
+      expect(listed.tools.some(t => t.name === 'preflight_run_control')).toBe(false);
+    } finally {
+      await bridge.shutdown();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('exposes local tools when enabled, handles start/dedup/status/control, and blocks subagent recursion', async () => {
+    const dir = makeBridgeWorkspace(true);
+    process.env.PREFLIGHT_ORCH_NO_SPAWN = '1';
+    const bridge = new PreflightStdioBridge({ cwd: dir, token: 'test-tok', clientId: randomUUID(), log: () => {} });
+    try {
+      const listed = await bridge.handleListTools();
+      expect(listed.tools.map(t => t.name)).toEqual(expect.arrayContaining([
+        'preflight_run_start',
+        'preflight_run_status',
+        'preflight_run_control',
+      ]));
+
+      const changeId = randomUUID();
+      const started = await bridge.handleCallTool('preflight_run_start', {
+        change_id: changeId,
+        template: 'standard',
+        request_id: randomUUID(),
+      });
+      expect(started.isError).toBeFalsy();
+      const data1 = (started.structuredContent as { data: { run_id: string; already_active: boolean } }).data;
+      expect(data1.already_active).toBe(false);
+
+      // Duplicate start for same change returns existing active run instead of launching a second writer (T07)
+      const dup = await bridge.handleCallTool('preflight_run_start', {
+        change_id: changeId,
+        template: 'standard',
+        request_id: randomUUID(),
+      });
+      const data2 = (dup.structuredContent as { data: { run_id: string; already_active: boolean } }).data;
+      expect(data2.run_id).toBe(data1.run_id);
+      expect(data2.already_active).toBe(true);
+
+      // Status inspection
+      const status = await bridge.handleCallTool('preflight_run_status', { run_id: data1.run_id });
+      expect(status.isError).toBeFalsy();
+      expect((status.structuredContent as { data: { state: string } }).data.state).toBe('queued');
+
+      // Switch implementer role model ("换 Helium 实现")
+      const sw = await bridge.handleCallTool('preflight_run_control', {
+        run_id: data1.run_id,
+        action: 'switch_role_model',
+        expected_control_version: 1,
+        request_id: randomUUID(),
+        role_override: { role: 'implementer_backend', model_profile: 'helium' },
+      });
+      expect(sw.isError).toBeFalsy();
+      expect((sw.structuredContent as { data: { control_version: number } }).data.control_version).toBe(2);
+
+      // Cancel run
+      const cancelled = await bridge.handleCallTool('preflight_run_control', {
+        run_id: data1.run_id,
+        action: 'cancel',
+        expected_control_version: 2,
+        request_id: randomUUID(),
+        reason: 'User cancelled from chat',
+      });
+      expect(cancelled.isError).toBeFalsy();
+      expect((cancelled.structuredContent as { data: { state: string } }).data.state).toBe('cancelled');
+
+      // Subagent anti-recursion guard (T06)
+      process.env.PREFLIGHT_ORCHESTRATION_SUBAGENT = '1';
+      const blockedList = await bridge.handleListTools();
+      expect(blockedList.tools.some(t => t.name === 'preflight_run_start')).toBe(false);
+      const blockedCall = await bridge.handleCallTool('preflight_run_start', { change_id: randomUUID(), request_id: randomUUID() });
+      expect(blockedCall.isError).toBe(true);
+      expect(blockedCall.content[0]?.text).toContain('POLICY_BLOCKED');
+    } finally {
+      delete process.env.PREFLIGHT_ORCHESTRATION_SUBAGENT;
+      delete process.env.PREFLIGHT_ORCH_NO_SPAWN;
+      await bridge.shutdown();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
