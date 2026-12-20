@@ -26,8 +26,8 @@
 | --- | --- |
 | `standard` | 标准串行：规划 → 方案审查 → 实现 → 本地测试 → 独立只读审计（默认） |
 | `quick_fix` | 快速修复：跳过方案审查，直接规划 → 实现 → 本地测试 → 只读审计 |
-| `audit_only` | 仅只读审计：不改代码，仅对当前版本执行预设测试与独立只读审计 |
-| `parallel_split` | 多模型并行：规划拆分为目录互斥的子任务 → 独立 Worktree 并行实现（如 Hydrogen 后端 + Helium 前端）→ 集成到候选分支 → 全量测试与统一审计（冲突时中止合并并保留双方分支交由用户决定） |
+| `audit_only` | 仅只读审计：不改代码，仅对当前版本执行预设测试与独立只读审计；**绝不会把未完成的工作项越权标为 `completed`**，完成后停在 `waiting_input` 展示审计结论 |
+| `parallel_split` | 多模型并行（*已通过模拟模型与真实 Git 多工作树自动化验证，尚未执行真实官方模型并行试跑*）：规划拆分为目录互斥且带依赖顺序的子任务 → 按波次在独立 Worktree 并行实现并逐波集成（后续波次基于前置已集成提交运行）→ 全量测试与统一审计（冲突时中止合并并保留双方分支交由用户决定） |
 
 ---
 
@@ -96,6 +96,10 @@ npm run orch -- models --cwd "$TARGET"
 
 配置模板见 [templates/orchestration/config.example.json](../templates/orchestration/config.example.json)。你可以自由替换 `models` 与 `roles` 映射（例如把 `implementer_backend` 改为其他模型或调整 `budgets`、`test_commands`、`workspace.allowed_write_paths`），无需修改任何业务逻辑代码。
 
+> **逐项验收映射与无提交模式说明**：
+> - 在 `test_commands` 中可为每条批准命令配置 `covers_criteria`（例如 `[0, 1]`）或 `covers_all_criteria: true`；当某条验收条件缺少批准命令映射时，执行器会明确指出缺失的验收索引并暂停在 `waiting_input`，绝不复用无关命令假报完成。
+> - 当 `workspace.allow_checkpoint_commits` 设为 `false` 时，执行器**不会创建任何本地检查点提交**；在测试与只读审计通过且工作树指纹（`worktree_fingerprint`）一致后，保留独立工作树并在 `waiting_input` 交付待确认补丁供你手工审阅与提交。
+
 ---
 
 ## 5. 日常对话与 CLI 使用方式
@@ -123,14 +127,19 @@ npm run orch -- list --cwd "$TARGET"
 # 查看单次运行步骤与事件时间线
 npm run orch -- status --cwd "$TARGET" --run-id <run-uuid>
 
-# 暂停 / 取消 / 中途纠正（需传入当前 control_version 防并发覆盖）
+# 暂停 / 恢复 / 取消 / 中途纠正（需传入当前 control_version 防并发覆盖）
 npm run orch -- pause --cwd "$TARGET" --run-id <run-uuid> --control-version 1 --reason "需要调整接口"
+npm run orch -- resume --cwd "$TARGET" --run-id <run-uuid>
 npm run orch -- correct --cwd "$TARGET" --run-id <run-uuid> --control-version 2 --objective "仅改前端表单校验" --scope "public"
 npm run orch -- cancel --cwd "$TARGET" --run-id <run-uuid> --control-version 3 --reason "改用其他方案"
 
 # 导出脱敏交付报告
 npm run orch -- export --cwd "$TARGET" --run-id <run-uuid>
 ```
+
+> **断点恢复与状态一致性**：
+> - 执行器在后台持续维护会话心跳与租约续期；若因网络中断或会话过期无法向服务端确认完成，本机日志会停留在 `finalizing` 或 `recovery_required`，绝不会提前伪造 `completed`。
+> - 进程退出后可通过 `npm run orch -- resume` 或对话中的 `preflight_run_control(resume)` 拉起独立恢复进程：若服务端已提交完成则零重复模型调用直接对账；否则自动递增 `run_epoch`、重新认领租约并保留已消耗预算与历史步骤继续推进。
 
 ---
 
