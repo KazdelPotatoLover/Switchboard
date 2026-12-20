@@ -12,7 +12,7 @@ import { migrate } from '../src/db/migrate.js';
 import { CollaborationService } from '../src/domain/service.js';
 
 if (!process.env.DATABASE_URL) throw new Error('DATABASE_URL is required');
-const testSchema = `preflight_acct_b_${randomUUID().replaceAll('-', '')}`;
+const testSchema = `switchboard_acct_b_${randomUUID().replaceAll('-', '')}`;
 const admin = postgres(process.env.DATABASE_URL, { max: 1, onnotice: () => {} });
 await admin.unsafe(`CREATE SCHEMA "${testSchema}"`);
 const connection = connectDatabase(process.env.DATABASE_URL, testSchema);
@@ -258,21 +258,21 @@ try {
     requestInit: { headers: { Authorization: `Bearer ${bobToken}` } },
   }));
   const listedTools = (await bobMcp.listTools()).tools.map(t => t.name);
-  assert.ok(listedTools.includes('preflight_begin_work'));
-  assert.ok(!listedTools.includes('preflight_manage_project'), 'Agent must not see preflight_manage_project in accounts mode');
-  assert.ok(!listedTools.includes('preflight_manage_goal'), 'Non-planning agent must not see preflight_manage_goal');
+  assert.ok(listedTools.includes('switchboard_begin_work'));
+  assert.ok(!listedTools.includes('switchboard_manage_project'), 'Agent must not see switchboard_manage_project in accounts mode');
+  assert.ok(!listedTools.includes('switchboard_manage_goal'), 'Non-planning agent must not see switchboard_manage_goal');
 
   // Discovery returns ONLY S (not P or Q!)
-  const disc = await bobMcp.callTool({ name: 'preflight_get_project', arguments: {} });
+  const disc = await bobMcp.callTool({ name: 'switchboard_get_project', arguments: {} });
   assert.ok(!disc.isError);
   const discData = (disc.structuredContent as { data: { projects: { id: string }[] } }).data;
   assert.deepEqual(discData.projects.map(p => p.id), [projectS.id]);
 
   // Forged project_id (P or Q) is rejected!
-  const forgedGet = await bobMcp.callTool({ name: 'preflight_get_project', arguments: { project_id: projectP.id } });
+  const forgedGet = await bobMcp.callTool({ name: 'switchboard_get_project', arguments: { project_id: projectP.id } });
   assert.equal(forgedGet.isError, true);
   const forgedBegin = await bobMcp.callTool({
-    name: 'preflight_begin_work',
+    name: 'switchboard_begin_work',
     arguments: {
       request_id: randomUUID(), project_id: projectP.id, conversation_key: randomUUID(), intent_key: randomUUID(),
       title: 'Intrusion', objective: 'Try to write into P', acceptance: ['Denied'],
@@ -282,7 +282,7 @@ try {
 
   // Bob registers work in S with model_name
   const beginRes = await bobMcp.callTool({
-    name: 'preflight_begin_work',
+    name: 'switchboard_begin_work',
     arguments: {
       request_id: randomUUID(), project_id: projectS.id, conversation_key: randomUUID(), intent_key: randomUUID(),
       title: 'Fix login timeout in S', objective: 'Reduce login latency', acceptance: ['Tests pass'],

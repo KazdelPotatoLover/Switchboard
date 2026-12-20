@@ -14,13 +14,13 @@ jobs:
       postgres:
         image: postgres:16-alpine
         env:
-          POSTGRES_USER: preflight
-          POSTGRES_PASSWORD: preflight_ci_password
-          POSTGRES_DB: preflight
+          POSTGRES_USER: switchboard
+          POSTGRES_PASSWORD: switchboard_ci_password
+          POSTGRES_DB: switchboard
         ports:
           - 55432:5432
         options: >-
-          --health-cmd="pg_isready -U preflight -d preflight"
+          --health-cmd="pg_isready -U switchboard -d switchboard"
           --health-interval=5s
           --health-timeout=5s
           --health-retries=10
@@ -43,10 +43,10 @@ jobs:
       - name: Create isolated CI .env (no model credentials)
         run: |
           cat <<'EOF' > .env
-          DATABASE_URL=postgres://preflight:preflight_ci_password@127.0.0.1:55432/preflight
-          PREFLIGHT_HOST=127.0.0.1
-          PREFLIGHT_PORT=3000
-          PREFLIGHT_ALLOWED_HOSTS=localhost,127.0.0.1
+          DATABASE_URL=postgres://switchboard:switchboard_ci_password@127.0.0.1:55432/switchboard
+          SWITCHBOARD_HOST=127.0.0.1
+          SWITCHBOARD_PORT=3000
+          SWITCHBOARD_ALLOWED_HOSTS=localhost,127.0.0.1
           EOF
 
       - name: Run full non-model verification suite

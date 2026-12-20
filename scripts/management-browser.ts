@@ -37,7 +37,7 @@ type BeginRes = { goal: { id: string; version: number }; change: Change; session
 
 try {
   await migrate(process.env.DATABASE_URL, schema);
-  browser = await chromium.launch({ headless: true, executablePath: process.env.PREFLIGHT_CHROMIUM_PATH });
+  browser = await chromium.launch({ headless: true, executablePath: process.env.SWITCHBOARD_CHROMIUM_PATH });
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   // Reproduce LAN HTTP: getRandomValues exists, randomUUID is unavailable.
   await page.addInitScript(() => Object.defineProperty(crypto, 'randomUUID', { value: undefined, configurable: true }));
@@ -74,7 +74,7 @@ try {
   await page.locator('#edit-project').click();
   assert.equal(await page.locator('#manage-form input[name=title]').inputValue(), unsafeTitle);
   assert.equal(await page.locator('#manage-dialog img').count(), 0);
-  await service.execute(human, 'preflight_manage_project', {
+  await service.execute(human, 'switchboard_manage_project', {
     request_id: randomUUID(), operation: 'update', project_id: p.id, expected_version: p.version, description: 'Concurrent edit',
   });
   await page.locator('#manage-form input[name=title]').fill('Typed stale project name');
@@ -85,52 +85,52 @@ try {
   await page.locator('#close-manage').click();
 
   // Three Agents collaborating via conversation entry!
-  const agyWork = await service.execute(alice, 'preflight_begin_work', {
+  const agyWork = await service.execute(alice, 'switchboard_begin_work', {
     request_id: randomUUID(), project_id: p.id, conversation_key: randomUUID(), intent_key: randomUUID(),
     model_name: 'Gemini 2.5 Pro', title: '重构登录连接池与超时', objective: '避免高并发登录超时', acceptance: ['压测 < 2s'],
     likely_scope: ['src/auth/login.ts', 'src/db/pool.ts'],
   }) as BeginRes;
-  const codexWork = await service.execute(bob, 'preflight_begin_work', {
+  const codexWork = await service.execute(bob, 'switchboard_begin_work', {
     request_id: randomUUID(), project_id: p.id, conversation_key: randomUUID(), intent_key: randomUUID(),
     model_name: 'GPT-5', title: '接入 SSO 刷新与埋点', objective: '记录登录延迟并支持无感续期', acceptance: ['埋点上报准确'],
     likely_scope: ['src/auth/login.ts', 'src/metrics.ts'],
   }) as BeginRes;
-  const dshWork = await service.execute(carol, 'preflight_begin_work', {
+  const dshWork = await service.execute(carol, 'switchboard_begin_work', {
     request_id: randomUUID(), project_id: p.id, conversation_key: randomUUID(), intent_key: randomUUID(),
     model_name: 'Claude Sonnet 4', title: '补充登录回归测试夹具', objective: '覆盖超时与续期场景', acceptance: ['单测全绿'],
     likely_scope: ['tests/auth.test.ts'],
   }) as BeginRes;
 
-  const agyClaim = await service.execute(alice, 'preflight_manage_claim', {
+  const agyClaim = await service.execute(alice, 'switchboard_manage_claim', {
     request_id: randomUUID(), operation: 'claim', change_id: agyWork.change.id, expected_version: agyWork.change.version, session_id: agyWork.session_id,
   }) as { change: Change; session_id: string; claim: typeof claims.$inferSelect };
-  await service.execute(alice, 'preflight_report_progress', {
+  await service.execute(alice, 'switchboard_report_progress', {
     request_id: randomUUID(), change_id: agyClaim.change.id, session_id: agyClaim.session_id,
     lease_id: agyClaim.claim.id, lease_epoch: agyClaim.claim.epoch,
     expected_version: agyClaim.change.version, status: 'implementing', summary: '已定位连接泄漏点并重构 pool 释放逻辑',
   });
 
   // Relations: dsh depends_on antigravity; antigravity <-> codex confirmed collaboration.
-  await service.execute(carol, 'preflight_record_relation', {
+  await service.execute(carol, 'switchboard_record_relation', {
     request_id: randomUUID(), change_id: dshWork.change.id, session_id: dshWork.session_id,
     other_change_id: agyWork.change.id, relation: 'depends_on', rationale: '等连接池接口稳定后补测试',
   });
-  await service.execute(alice, 'preflight_record_relation', {
+  await service.execute(alice, 'switchboard_record_relation', {
     request_id: randomUUID(), change_id: agyWork.change.id, session_id: agyWork.session_id,
     other_change_id: codexWork.change.id, relation: 'collaborates', rationale: '我改连接池，Codex 负责埋点',
   });
-  await service.execute(bob, 'preflight_record_relation', {
+  await service.execute(bob, 'switchboard_record_relation', {
     request_id: randomUUID(), change_id: codexWork.change.id, session_id: codexWork.session_id,
     other_change_id: agyWork.change.id, relation: 'collaborates', rationale: '确认分工',
   });
 
   // Negative user feedback (pitfall node) discovered by antigravity & adopted by codex!
-  const { finding: rejection } = await service.execute(alice, 'preflight_record_feedback', {
+  const { finding: rejection } = await service.execute(alice, 'switchboard_record_feedback', {
     request_id: randomUUID(), change_id: agyWork.change.id, session_id: agyWork.session_id,
     content: '不要把 Session Token 存进 localStorage', reason: null,
     conditions: '浏览器端登录态持久化', basis: 'user_feedback', disposition: 'rejected',
   }) as { finding: { id: string } };
-  await service.execute(bob, 'preflight_record_feedback_use', {
+  await service.execute(bob, 'switchboard_record_feedback_use', {
     request_id: randomUUID(), change_id: codexWork.change.id, session_id: codexWork.session_id,
     finding_id: rejection.id, outcome: 'adopted', rationale: '已改为 HttpOnly Cookie',
   });
@@ -200,13 +200,13 @@ try {
     assert(Math.abs((topBox.x + topBox.width) - (drawerBox.x + drawerBox.width)) <= 1, `${btnId} drawer right edge misaligned`);
   }
   await page.locator('#drawer-close').click();
-  await mkdir('.preflight/screenshots', { recursive: true });
-  await page.screenshot({ path: '.preflight/screenshots/canvas-desktop.png' });
+  await mkdir('.switchboard/screenshots', { recursive: true });
+  await page.screenshot({ path: '.switchboard/screenshots/canvas-desktop.png' });
 
   await page.locator('#btn-findings').click();
-  await page.screenshot({ path: '.preflight/screenshots/canvas-findings-aligned.png' });
+  await page.screenshot({ path: '.switchboard/screenshots/canvas-findings-aligned.png' });
   await page.locator('#findings .finding-summary').click();
-  const { project: other } = await service.execute(human, 'preflight_manage_project', {
+  const { project: other } = await service.execute(human, 'switchboard_manage_project', {
     request_id: randomUUID(), operation: 'create', title: 'Other project',
   }) as { project: { id: string } };
   await page.locator('#refresh').click();
@@ -220,10 +220,10 @@ try {
   await page.locator('#findings .finding-summary').waitFor();
 
   await page.locator(`[data-node-id="work:${agyWork.change.id}"]`).dispatchEvent('click');
-  await page.screenshot({ path: '.preflight/screenshots/canvas-inspector.png' });
+  await page.screenshot({ path: '.switchboard/screenshots/canvas-inspector.png' });
 
   // Runtime reliability alerts light up alert dot and render inside Activity drawer.
-  const opened = await service.execute(alice, 'preflight_manage_session', {
+  const opened = await service.execute(alice, 'switchboard_manage_session', {
     request_id: randomUUID(), operation: 'open', project_id: p.id, instance_id: randomUUID(),
   }) as { session: { id: string }; runtime: { instance_id: string; epoch: number } };
   await connection.client`UPDATE session_runtimes SET expires_at=now()-interval '1 second' WHERE session_id=${opened.session.id}`;
@@ -237,7 +237,7 @@ try {
   await page.locator('#drawer-close').click();
   await page.setViewportSize({ width: 390, height: 844 });
   assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'Mobile canvas overflows horizontally');
-  await page.screenshot({ path: '.preflight/screenshots/canvas-mobile.png' });
+  await page.screenshot({ path: '.switchboard/screenshots/canvas-mobile.png' });
 
   assert.equal(await page.locator('#workspace img, #workspace script, #workspace svg').count(), 0);
   assert.deepEqual(errors, []);

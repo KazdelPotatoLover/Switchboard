@@ -9,6 +9,12 @@ import {
 } from '../orchestration/types.js';
 
 const STRIP_KEY_PATTERNS = [
+  /^SWITCHBOARD_AGENT_TOKEN$/i,
+  /^SWITCHBOARD_CLIENT_TOKENS_FILE$/i,
+  /^SWITCHBOARD_AUTH_FILE$/i,
+  /^SWITCHBOARD_ORCHESTRATION_SOCKET$/i,
+  /^SWITCHBOARD_CONTROL_/i,
+  // Legacy names from before the Preflight -> Switchboard rename.
   /^PREFLIGHT_AGENT_TOKEN$/i,
   /^PREFLIGHT_CLIENT_TOKENS_FILE$/i,
   /^PREFLIGHT_AUTH_FILE$/i,
@@ -23,18 +29,18 @@ const STRIP_KEY_PATTERNS = [
   /_PASSWORD$/i,
 ];
 
-const SENSITIVE_FILE_FRAGMENTS = ['.env', '.git', '.preflight', '.pem', '.key', 'id_rsa', 'id_ed25519'];
+const SENSITIVE_FILE_FRAGMENTS = ['.env', '.git', '.switchboard', '.preflight', '.pem', '.key', 'id_rsa', 'id_ed25519'];
 
 const FORBIDDEN_ORCHESTRATION_TOOLS = new Set([
-  'preflight_run_start',
-  'preflight_run_control',
-  'preflight_report_run',
+  'switchboard_run_start',
+  'switchboard_run_control',
+  'switchboard_report_run',
 ]);
 
 /**
  * Builds a sanitized environment for official agent subprocesses so subagents
- * never inherit Preflight tokens, company API keys, DB credentials, or control sockets,
- * and always receive PREFLIGHT_ORCHESTRATION_SUBAGENT=1 to block recursive orchestration.
+ * never inherit Switchboard tokens, company API keys, DB credentials, or control sockets,
+ * and always receive SWITCHBOARD_ORCHESTRATION_SUBAGENT=1 to block recursive orchestration.
  */
 export function buildSanitizedChildEnv(extraStripKeys: string[] = [], extraSet: Record<string, string> = {}): NodeJS.ProcessEnv {
   const stripSet = new Set(extraStripKeys.map(k => k.toUpperCase()));
@@ -45,7 +51,7 @@ export function buildSanitizedChildEnv(extraStripKeys: string[] = [], extraSet: 
     if (STRIP_KEY_PATTERNS.some(re => re.test(k))) continue;
     out[k] = v;
   }
-  out.PREFLIGHT_ORCHESTRATION_SUBAGENT = '1';
+  out.SWITCHBOARD_ORCHESTRATION_SUBAGENT = '1';
   for (const [k, v] of Object.entries(extraSet)) {
     out[k] = v;
   }
@@ -65,7 +71,7 @@ export function buildSanitizedTestEnv(envAllowlist: string[] = []): NodeJS.Proce
     if (STRIP_KEY_PATTERNS.some(re => re.test(k))) continue;
     out[k] = v;
   }
-  out.PREFLIGHT_ORCHESTRATION_SUBAGENT = '1';
+  out.SWITCHBOARD_ORCHESTRATION_SUBAGENT = '1';
   return out;
 }
 

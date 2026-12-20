@@ -21,7 +21,7 @@ export type OfflineCancelSyncResult = {
 };
 
 /**
- * Synchronizes an offline/non-running local cancellation to the Preflight server (R07).
+ * Synchronizes an offline/non-running local cancellation to the Switchboard server (R07).
  * - Preserves `cancelling` state if server cannot be reached (idempotent retry via stable request_id).
  * - Never overwrites an already-completed server run (reconciles local journal to `completed` instead).
  * - Releases the server active-run slot and any leftover lease in the same server transaction.
@@ -70,7 +70,7 @@ export async function syncOfflineRunCancellation(params: {
       } catch (err) {
         if (registeredOnServer) {
           // R18: NEVER falsely mark a server-registered run `cancelled` when connection.json is missing or corrupt!
-          const msg = `Cannot read .preflight/connection.json: ${err instanceof Error ? err.message : String(err)}`;
+          const msg = `Cannot read .switchboard/connection.json: ${err instanceof Error ? err.message : String(err)}`;
           journal.state = 'cancelling';
           journal.waiting_reason = `Cancellation pending server sync: ${msg}`;
           journal.pending_server_cancel = { ...pendingCancel, last_error: msg };
@@ -89,7 +89,7 @@ export async function syncOfflineRunCancellation(params: {
       }
       const token = params.token?.trim()
         || process.env[conn.token_env_var]?.trim()
-        || process.env.PREFLIGHT_AGENT_TOKEN?.trim()
+        || process.env.SWITCHBOARD_AGENT_TOKEN?.trim()
         || '';
       if (!token) {
         journal.state = 'cancelling';

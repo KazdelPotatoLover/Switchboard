@@ -19,7 +19,7 @@ describe('external model checkpoint replies', () => {
 
 describe('worktree commit permissions', () => {
   it('allows shared Git metadata on start/resume without making the parent workspace writable', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'preflight-permissions-'));
+    const root = await mkdtemp(join(tmpdir(), 'switchboard-permissions-'));
     const git = promisify(execFile);
     try {
       const repo = join(root, 'repo'), worktree = join(root, 'worktree');

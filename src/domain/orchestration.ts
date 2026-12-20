@@ -16,7 +16,7 @@ const REQUIRED_TEMPLATE_PHASES: Record<string, string[]> = {
   parallel_split: ['planning', 'plan_review', 'implementing', 'testing', 'code_review'],
 };
 
-type ReportRunInput = ReturnType<typeof schemas.preflight_report_run.parse>;
+type ReportRunInput = ReturnType<typeof schemas.switchboard_report_run.parse>;
 
 function stripLocalSensitiveFields(value: unknown): unknown {
   if (typeof value === 'string') {
@@ -677,7 +677,7 @@ export class OrchestrationDomain {
         throw new DomainError('AUDIT_REQUIRED', 'Latest code audit step must have status="completed", verdict="pass", matching versions, and exact candidate_sha', 409);
       }
 
-      // Unified domain completion validation for primary change (shared with preflight_report_progress)
+      // Unified domain completion validation for primary change (shared with switchboard_report_progress)
       const { verified, isolation } = await validateChangeCompletion({
         db: this.db,
         actor: this.actor,

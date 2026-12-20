@@ -143,8 +143,8 @@ export async function integrateParallelBranches(params: {
   for (const entry of params.subtaskBranches) {
     try {
       await execFileAsync('git', [
-        '-c', 'user.name=Preflight Local Executor',
-        '-c', 'user.email=preflight-local@localhost',
+        '-c', 'user.name=Switchboard Local Executor',
+        '-c', 'user.email=switchboard-local@localhost',
         'merge', '--no-ff', '-m', `chore(orch): integrate ${entry.subtaskId} (${entry.branchName})`, entry.branchName,
       ], { cwd: integratedWt.worktree_path, timeout: 15000 });
       mergedBranches.push(entry.branchName);

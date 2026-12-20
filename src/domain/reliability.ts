@@ -229,7 +229,7 @@ export class Reliability {
 
   async manage(raw: unknown) {
     if (this.actor.role !== 'agent') throw new DomainError('FORBIDDEN', 'Only agents open execution sessions', 403);
-    const d = schemas.preflight_manage_session.parse(raw);
+    const d = schemas.switchboard_manage_session.parse(raw);
     if (d.operation === 'open') {
       if (!d.project_id || !d.instance_id || d.session_id) {
         throw new DomainError('VALIDATION_ERROR', 'Open requires project_id and instance_id without session_id');
@@ -329,7 +329,7 @@ export class Reliability {
   }
 
   async updates(raw: unknown) {
-    const d = schemas.preflight_get_updates.parse(raw);
+    const d = schemas.switchboard_get_updates.parse(raw);
     await this.guard(d);
     const { runtime } = await this.owned(d.session_id);
     if (!runtime) throw new DomainError('RUNTIME_NOT_FOUND', 'Updates require a subscribed session', 404);
@@ -351,7 +351,7 @@ export class Reliability {
   }
 
   async ack(raw: unknown) {
-    const d = schemas.preflight_ack_updates.parse(raw);
+    const d = schemas.switchboard_ack_updates.parse(raw);
     await this.guard(d);
     const { runtime } = await this.owned(d.session_id);
     if (!runtime) throw new DomainError('RUNTIME_NOT_FOUND', 'Session is manually managed', 404);

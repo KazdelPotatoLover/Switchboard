@@ -7,6 +7,7 @@ import { buildSanitizedTestEnv, isPathWithinAllowedScopes, normalizeRepoRelative
 import type { TestCommandSpec } from './config.js';
 import { runProcessInGroup } from './process-tree.js';
 import type { TestReportArtifact } from './types.js';
+import { LEGACY_STATE_DIR_NAME, STATE_DIR_NAME } from '../legacy.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -58,7 +59,7 @@ export async function inspectRepoBaseline(cwd: string): Promise<RepoBaselineStat
     .map(l => l.trimEnd())
     .filter(Boolean)
     .map(l => l.slice(3).trim())
-    .filter(f => f !== '.preflight' && f !== '.preflight/' && !f.startsWith('.preflight/'));
+    .filter(f => ![STATE_DIR_NAME, LEGACY_STATE_DIR_NAME].some(d => f === d || f === `${d}/` || f.startsWith(`${d}/`)));
   return {
     repo_root: repoRoot,
     head_sha: headSha,
@@ -249,8 +250,8 @@ export async function createCheckpointCommit(
 
   await execFileAsync('git', ['add', '--', ...inspection.changed_files], { cwd: params.worktreePath, timeout: 10000 });
   await execFileAsync('git', [
-    '-c', 'user.name=Preflight Local Executor',
-    '-c', 'user.email=preflight-local@localhost',
+    '-c', 'user.name=Switchboard Local Executor',
+    '-c', 'user.email=switchboard-local@localhost',
     'commit', '-m', params.message,
   ], { cwd: params.worktreePath, timeout: 10000 });
   const newSha = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: params.worktreePath, timeout: 5000 })).stdout.trim();

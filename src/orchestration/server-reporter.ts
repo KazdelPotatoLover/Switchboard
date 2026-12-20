@@ -345,7 +345,7 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
 
   private async connect(): Promise<Client> {
     if (this.client) return this.client;
-    const c = new Client({ name: 'preflight-orchestrator', version: '0.1.0' });
+    const c = new Client({ name: 'switchboard-orchestrator', version: '0.1.0' });
     await c.connect(new StreamableHTTPClientTransport(new URL(this.connection.server_url), {
       requestInit: { headers: { Authorization: `Bearer ${this.token}` } },
     }));
@@ -362,7 +362,7 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
   private async callWithMeta<T>(name: string, args: Record<string, unknown>, requestId?: string): Promise<{ data: T; meta?: Record<string, unknown> }> {
     try {
       const c = await this.connect();
-      const isRead = ['preflight_get_project', 'preflight_get_context', 'preflight_search_findings', 'preflight_get_updates'].includes(name);
+      const isRead = ['switchboard_get_project', 'switchboard_get_context', 'switchboard_search_findings', 'switchboard_get_updates'].includes(name);
       const res = await c.callTool({
         name,
         arguments: {
@@ -398,7 +398,7 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
       (this.connection.project_id && meta.project_id !== this.connection.project_id) ||
       (this.connection.repo_binding_version && meta.repo_binding_version !== this.connection.repo_binding_version)
     ) {
-      throw new Error('IDENTITY_MISMATCH: Server instance, user, membership, credential, project, or repo binding no longer matches .preflight/connection.json');
+      throw new Error('IDENTITY_MISMATCH: Server instance, user, membership, credential, project, or repo binding no longer matches .switchboard/connection.json');
     }
   }
 
@@ -417,7 +417,7 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
           feedback?: { reason: string | null; conditions: string; basis: string } | null;
         }[];
       };
-    }>('preflight_get_context', {
+    }>('switchboard_get_context', {
       change_id: changeId,
       session_id: sessionId,
     });
@@ -440,11 +440,11 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
     const opened = await this.call<{
       session: { id: string };
       runtime: { instance_id: string; epoch: number; version: number; expires_at: string };
-    }>('preflight_manage_session', {
+    }>('switchboard_manage_session', {
       operation: 'open',
       project_id: params.projectId,
       instance_id: randomUUID(),
-      agent_type: 'preflight-orchestrator',
+      agent_type: 'switchboard-orchestrator',
       ...(params.modelName ? { model_name: params.modelName } : {}),
     });
     const handle: ServerLeaseHandle = {
@@ -481,13 +481,13 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
         return await this.call<{
           change: { version: number; definition_version: number; goal_definition_version: number };
           claim: { id: string; epoch: number; expires_at: string };
-        }>('preflight_manage_claim', {
+        }>('switchboard_manage_claim', {
           operation: 'claim',
           change_id: params.changeId,
           expected_version: expectedVersion,
           session_id: params.lease.session_id,
           ...this.runtimeFence(params.lease),
-          agent_type: 'preflight-orchestrator',
+          agent_type: 'switchboard-orchestrator',
           ...(params.modelName ? { model_name: params.modelName } : {}),
         });
       } catch (err) {
@@ -547,7 +547,7 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
         run: { id: string; state: string; run_epoch: number };
         change: ServerRunInspection['change'];
         goal: ServerRunInspection['goal'];
-      }>('preflight_report_run', {
+      }>('switchboard_report_run', {
         operation: 'register',
         run_id: journal.run_id,
         change_id: journal.change_id,
@@ -605,7 +605,7 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
       } else {
         const gCtx = await this.call<{
           knowledge?: { findings?: { id: string; kind: string; content: string; conditions?: string | null; detail?: string | null; feedback?: { reason: string | null; conditions: string; basis: string } | null }[] };
-        }>('preflight_get_context', { goal_id: reg.data.goal.id });
+        }>('switchboard_get_context', { goal_id: reg.data.goal.id });
         relevantFeedback = (gCtx.knowledge?.findings ?? []).slice(0, 8).map(f => ({
           finding_id: f.id,
           kind: f.kind,
@@ -634,7 +634,7 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
       // Genuine startup failure -> recycle registered run slot (using our owning session_id) and close session
       const reason = err instanceof Error ? err.message : String(err);
       if (registeredOnServer) {
-        await this.call('preflight_report_run', {
+        await this.call('switchboard_report_run', {
           operation: 'update',
           run_id: journal.run_id,
           change_id: journal.change_id,
@@ -643,7 +643,7 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
           run_epoch: journal.run_epoch,
           control_version: journal.control_version,
           state: 'failed',
-          failure_reason: `Startup preflight failed: ${reason}`,
+          failure_reason: `Startup switchboard failed: ${reason}`,
         }).catch(() => {});
       }
       await this.closeSession(lease, 'error').catch(() => {});
@@ -652,7 +652,7 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
   }
 
   async inspectRun(params: { runId: string; changeId: string }): Promise<ServerRunInspection> {
-    const res = await this.callWithMeta<ServerRunInspection>('preflight_report_run', {
+    const res = await this.callWithMeta<ServerRunInspection>('switchboard_report_run', {
       operation: 'inspect',
       run_id: params.runId,
       change_id: params.changeId,
@@ -678,7 +678,7 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
 
     // If goal definition moved ahead of change.goal_definition_version while paused, sync work definition first before claiming!
     if (!isAuditOnly && !alreadyDone && inspection.change.lifecycle === 'managed' && inspection.change.goal_definition_version !== inspection.goal.definition_version) {
-      const synced = await this.call<{ change: { version: number; definition_version: number; goal_definition_version: number } }>('preflight_manage_work', {
+      const synced = await this.call<{ change: { version: number; definition_version: number; goal_definition_version: number } }>('switchboard_manage_work', {
         change_id: journal.change_id,
         expected_version: changeVersion,
         session_id: lease.session_id,
@@ -771,7 +771,7 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
     };
 
     try {
-      await this.call('preflight_report_run', payload, params.requestId);
+      await this.call('switchboard_report_run', payload, params.requestId);
       for (const ev of priorUnsynced) ev.synced = true;
       return { reconciledAlreadyApplied: false };
     } catch (err) {
@@ -801,7 +801,7 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
     subtaskSha?: string | null;
     integratedSha?: string | null;
   }): Promise<void> {
-    await this.call('preflight_report_run', {
+    await this.call('switchboard_report_run', {
       operation: 'update',
       run_id: params.journal.run_id,
       change_id: params.journal.change_id,
@@ -842,7 +842,7 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
       return { outcome: 'stale_epoch', serverInspection: inspection };
     }
     const targetEpoch = params.expectedRunEpoch ?? inspection.run.run_epoch;
-    await this.call('preflight_report_run', {
+    await this.call('switchboard_report_run', {
       operation: 'update',
       run_id: params.runId,
       change_id: params.changeId,
@@ -855,7 +855,7 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
   }
 
   async heartbeat(params: { lease: ServerLeaseHandle; state: 'running' | 'waiting' }): Promise<void> {
-    const res = await this.call<{ runtime: { version: number; expires_at: string } }>('preflight_manage_session', {
+    const res = await this.call<{ runtime: { version: number; expires_at: string } }>('switchboard_manage_session', {
       operation: 'heartbeat',
       session_id: params.lease.session_id,
       ...this.runtimeFence(params.lease),
@@ -867,7 +867,7 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
 
   async renewLease(params: { changeId: string; lease: ServerLeaseHandle }): Promise<void> {
     if (!params.lease.lease_id || !params.lease.lease_epoch) return;
-    const res = await this.call<{ claim: { expires_at: string } }>('preflight_manage_claim', {
+    const res = await this.call<{ claim: { expires_at: string } }>('switchboard_manage_claim', {
       operation: 'renew',
       change_id: params.changeId,
       session_id: params.lease.session_id,
@@ -878,7 +878,7 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
   }
 
   async heartbeatSubtask(handle: SubtaskLeaseHandle, state: 'running' | 'waiting' = 'running'): Promise<void> {
-    const res = await this.call<{ runtime: { version: number; expires_at: string } }>('preflight_manage_session', {
+    const res = await this.call<{ runtime: { version: number; expires_at: string } }>('switchboard_manage_session', {
       operation: 'heartbeat',
       session_id: handle.session_id,
       runtime_id: handle.runtime_id,
@@ -890,7 +890,7 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
   }
 
   async renewSubtaskLease(handle: SubtaskLeaseHandle): Promise<void> {
-    const res = await this.call<{ claim: { expires_at: string } }>('preflight_manage_claim', {
+    const res = await this.call<{ claim: { expires_at: string } }>('switchboard_manage_claim', {
       operation: 'renew',
       change_id: handle.change_id,
       session_id: handle.session_id,
@@ -904,7 +904,7 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
 
   async releaseLease(params: { changeId: string; lease: ServerLeaseHandle }): Promise<void> {
     if (!params.lease.lease_id || !params.lease.lease_epoch) return;
-    await this.call('preflight_manage_claim', {
+    await this.call('switchboard_manage_claim', {
       operation: 'release',
       change_id: params.changeId,
       session_id: params.lease.session_id,
@@ -921,13 +921,13 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
     const claimed = await this.call<{
       change: { version: number; definition_version: number; goal_definition_version: number };
       claim: { id: string; epoch: number; expires_at: string };
-    }>('preflight_manage_claim', {
+    }>('switchboard_manage_claim', {
       operation: 'claim',
       change_id: params.changeId,
       expected_version: insp.change.version,
       session_id: params.lease.session_id,
       ...this.runtimeFence(params.lease),
-      agent_type: 'preflight-orchestrator',
+      agent_type: 'switchboard-orchestrator',
     });
     params.lease.change_version = claimed.change.version;
     params.lease.lease_id = claimed.claim.id;
@@ -959,7 +959,7 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
       const batch = batches[b]!;
       const isFirst = b === 0;
       const isLast = b === batches.length - 1;
-      await this.call('preflight_report_run', {
+      await this.call('switchboard_report_run', {
         operation: 'update',
         run_id: journal.run_id,
         change_id: journal.change_id,
@@ -1010,7 +1010,7 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
     branch?: string;
     modelName?: string;
   }): Promise<number> {
-    const res = await this.call<{ change: { version: number } }>('preflight_report_progress', {
+    const res = await this.call<{ change: { version: number } }>('switchboard_report_progress', {
       change_id: params.changeId,
       session_id: params.lease.session_id,
       expected_version: params.lease.change_version,
@@ -1036,7 +1036,7 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
   }) {
     if (params.objective || params.acceptance?.length) {
       const prevGoalDefVer = params.lease.goal_definition_version;
-      const updated = await this.call<{ goal: ServerRunInspection['goal'] }>('preflight_update_intent', {
+      const updated = await this.call<{ goal: ServerRunInspection['goal'] }>('switchboard_update_intent', {
         goal_id: params.goalId,
         expected_version: params.lease.goal_version,
         ...(params.objective ? { objective: params.objective } : {}),
@@ -1047,7 +1047,7 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
 
       // R05: Sync managed task definition whenever goal.definition_version advanced (whether objective OR acceptance changed!)
       if (params.acceptance?.length || updated.goal.definition_version !== prevGoalDefVer) {
-        const wRes = await this.call<{ change: { version: number; definition_version: number; goal_definition_version: number } }>('preflight_manage_work', {
+        const wRes = await this.call<{ change: { version: number; definition_version: number; goal_definition_version: number } }>('switchboard_manage_work', {
           change_id: params.changeId,
           expected_version: params.lease.change_version,
           session_id: params.lease.session_id,
@@ -1065,7 +1065,7 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
     }
 
     if (params.prohibitedReason) {
-      await this.call('preflight_record_feedback', {
+      await this.call('switchboard_record_feedback', {
         change_id: params.changeId,
         session_id: params.lease.session_id,
         ...this.runtimeFence(params.lease),
@@ -1107,11 +1107,11 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
     const opened = await this.call<{
       session: { id: string };
       runtime: { instance_id: string; epoch: number; version: number; expires_at: string };
-    }>('preflight_manage_session', {
+    }>('switchboard_manage_session', {
       operation: 'open',
       project_id: params.projectId,
       instance_id: randomUUID(),
-      agent_type: 'preflight-parallel-worker',
+      agent_type: 'switchboard-parallel-worker',
       ...(params.modelName ? { model_name: params.modelName } : {}),
     });
 
@@ -1125,10 +1125,10 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
         // Propose subtask first so if claim hits PROJECT_CAPACITY we preserve changeId and never duplicate rows on retry!
         const proposed = await this.call<{
           change: { id: string; version: number; definition_version: number; goal_definition_version: number };
-        }>('preflight_start_work', {
+        }>('switchboard_start_work', {
           goal_id: params.goalId,
           title: params.title,
-          agent_type: 'preflight-parallel-worker',
+          agent_type: 'switchboard-parallel-worker',
           session_id: opened.session.id,
           runtime_id: opened.runtime.instance_id,
           runtime_epoch: opened.runtime.epoch,
@@ -1153,14 +1153,14 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
       const claimed = await this.call<{
         change: { id: string; version: number; definition_version: number; goal_definition_version: number };
         claim: { id: string; epoch: number; expires_at: string };
-      }>('preflight_manage_claim', {
+      }>('switchboard_manage_claim', {
         operation: 'claim',
         change_id: changeId,
         expected_version: changeVersion,
         session_id: opened.session.id,
         runtime_id: opened.runtime.instance_id,
         runtime_epoch: opened.runtime.epoch,
-        agent_type: 'preflight-parallel-worker',
+        agent_type: 'switchboard-parallel-worker',
         ...(params.modelName ? { model_name: params.modelName } : {}),
       });
 
@@ -1180,7 +1180,7 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
       };
     } catch (err) {
       // Close unused subtask session on any claim failure so no leaked runtime remains!
-      await this.call('preflight_manage_session', {
+      await this.call('switchboard_manage_session', {
         operation: 'close',
         session_id: opened.session.id,
         runtime_id: opened.runtime.instance_id,
@@ -1205,7 +1205,7 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
   }
 
   async reportSubtaskVerifying(handle: SubtaskLeaseHandle, params: { summary: string; branch?: string }): Promise<{ changeVersion: number }> {
-    const implRes = await this.call<{ change: { version: number } }>('preflight_report_progress', {
+    const implRes = await this.call<{ change: { version: number } }>('switchboard_report_progress', {
       change_id: handle.change_id,
       session_id: handle.session_id,
       expected_version: handle.change_version,
@@ -1219,7 +1219,7 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
     });
     handle.change_version = implRes.change.version;
 
-    const verRes = await this.call<{ change: { version: number } }>('preflight_report_progress', {
+    const verRes = await this.call<{ change: { version: number } }>('switchboard_report_progress', {
       change_id: handle.change_id,
       session_id: handle.session_id,
       expected_version: handle.change_version,
@@ -1233,7 +1233,7 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
     });
     handle.change_version = verRes.change.version;
 
-    const relRes = await this.call<{ change: { version: number } }>('preflight_manage_claim', {
+    const relRes = await this.call<{ change: { version: number } }>('switchboard_manage_claim', {
       operation: 'release',
       change_id: handle.change_id,
       session_id: handle.session_id,
@@ -1244,7 +1244,7 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
     });
     handle.change_version = relRes.change.version;
 
-    await this.call('preflight_manage_session', {
+    await this.call('switchboard_manage_session', {
       operation: 'close',
       session_id: handle.session_id,
       runtime_id: handle.runtime_id,
@@ -1257,7 +1257,7 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
 
   async releaseAndCloseSubtask(handle: SubtaskLeaseHandle, status: 'abandoned' | 'released' = 'released'): Promise<void> {
     if (status === 'abandoned') {
-      await this.call('preflight_report_progress', {
+      await this.call('switchboard_report_progress', {
         change_id: handle.change_id,
         session_id: handle.session_id,
         expected_version: handle.change_version,
@@ -1269,7 +1269,7 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
         runtime_epoch: handle.runtime_epoch,
       }).catch(() => {});
     } else {
-      await this.call('preflight_manage_claim', {
+      await this.call('switchboard_manage_claim', {
         operation: 'release',
         change_id: handle.change_id,
         session_id: handle.session_id,
@@ -1279,7 +1279,7 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
         runtime_epoch: handle.runtime_epoch,
       }).catch(() => {});
     }
-    await this.call('preflight_manage_session', {
+    await this.call('switchboard_manage_session', {
       operation: 'close',
       session_id: handle.session_id,
       runtime_id: handle.runtime_id,
@@ -1298,7 +1298,7 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
     modelName?: string;
     requestId?: string;
   }): Promise<void> {
-    await this.call('preflight_record_feedback_use', {
+    await this.call('switchboard_record_feedback_use', {
       change_id: params.changeId,
       session_id: params.sessionId,
       ...this.runtimeFence(params.lease),
@@ -1318,7 +1318,7 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
     requestId?: string;
   }): Promise<void> {
     if (!params.findings.length) return;
-    await this.call('preflight_publish_findings', {
+    await this.call('switchboard_publish_findings', {
       change_id: params.changeId,
       session_id: params.sessionId,
       ...this.runtimeFence(params.lease),
@@ -1354,7 +1354,7 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
       .sort((a, b) => a.seq - b.seq)
       .slice(0, 50);
 
-    await this.call('preflight_report_run', {
+    await this.call('switchboard_report_run', {
       operation: 'complete',
       run_id: params.journal.run_id,
       change_id: params.journal.change_id,
@@ -1403,7 +1403,7 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
   async closeSession(lease?: ServerLeaseHandle, state: 'stopped' | 'error' | 'budget_exhausted' = 'stopped'): Promise<void> {
     const target = lease ?? this.activeLease;
     if (this.client && target?.session_id && target.runtime_id && target.runtime_epoch) {
-      await this.call('preflight_manage_session', {
+      await this.call('switchboard_manage_session', {
         operation: 'close',
         session_id: target.session_id,
         ...this.runtimeFence(target),

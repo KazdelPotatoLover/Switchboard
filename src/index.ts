@@ -4,6 +4,9 @@ import { AccountService } from './auth/accounts.js';
 import { loadCredentials, resolveServerConfig } from './config.js';
 import { connectDatabase } from './db/client.js';
 import { CollaborationService } from './domain/service.js';
+import { applyLegacyEnv } from './legacy.js';
+
+applyLegacyEnv();
 
 const config = resolveServerConfig(process.env);
 if (config.authMode === 'local') {
@@ -20,7 +23,7 @@ let maintaining = false;
 const worker = setInterval(() => {
   if (maintaining) return;
   maintaining = true;
-  void service.maintain().catch(() => console.error('Preflight maintenance failed; will retry')).finally(() => { maintaining = false; });
+  void service.maintain().catch(() => console.error('Switchboard maintenance failed; will retry')).finally(() => { maintaining = false; });
 }, 5000).unref();
 
 const app = createApp(
@@ -45,7 +48,7 @@ const app = createApp(
 );
 
 const server = serve({ fetch: app.fetch, port: config.port, hostname: config.host }, () =>
-  console.log(`Preflight (${config.authMode}) board: http://${config.host}:${config.port} · MCP: /mcp`),
+  console.log(`Switchboard (${config.authMode}) board: http://${config.host}:${config.port} · MCP: /mcp`),
 );
 
 let closing = false;

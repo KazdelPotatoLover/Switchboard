@@ -41,14 +41,14 @@ try {
 
   const projectsByCount = new Map<number, string>();
   for (const count of [5, 30, 100]) {
-    const { project } = (await service.execute(human, 'preflight_manage_project', {
+    const { project } = (await service.execute(human, 'switchboard_manage_project', {
       request_id: randomUUID(), operation: 'create', title: `Scale ${count}`,
     })) as { project: { id: string } };
     projectsByCount.set(count, project.id);
     const created: { id: string; session_id: string }[] = [];
     for (let i = 0; i < count; i++) {
       const mod = i < 3 || i % 3 === 0 ? 'src/auth/shared.ts' : i % 3 === 1 ? 'src/api/routes.ts' : 'src/ui/board.js';
-      const began = (await service.execute(alice, 'preflight_begin_work', {
+      const began = (await service.execute(alice, 'switchboard_begin_work', {
         request_id: randomUUID(),
         project_id: project.id,
         conversation_key: randomUUID(),
@@ -61,7 +61,7 @@ try {
       created.push({ id: began.change.id, session_id: began.session_id });
     }
     if (created.length >= 2) {
-      await service.execute(alice, 'preflight_record_relation', {
+      await service.execute(alice, 'switchboard_record_relation', {
         request_id: randomUUID(),
         change_id: created[0]!.id,
         session_id: created[0]!.session_id,

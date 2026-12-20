@@ -1,4 +1,4 @@
-// High-FPS HiDPI HTML5 2D Canvas renderer & O(N) AABB hit-tester for Preflight.
+// High-FPS HiDPI HTML5 2D Canvas renderer & O(N) AABB hit-tester for Switchboard.
 // Zero SVG DOM overhead, zero browser hit-test lag during high-frequency drag/zoom,
 // with viewport culling and world-locked panning dot grid.
 

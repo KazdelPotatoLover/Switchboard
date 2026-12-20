@@ -8,31 +8,43 @@ import {
   atomicWritePrivateFile,
   connectionPath,
   detectGitRemoteRepo,
-  isPreflightIgnored,
+  isSwitchboardIgnored,
   readConnection,
   removeConnection,
   sanitizeSecret,
   writeConnection,
   type ConnectionConfig,
 } from './connection.js';
+import { statePath } from '../legacy.js';
 
-export const MANAGED_START = '<!-- PREFLIGHT:MANAGED:START -->';
-export const MANAGED_END = '<!-- PREFLIGHT:MANAGED:END -->';
+export const MANAGED_START = '<!-- SWITCHBOARD:MANAGED:START -->';
+export const MANAGED_END = '<!-- SWITCHBOARD:MANAGED:END -->';
+/** Markers written by releases before the rename; still recognized so setup replaces or removes them. */
+const LEGACY_MANAGED_MARKERS = [{ start: '<!-- PREFLIGHT:MANAGED:START -->', end: '<!-- PREFLIGHT:MANAGED:END -->' }];
+
+function findManagedBlock(existing: string): { start: number; end: number } | null {
+  for (const markers of [{ start: MANAGED_START, end: MANAGED_END }, ...LEGACY_MANAGED_MARKERS]) {
+    const startIdx = existing.indexOf(markers.start);
+    const endIdx = existing.indexOf(markers.end);
+    if (startIdx !== -1 && endIdx !== -1 && endIdx > startIdx) return { start: startIdx, end: endIdx + markers.end.length };
+  }
+  return null;
+}
 
 const REQUIRED_TOOLS = [
-  'preflight_begin_work',
-  'preflight_update_intent',
-  'preflight_manage_claim',
-  'preflight_get_context',
-  'preflight_get_project',
-  'preflight_report_progress',
-  'preflight_publish_findings',
+  'switchboard_begin_work',
+  'switchboard_update_intent',
+  'switchboard_manage_claim',
+  'switchboard_get_context',
+  'switchboard_get_project',
+  'switchboard_report_progress',
+  'switchboard_publish_findings',
 ] as const;
 
 const OPTIONAL_KNOWLEDGE_TOOLS = [
-  'preflight_record_feedback',
-  'preflight_record_relation',
-  'preflight_record_feedback_use',
+  'switchboard_record_feedback',
+  'switchboard_record_relation',
+  'switchboard_record_feedback_use',
 ] as const;
 
 export type ProjectSummary = { id: string; title: string; state: string; description?: string };
@@ -87,7 +99,7 @@ export function renderManagedAgentsBlock(config: ConnectionConfig): string {
   // so multiple developers cloning the same repository do not overwrite each other's config.
   if (config.instance_id) {
     return template
-      .replaceAll('{{PROJECT_ID}}', '自动发现（调用 `preflight_get_project({})` 或读取被忽略的 `.preflight/connection.json`）')
+      .replaceAll('{{PROJECT_ID}}', '自动发现（调用 `switchboard_get_project({})` 或读取被忽略的 `.switchboard/connection.json`）')
       .replaceAll('{{REPO}}', config.repo)
       .replaceAll('{{MEMBER}}', '由本机环境变量中的个人 Agent 凭据确定')
       .replaceAll('{{SERVER_URL}}', config.server_url);
@@ -107,11 +119,10 @@ export function installAgentsBlock(cwd: string, config: ConnectionConfig): { pat
     return { path: agentsPath, status: 'created' };
   }
   const existing = readFileSync(agentsPath, 'utf8');
-  const startIdx = existing.indexOf(MANAGED_START);
-  const endIdx = existing.indexOf(MANAGED_END);
-  if (startIdx !== -1 && endIdx !== -1 && endIdx > startIdx) {
-    const before = existing.slice(0, startIdx).trimEnd();
-    const after = existing.slice(endIdx + MANAGED_END.length).trimStart();
+  const found = findManagedBlock(existing);
+  if (found) {
+    const before = existing.slice(0, found.start).trimEnd();
+    const after = existing.slice(found.end).trimStart();
     const next = [before, block, after].filter(Boolean).join('\n\n') + '\n';
     writeFileSync(agentsPath, next, 'utf8');
     return { path: agentsPath, status: 'updated' };
@@ -126,11 +137,10 @@ export function removeAgentsBlock(cwd: string): boolean {
   const agentsPath = resolve(cwd, 'AGENTS.md');
   if (!existsSync(agentsPath)) return false;
   const existing = readFileSync(agentsPath, 'utf8');
-  const startIdx = existing.indexOf(MANAGED_START);
-  const endIdx = existing.indexOf(MANAGED_END);
-  if (startIdx === -1 || endIdx === -1 || endIdx <= startIdx) return false;
-  const before = existing.slice(0, startIdx).trimEnd();
-  const after = existing.slice(endIdx + MANAGED_END.length).trimStart();
+  const found = findManagedBlock(existing);
+  if (!found) return false;
+  const before = existing.slice(0, found.start).trimEnd();
+  const after = existing.slice(found.end).trimStart();
   const next = [before, after].filter(Boolean).join('\n\n');
   writeFileSync(agentsPath, next ? `${next}\n` : '', 'utf8');
   return true;
@@ -140,16 +150,14 @@ export function hasManagedAgentsBlock(cwd: string): boolean {
   const agentsPath = resolve(cwd, 'AGENTS.md');
   if (!existsSync(agentsPath)) return false;
   const existing = readFileSync(agentsPath, 'utf8');
-  const startIdx = existing.indexOf(MANAGED_START);
-  const endIdx = existing.indexOf(MANAGED_END);
-  return startIdx !== -1 && endIdx !== -1 && endIdx > startIdx;
+  return findManagedBlock(existing) !== null;
 }
 
 export function renderCodexTomlSnippet(config: ConnectionConfig): string {
   return [
-    '# Generated by Preflight client:setup (direct HTTP MCP mode).',
+    '# Generated by Switchboard client:setup (direct HTTP MCP mode).',
     '# Token is read from your environment variable; never store tokens in config files.',
-    '[mcp_servers.preflight]',
+    '[mcp_servers.switchboard]',
     `url = ${JSON.stringify(config.server_url)}`,
     `bearer_token_env_var = ${JSON.stringify(config.token_env_var)}`,
     '',
@@ -157,17 +165,17 @@ export function renderCodexTomlSnippet(config: ConnectionConfig): string {
 }
 
 export function codexAddCommand(config: ConnectionConfig): string {
-  return `codex mcp add preflight --url ${JSON.stringify(config.server_url)} --bearer-token-env-var ${config.token_env_var}`;
+  return `codex mcp add switchboard --url ${JSON.stringify(config.server_url)} --bearer-token-env-var ${config.token_env_var}`;
 }
 
-export async function probePreflightServer(params: {
+export async function probeSwitchboardServer(params: {
   serverUrl: string;
   token: string;
   expectedRepo?: string;
   expectedMember?: string;
 }): Promise<ServerProbeResult> {
   if (!params.token.trim()) {
-    throw new Error('Missing Preflight agent token in environment variable');
+    throw new Error('Missing Switchboard agent token in environment variable');
   }
   let parsedUrl: URL;
   try {
@@ -179,7 +187,7 @@ export async function probePreflightServer(params: {
     throw new Error('Server URL must use http:// or https://');
   }
 
-  const client = new Client({ name: 'preflight-client-setup', version: '0.1.0' });
+  const client = new Client({ name: 'switchboard-client-setup', version: '0.1.0' });
   try {
     const transport = new StreamableHTTPClientTransport(parsedUrl, {
       requestInit: { headers: { Authorization: `Bearer ${params.token}` } },
@@ -192,10 +200,10 @@ export async function probePreflightServer(params: {
       throw new Error(`Server does not expose required conversation tools: ${missing.join(', ')}`);
     }
 
-    const res = await client.callTool({ name: 'preflight_get_project', arguments: {} });
+    const res = await client.callTool({ name: 'switchboard_get_project', arguments: {} });
     if (res.isError) {
       const content = (res.content as { type: string; text?: string }[])[0]?.text ?? 'Tool call failed';
-      throw new Error(`Server rejected preflight_get_project: ${sanitizeSecret(content, params.token)}`);
+      throw new Error(`Server rejected switchboard_get_project: ${sanitizeSecret(content, params.token)}`);
     }
     const structured = res.structuredContent as {
       data?: {
@@ -224,7 +232,7 @@ export async function probePreflightServer(params: {
     const data = structured?.data;
     const meta = structured?.meta;
     if (!data?.repo || !data.actor?.member) {
-      throw new Error('Server returned an unexpected preflight_get_project payload');
+      throw new Error('Server returned an unexpected switchboard_get_project payload');
     }
     if (data.actor.role !== 'agent') {
       throw new Error(`Credential belongs to role "${data.actor.role}"; conversation onboarding requires an "agent" token`);
@@ -275,9 +283,9 @@ export async function probePreflightServer(params: {
 }
 
 export async function runClientSetup(options: SetupOptions): Promise<SetupResult> {
-  const tokenEnvVar = options.tokenEnvVar ?? 'PREFLIGHT_AGENT_TOKEN';
+  const tokenEnvVar = options.tokenEnvVar ?? 'SWITCHBOARD_AGENT_TOKEN';
   const detectedRepo = options.repo ?? detectGitRemoteRepo(options.cwd) ?? undefined;
-  const probe = await probePreflightServer({
+  const probe = await probeSwitchboardServer({
     serverUrl: options.serverUrl,
     token: options.token,
     expectedRepo: detectedRepo,
@@ -302,7 +310,7 @@ export async function runClientSetup(options: SetupOptions): Promise<SetupResult
   } else if (activeProjects.length === 1) {
     selectedProjectId = activeProjects[0]!.id;
   } else if (activeProjects.length === 0) {
-    throw new Error(`No active projects exist in ${probe.repo}. Create one on the Preflight board first, then rerun client:setup.`);
+    throw new Error(`No active projects exist in ${probe.repo}. Create one on the Switchboard board first, then rerun client:setup.`);
   } else {
     const list = activeProjects.map((p) => `${p.id} (${p.title})`).join(', ');
     throw new Error(`Multiple active projects found in ${probe.repo}; pass --project <uuid>: ${list}`);
@@ -327,7 +335,7 @@ export async function runClientSetup(options: SetupOptions): Promise<SetupResult
   };
 
   const connectionFile = writeConnection(options.cwd, connection, { overwrite: options.force });
-  const codexSnippetFile = resolve(options.cwd, '.preflight/codex-mcp.toml');
+  const codexSnippetFile = statePath(options.cwd, 'codex-mcp.toml');
   atomicWritePrivateFile(codexSnippetFile, renderCodexTomlSnippet(connection));
 
   let agentsUpdated = false;
@@ -342,7 +350,7 @@ export async function runClientSetup(options: SetupOptions): Promise<SetupResult
     codexSnippetFile,
     codexAddCommand: codexAddCommand(connection),
     agentsUpdated,
-    gitIgnored: isPreflightIgnored(options.cwd),
+    gitIgnored: isSwitchboardIgnored(options.cwd),
     probe,
   };
 }
@@ -358,7 +366,7 @@ export async function runClientCheck(cwd: string, env: NodeJS.ProcessEnv = proce
   if (!token) {
     throw new Error(`Environment variable ${connection.token_env_var} is not set`);
   }
-  const probe = await probePreflightServer({
+  const probe = await probeSwitchboardServer({
     serverUrl: connection.server_url,
     token,
     expectedRepo: connection.repo,
@@ -386,7 +394,7 @@ export async function runClientCheck(cwd: string, env: NodeJS.ProcessEnv = proce
     connection,
     probe,
     agentsBlockPresent: hasManagedAgentsBlock(cwd),
-    gitIgnored: isPreflightIgnored(cwd),
+    gitIgnored: isSwitchboardIgnored(cwd),
   };
 }
 

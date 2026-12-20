@@ -40,14 +40,14 @@ if (!server.listening) await new Promise<void>((r) => server.once('listening', r
 const addr = server.address();
 assert(addr && typeof addr !== 'string');
 const serverUrl = `http://127.0.0.1:${addr.port}/mcp`;
-const workdir = mkdtempSync(join(tmpdir(), 'preflight-setup-int-'));
+const workdir = mkdtempSync(join(tmpdir(), 'switchboard-setup-int-'));
 
 try {
   await migrate(databaseUrl, schema);
   writeFileSync(join(workdir, 'AGENTS.md'), '# Team Repo\n\nExisting guideline.\n', 'utf8');
 
   const humanActor = { member: 'lead', role: 'human' as const, repo };
-  const { project: p1 } = await service.execute(humanActor, 'preflight_manage_project', {
+  const { project: p1 } = await service.execute(humanActor, 'switchboard_manage_project', {
     request_id: randomUUID(), operation: 'create', title: 'Primary App', planning_agents: [],
   }) as { project: { id: string } };
 
@@ -74,7 +74,7 @@ try {
     cwd: workdir,
     serverUrl,
     token: codexToken,
-    tokenEnvVar: 'PREFLIGHT_CODEX_TOKEN',
+    tokenEnvVar: 'SWITCHBOARD_CODEX_TOKEN',
   });
   assert.equal(first.connection.project_id, p1.id);
   assert.equal(first.connection.member, 'codex');
@@ -85,13 +85,13 @@ try {
   console.log('✓ Single-project auto-selection, credential/repo verification, 0600 connection.json without token, and managed AGENTS block');
 
   // 3. check passes with env token and fails cleanly when env token is missing.
-  const checked = await runClientCheck(workdir, { PREFLIGHT_CODEX_TOKEN: codexToken });
+  const checked = await runClientCheck(workdir, { SWITCHBOARD_CODEX_TOKEN: codexToken });
   assert.equal(checked.connection.project_id, p1.id);
   assert.equal(checked.agentsBlockPresent, true);
-  await assert.rejects(runClientCheck(workdir, {}), /PREFLIGHT_CODEX_TOKEN is not set/);
+  await assert.rejects(runClientCheck(workdir, {}), /SWITCHBOARD_CODEX_TOKEN is not set/);
 
   // 4. Remember a prior selection, but require an explicit choice for a fresh setup.
-  const { project: p2 } = await service.execute(humanActor, 'preflight_manage_project', {
+  const { project: p2 } = await service.execute(humanActor, 'switchboard_manage_project', {
     request_id: randomUUID(), operation: 'create', title: 'Secondary App', planning_agents: [],
   }) as { project: { id: string } };
   const repeated = await runClientSetup({ cwd: workdir, serverUrl, token: codexToken, force: true });
@@ -101,11 +101,11 @@ try {
     /Multiple active projects found/,
   );
   const updated = await runClientSetup({
-    cwd: workdir, serverUrl, token: codexToken, projectId: p2.id, force: true, tokenEnvVar: 'PREFLIGHT_CODEX_TOKEN',
+    cwd: workdir, serverUrl, token: codexToken, projectId: p2.id, force: true, tokenEnvVar: 'SWITCHBOARD_CODEX_TOKEN',
   });
   assert.equal(updated.connection.project_id, p2.id);
   assert.equal(readConnection(workdir).project_id, p2.id);
-  assert.equal(readFileSync(join(workdir, 'AGENTS.md'), 'utf8').split('<!-- PREFLIGHT:MANAGED:START -->').length - 1, 1);
+  assert.equal(readFileSync(join(workdir, 'AGENTS.md'), 'utf8').split('<!-- SWITCHBOARD:MANAGED:START -->').length - 1, 1);
 
   // 5. revoke cleans connection.json and strips only managed block while preserving existing AGENTS.md.
   const revoked = runClientRevoke(workdir);

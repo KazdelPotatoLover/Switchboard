@@ -18,6 +18,7 @@ import {
   type OrchestrationRunJournal,
 } from './journal.js';
 import { WORKFLOW_TEMPLATES, type WorkflowTemplateName } from './types.js';
+import { statePath } from '../legacy.js';
 
 export type LocalRunStartInput = {
   cwd: string;
@@ -57,11 +58,11 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const CLI_PATH = resolve(__dirname, '../cli/orchestrate.ts');
 
 export function isOrchestrationSubagentProcess(): boolean {
-  return process.env.PREFLIGHT_ORCHESTRATION_SUBAGENT === '1';
+  return process.env.SWITCHBOARD_ORCHESTRATION_SUBAGENT === '1';
 }
 
 function spawnDetachedCli(cwd: string, runId: string, args: string[], token?: string): void {
-  const logDir = resolve(cwd, '.preflight', 'orchestration-logs');
+  const logDir = statePath(cwd, 'orchestration-logs');
   mkdirSync(logDir, { recursive: true, mode: 0o700 });
   const logFd = openSync(resolve(logDir, `${runId}.log`), 'a', 0o600);
   const child = spawn(process.execPath, ['--import', 'tsx', CLI_PATH, ...args], {
@@ -70,7 +71,7 @@ function spawnDetachedCli(cwd: string, runId: string, args: string[], token?: st
     stdio: ['ignore', logFd, logFd],
     env: {
       ...process.env,
-      ...(token ? { PREFLIGHT_AGENT_TOKEN: token } : {}),
+      ...(token ? { SWITCHBOARD_AGENT_TOKEN: token } : {}),
     },
   });
   child.unref();
@@ -89,7 +90,7 @@ export function launchLocalOrchestrationRun(
   }
   const config = opts.configOverride ?? loadOrchestrationConfig(input.cwd, input.config_path);
   if (!config.enabled) {
-    throw new Error('ORCHESTRATION_DISABLED: Local orchestration is disabled. Enable it in .preflight/orchestration.json first.');
+    throw new Error('ORCHESTRATION_DISABLED: Local orchestration is disabled. Enable it in .switchboard/orchestration.json first.');
   }
 
   const template = input.template ?? config.default_template;
@@ -136,7 +137,7 @@ export function launchLocalOrchestrationRun(
     if (!config.models[profile]) throw new Error(`VALIDATION_ERROR: Unknown model_profile "${profile}" in role_overrides`);
   }
 
-  const conn = existsSync(resolve(input.cwd, '.preflight/connection.json')) ? readConnection(input.cwd) : null;
+  const conn = existsSync(statePath(input.cwd, 'connection.json')) ? readConnection(input.cwd) : null;
   const runId = randomUUID();
   const nowIso = new Date().toISOString();
 
@@ -342,7 +343,7 @@ export function applyLocalRunControl(input: LocalRunControlInput) {
           created_at: new Date().toISOString(),
         };
         saveRunJournal(input.cwd, journal);
-        if (input.spawnWorker !== false && process.env.PREFLIGHT_ORCH_NO_SPAWN !== '1') {
+        if (input.spawnWorker !== false && process.env.SWITCHBOARD_ORCH_NO_SPAWN !== '1') {
           spawnDetachedCli(input.cwd, journal.run_id, [
             'sync-cancel',
             '--cwd', resolve(input.cwd),
@@ -363,7 +364,7 @@ export function applyLocalRunControl(input: LocalRunControlInput) {
       saveRunJournal(input.cwd, journal);
     } else if (input.action === 'resume' && ['paused', 'waiting_input', 'recovery_required', 'finalizing'].includes(journal.state)) {
       // F5: Actually launch a recovery executor process instead of leaving an orphaned queued resume command!
-      if (input.spawnWorker !== false && process.env.PREFLIGHT_ORCH_NO_SPAWN !== '1') {
+      if (input.spawnWorker !== false && process.env.SWITCHBOARD_ORCH_NO_SPAWN !== '1') {
         spawnDetachedCli(input.cwd, journal.run_id, [
           'resume',
           '--cwd', resolve(input.cwd),
@@ -381,6 +382,6 @@ export function applyLocalRunControl(input: LocalRunControlInput) {
     control_status: command.status,
     duplicate,
     cancel_sync_spawned: cancelSyncSpawned,
-    resumed_worker_spawned: !ownerAlive && input.action === 'resume' && input.spawnWorker !== false && process.env.PREFLIGHT_ORCH_NO_SPAWN !== '1',
+    resumed_worker_spawned: !ownerAlive && input.action === 'resume' && input.spawnWorker !== false && process.env.SWITCHBOARD_ORCH_NO_SPAWN !== '1',
   };
 }

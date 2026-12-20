@@ -308,7 +308,7 @@ export class Management {
       const reasons = blockingMatch.evidence.map(e => e.kind).join(', ');
       throw new DomainError(
         'COORDINATION_REQUIRED',
-        `High-confidence duplicate candidate ${blockingMatch.change_id} is actively claimed by ${owner} (${reasons}). Read preflight_get_context and record a relation via preflight_record_relation before claiming.`,
+        `High-confidence duplicate candidate ${blockingMatch.change_id} is actively claimed by ${owner} (${reasons}). Read switchboard_get_context and record a relation via switchboard_record_relation before claiming.`,
         409,
       );
     }
@@ -379,7 +379,7 @@ export class Management {
     return { change: change!, claim: lease!, session_id: sessionId, coordination_hints };
   }
 
-  async editWork(c: t.Change, d: ReturnType<typeof schemas.preflight_manage_work.parse>) {
+  async editWork(c: t.Change, d: ReturnType<typeof schemas.switchboard_manage_work.parse>) {
     const g = await this.goal(c.goal_id), p = await this.project(g.project_id);
     if (c.lifecycle !== 'managed' || closed(c.status)) throw new DomainError('WORK_NOT_EDITABLE', 'Only active managed task definitions can be edited', 409);
     this.version(c.version, d.expected_version);
@@ -417,11 +417,11 @@ export class Management {
 
   async execute(action: Action, raw: unknown): Promise<Record<string, unknown>> {
     switch (action) {
-      case 'preflight_manage_project': {
+      case 'switchboard_manage_project': {
         if (this.actor.account) {
           throw new DomainError('FORBIDDEN', 'Use /api/v1/projects endpoints to manage projects in accounts mode', 403);
         }
-        const d = schemas.preflight_manage_project.parse(raw);
+        const d = schemas.switchboard_manage_project.parse(raw);
         if (this.actor.role !== 'human') throw new DomainError('FORBIDDEN', 'Only a human manages projects and planning delegation', 403);
         if (d.operation === 'create') {
           if (!d.title || d.project_id || d.expected_version) throw new DomainError('VALIDATION_ERROR', 'Create requires title and no existing identity');
@@ -436,8 +436,8 @@ export class Management {
         await this.event('project.updated', p.id, { before: p, after: project });
         return { project };
       }
-      case 'preflight_manage_milestone': {
-        const d = schemas.preflight_manage_milestone.parse(raw);
+      case 'switchboard_manage_milestone': {
+        const d = schemas.switchboard_manage_milestone.parse(raw);
         const p = await this.project(d.project_id);
         this.planning(p);
         if (p.state !== 'active') throw new DomainError('PROJECT_ARCHIVED', 'Project is archived', 409);
@@ -459,8 +459,8 @@ export class Management {
         await this.event('milestone.updated', m.id, { before: m, after: milestone });
         return { milestone };
       }
-      case 'preflight_manage_goal': {
-        const d = schemas.preflight_manage_goal.parse(raw);
+      case 'switchboard_manage_goal': {
+        const d = schemas.switchboard_manage_goal.parse(raw);
         const g = await this.goal(d.goal_id);
         const p = await this.project(g.project_id);
         this.planning(p);
@@ -472,12 +472,12 @@ export class Management {
         await this.event('goal.updated', g.id, { before: g, after: goal });
         return { goal };
       }
-      case 'preflight_manage_work': {
-        const d = schemas.preflight_manage_work.parse(raw);
+      case 'switchboard_manage_work': {
+        const d = schemas.switchboard_manage_work.parse(raw);
         return { change: await this.editWork(await this.work(d.change_id), d) };
       }
-      case 'preflight_manage_claim': {
-        const d = schemas.preflight_manage_claim.parse(raw);
+      case 'switchboard_manage_claim': {
+        const d = schemas.switchboard_manage_claim.parse(raw);
         const c = await this.work(d.change_id);
         if (this.actor.role !== 'agent' || c.lifecycle !== 'managed') throw new DomainError('FORBIDDEN', 'Agent lease management applies only to managed tasks', 403);
         if (d.operation === 'claim') {
@@ -568,7 +568,7 @@ export class Management {
   }
 
   async search(raw: unknown) {
-    const d = schemas.preflight_search_findings.parse(raw);
+    const d = schemas.switchboard_search_findings.parse(raw);
     const pid = this.acctProjectId();
     const effectiveProjectId = pid ?? d.project_id;
     if (pid && d.project_id && d.project_id !== pid) {

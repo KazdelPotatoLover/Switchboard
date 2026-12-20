@@ -105,10 +105,10 @@
   },
   "workspace": {
     "allowed_write_paths": ["src", "public", "tests", "scripts", "docs"],
-    "deny_write_paths": [".env", ".preflight", ".git"],
+    "deny_write_paths": [".env", ".switchboard", ".git"],
     "allow_checkpoint_commits": true,
     "branch_prefix": "codex/run-",
-    "worktrees_dir": ".preflight/worktrees"
+    "worktrees_dir": ".switchboard/worktrees"
   },
   "test_commands": [
     {

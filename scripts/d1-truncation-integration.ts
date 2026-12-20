@@ -24,10 +24,10 @@ try {
   const alice = { member: 'alice', role: 'agent' as const, repo };
   const bob = { member: 'bob', role: 'agent' as const, repo };
 
-  const { project: projA } = (await service.execute(human, 'preflight_manage_project', {
+  const { project: projA } = (await service.execute(human, 'switchboard_manage_project', {
     request_id: randomUUID(), operation: 'create', title: 'Large Project A',
   })) as { project: { id: string } };
-  const { project: projB } = (await service.execute(human, 'preflight_manage_project', {
+  const { project: projB } = (await service.execute(human, 'switchboard_manage_project', {
     request_id: randomUUID(), operation: 'create', title: 'Noisy Project B',
   })) as { project: { id: string } };
 
@@ -188,7 +188,7 @@ try {
   assert(all.truncated.decisions && !all.decisions.some(d => d.id === older.id));
   assert(all.milestones.find(m => m.id === milestone)?.risks.some(r => r.code === 'coordination_pending' && r.change_id === leasedChangeId));
 
-  // 2. Direct lease verification via preflight_get_context verifies the active lease even when missing from snapshot!
+  // 2. Direct lease verification via switchboard_get_context verifies the active lease even when missing from snapshot!
   const directCtx = await service.context(alice, leasedChangeId, aliceSessionId);
   const validVerdict = classifyLeaseVerification({ id: leaseId, epoch: 1, change_id: leasedChangeId }, aliceSessionId, directCtx, nowMs);
   assert.equal(validVerdict.status, 'valid');
@@ -201,7 +201,7 @@ try {
   assert.equal(expiredVerdict.status, 'expired');
 
   // 4. When Bob takes over the expired lease (still outside snapshot!), Alice's direct check detects 'taken_over'!
-  await service.execute(bob, 'preflight_manage_claim', {
+  await service.execute(bob, 'switchboard_manage_claim', {
     request_id: randomUUID(), operation: 'claim', change_id: leasedChangeId, expected_version: 1, session_id: bobSessionId,
   });
   const takenOverCtx = await service.context(alice, leasedChangeId, aliceSessionId);

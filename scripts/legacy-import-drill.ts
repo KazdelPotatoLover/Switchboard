@@ -10,8 +10,8 @@ import * as t from '../src/db/schema.js';
 import { CollaborationService } from '../src/domain/service.js';
 
 if (!process.env.DATABASE_URL) throw new Error('DATABASE_URL is required');
-const srcSchema = `preflight_legacy_src_${randomUUID().replaceAll('-', '')}`;
-const dstSchema = `preflight_accounts_dst_${randomUUID().replaceAll('-', '')}`;
+const srcSchema = `switchboard_legacy_src_${randomUUID().replaceAll('-', '')}`;
+const dstSchema = `switchboard_accounts_dst_${randomUUID().replaceAll('-', '')}`;
 const admin = postgres(process.env.DATABASE_URL, { max: 1, onnotice: () => {} });
 
 await admin.unsafe(`CREATE SCHEMA "${srcSchema}"`);
@@ -30,28 +30,28 @@ try {
   const lead = { member: 'lead', role: 'human' as const, repo: legacyRepo };
   const aliceLegacy = { member: 'alice', role: 'agent' as const, repo: legacyRepo };
 
-  const mappedProj = (await srcService.execute(lead, 'preflight_manage_project', {
+  const mappedProj = (await srcService.execute(lead, 'switchboard_manage_project', {
     request_id: randomUUID(), operation: 'create', title: 'Legacy Mapped Project', description: 'Preserve history', planning_agents: ['alice'],
   }) as { project: { id: string } }).project;
-  const unmappedProj = (await srcService.execute(lead, 'preflight_manage_project', {
+  const unmappedProj = (await srcService.execute(lead, 'switchboard_manage_project', {
     request_id: randomUUID(), operation: 'create', title: 'Orphan Unmapped Project',
   }) as { project: { id: string } }).project;
 
-  const wMapped = await srcService.execute(aliceLegacy, 'preflight_begin_work', {
+  const wMapped = await srcService.execute(aliceLegacy, 'switchboard_begin_work', {
     request_id: randomUUID(), project_id: mappedProj.id, conversation_key: randomUUID(), intent_key: randomUUID(),
     title: 'Historical work in mapped project', objective: 'Preserve finding and model', acceptance: ['Preserved'],
     likely_scope: ['src/auth.ts'], model_name: 'GPT-5',
   }) as { change: { id: string; version: number }; session_id: string };
-  await srcService.execute(aliceLegacy, 'preflight_manage_claim', {
+  await srcService.execute(aliceLegacy, 'switchboard_manage_claim', {
     request_id: randomUUID(), operation: 'claim', change_id: wMapped.change.id, expected_version: wMapped.change.version,
     session_id: wMapped.session_id, model_name: 'GPT-5',
   });
-  await srcService.execute(aliceLegacy, 'preflight_record_feedback', {
+  await srcService.execute(aliceLegacy, 'switchboard_record_feedback', {
     request_id: randomUUID(), change_id: wMapped.change.id, session_id: wMapped.session_id,
     content: 'Historical rejection to preserve', reason: 'User rejected', conditions: 'Prod DB',
     basis: 'user_feedback', disposition: 'rejected', model_name: 'GPT-5',
   });
-  await srcService.execute(aliceLegacy, 'preflight_begin_work', {
+  await srcService.execute(aliceLegacy, 'switchboard_begin_work', {
     request_id: randomUUID(), project_id: unmappedProj.id, conversation_key: randomUUID(), intent_key: randomUUID(),
     title: 'Unmapped work that must be quarantined', objective: 'Must stay out of target', acceptance: ['Quarantined'],
   });
@@ -75,7 +75,7 @@ try {
     },
   };
 
-  // 3. Dry-run preflight check (read-only)
+  // 3. Dry-run switchboard check (read-only)
   const dryReport = await importLegacyDatabase({
     sourceUrl: process.env.DATABASE_URL,
     sourceSchema: srcSchema,

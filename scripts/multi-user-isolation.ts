@@ -15,8 +15,8 @@ import { CollaborationService } from '../src/domain/service.js';
  * - Distinct canary strings per project to prove leakage vs strict isolation
  *
  * Phase A verifies:
- * 1. In legacy local mode, two projects sharing one repo are mixed in `preflight_get_project({})`,
- *    `preflight_search_findings({})`, and `atlasFingerprint` (documenting why repo-scoped auth is unsafe).
+ * 1. In legacy local mode, two projects sharing one repo are mixed in `switchboard_get_project({})`,
+ *    `switchboard_search_findings({})`, and `atlasFingerprint` (documenting why repo-scoped auth is unsafe).
  * 2. Accounts mode rejects file-token fallback completely.
  */
 export const SECTION_7_1_FIXTURE = {
@@ -33,7 +33,7 @@ export const SECTION_7_1_FIXTURE = {
 } as const;
 
 if (!process.env.DATABASE_URL) throw new Error('DATABASE_URL is required for isolation baseline tests');
-const testSchema = `preflight_iso_a2_${randomUUID().replaceAll('-', '')}`;
+const testSchema = `switchboard_iso_a2_${randomUUID().replaceAll('-', '')}`;
 const admin = postgres(process.env.DATABASE_URL, { max: 1, onnotice: () => {} });
 await admin.unsafe(`CREATE SCHEMA "${testSchema}"`);
 const connection = connectDatabase(process.env.DATABASE_URL, testSchema);
@@ -56,16 +56,16 @@ try {
   const aliceActor = { member: 'alice', role: 'agent' as const, repo: SECTION_7_1_FIXTURE.repo };
   const bobActor = { member: 'bob', role: 'agent' as const, repo: SECTION_7_1_FIXTURE.repo };
 
-  const pRes = await service.execute(leadActor, 'preflight_manage_project', {
+  const pRes = await service.execute(leadActor, 'switchboard_manage_project', {
     request_id: randomUUID(), operation: 'create', title: 'Project P', description: SECTION_7_1_FIXTURE.canaries.P,
   }) as { project: { id: string } };
-  const qRes = await service.execute(leadActor, 'preflight_manage_project', {
+  const qRes = await service.execute(leadActor, 'switchboard_manage_project', {
     request_id: randomUUID(), operation: 'create', title: 'Project Q', description: SECTION_7_1_FIXTURE.canaries.Q,
   }) as { project: { id: string } };
 
   const sharedConvKey = randomUUID();
   const sharedIntentKey = randomUUID();
-  const pWork = await service.execute(aliceActor, 'preflight_begin_work', {
+  const pWork = await service.execute(aliceActor, 'switchboard_begin_work', {
     request_id: randomUUID(), project_id: pRes.project.id, conversation_key: sharedConvKey, intent_key: sharedIntentKey,
     title: SECTION_7_1_FIXTURE.sharedTitle, objective: SECTION_7_1_FIXTURE.canaries.P,
     acceptance: ['No timeout'], likely_scope: [...SECTION_7_1_FIXTURE.sharedScope],
@@ -74,14 +74,14 @@ try {
 
   const etagPBefore = await service.atlasFingerprint(aliceActor, pRes.project.id);
 
-  const qWork = await service.execute(bobActor, 'preflight_begin_work', {
+  const qWork = await service.execute(bobActor, 'switchboard_begin_work', {
     request_id: randomUUID(), project_id: qRes.project.id, conversation_key: sharedConvKey, intent_key: sharedIntentKey,
     title: SECTION_7_1_FIXTURE.sharedTitle, objective: SECTION_7_1_FIXTURE.canaries.Q,
     acceptance: ['No timeout'], likely_scope: [...SECTION_7_1_FIXTURE.sharedScope],
     error_fingerprints: [SECTION_7_1_FIXTURE.sharedFingerprint], model_name: SECTION_7_1_FIXTURE.sharedModel,
   }) as { change: { id: string }; session_id: string };
 
-  await service.execute(bobActor, 'preflight_publish_findings', {
+  await service.execute(bobActor, 'switchboard_publish_findings', {
     request_id: randomUUID(), change_id: qWork.change.id, session_id: qWork.session_id,
     findings: [{ kind: 'root_cause', content: SECTION_7_1_FIXTURE.canaries.Q, confidence: 0.9 }],
   });
@@ -90,11 +90,11 @@ try {
   const etagPAfter = await service.atlasFingerprint(aliceActor, pRes.project.id);
   assert.notEqual(etagPBefore, etagPAfter, 'Baseline: legacy atlasFingerprint mixes events across same-repo projects');
 
-  const legacyAll = await service.execute(aliceActor, 'preflight_get_project', {}) as { projects: { id: string }[]; goals: { objective: string }[] };
+  const legacyAll = await service.execute(aliceActor, 'switchboard_get_project', {}) as { projects: { id: string }[]; goals: { objective: string }[] };
   assert.ok(legacyAll.projects.some(p => p.id === qRes.project.id), 'Baseline: legacy get_project({}) lists other projects in same repo');
   assert.ok(legacyAll.goals.some(g => g.objective.includes(SECTION_7_1_FIXTURE.canaries.Q)), 'Baseline: legacy get_project({}) exposes other project goals');
 
-  const legacyFindings = await service.execute(aliceActor, 'preflight_search_findings', {}) as { findings: { content: string }[] };
+  const legacyFindings = await service.execute(aliceActor, 'switchboard_search_findings', {}) as { findings: { content: string }[] };
   assert.ok(legacyFindings.findings.some(f => f.content.includes(SECTION_7_1_FIXTURE.canaries.Q)), 'Baseline: legacy search_findings({}) exposes other project findings');
 
   // Legacy mode still serves P's work cleanly.

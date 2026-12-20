@@ -34,8 +34,8 @@ export type ActionPermissionPolicy = {
  * Adding a new action to `contracts.ts` without registering a policy here fails `tests/permissions.test.ts`.
  */
 export const ACTION_POLICIES: Record<Action, ActionPermissionPolicy> = {
-  preflight_begin_work: {
-    action: 'preflight_begin_work',
+  switchboard_begin_work: {
+    action: 'switchboard_begin_work',
     exposedOnMcp: true,
     exposedOnWebTools: false,
     accountModeEnabled: true,
@@ -46,8 +46,8 @@ export const ACTION_POLICIES: Record<Action, ActionPermissionPolicy> = {
     lockScope: 'project',
     legacyRepoCoupling: 'Locked by repo; intent keyed by origin_member; session matched by repo+member.',
   },
-  preflight_update_intent: {
-    action: 'preflight_update_intent',
+  switchboard_update_intent: {
+    action: 'switchboard_update_intent',
     exposedOnMcp: true,
     exposedOnWebTools: false,
     accountModeEnabled: true,
@@ -58,8 +58,8 @@ export const ACTION_POLICIES: Record<Action, ActionPermissionPolicy> = {
     lockScope: 'project',
     legacyRepoCoupling: 'Checked origin_member === actor.member and repo === actor.repo.',
   },
-  preflight_register_goal: {
-    action: 'preflight_register_goal',
+  switchboard_register_goal: {
+    action: 'switchboard_register_goal',
     exposedOnMcp: true,
     exposedOnWebTools: false,
     accountModeEnabled: true,
@@ -70,8 +70,8 @@ export const ACTION_POLICIES: Record<Action, ActionPermissionPolicy> = {
     lockScope: 'project',
     legacyRepoCoupling: 'Fell back to defaultProject() by repo; planning check used planning_agents string list.',
   },
-  preflight_start_work: {
-    action: 'preflight_start_work',
+  switchboard_start_work: {
+    action: 'switchboard_start_work',
     exposedOnMcp: true,
     exposedOnWebTools: false,
     accountModeEnabled: true,
@@ -82,8 +82,8 @@ export const ACTION_POLICIES: Record<Action, ActionPermissionPolicy> = {
     lockScope: 'project',
     legacyRepoCoupling: 'Checked repo only on goal/change/session; allowed legacy mode on is_default project.',
   },
-  preflight_get_context: {
-    action: 'preflight_get_context',
+  switchboard_get_context: {
+    action: 'switchboard_get_context',
     exposedOnMcp: true,
     exposedOnWebTools: false,
     accountModeEnabled: true,
@@ -94,8 +94,8 @@ export const ACTION_POLICIES: Record<Action, ActionPermissionPolicy> = {
     lockScope: 'none',
     legacyRepoCoupling: 'Filtered findings, decisions, feedback, and sessions by repo; participant checked member name.',
   },
-  preflight_report_progress: {
-    action: 'preflight_report_progress',
+  switchboard_report_progress: {
+    action: 'switchboard_report_progress',
     exposedOnMcp: true,
     exposedOnWebTools: false,
     accountModeEnabled: true,
@@ -106,8 +106,8 @@ export const ACTION_POLICIES: Record<Action, ActionPermissionPolicy> = {
     lockScope: 'project',
     legacyRepoCoupling: 'feedback.change_id only verified repo (not project_id); lease checked member name.',
   },
-  preflight_publish_findings: {
-    action: 'preflight_publish_findings',
+  switchboard_publish_findings: {
+    action: 'switchboard_publish_findings',
     exposedOnMcp: true,
     exposedOnWebTools: false,
     accountModeEnabled: true,
@@ -118,8 +118,8 @@ export const ACTION_POLICIES: Record<Action, ActionPermissionPolicy> = {
     lockScope: 'project',
     legacyRepoCoupling: 'Author match used sessions.member string; filtered by repo.',
   },
-  preflight_record_feedback: {
-    action: 'preflight_record_feedback',
+  switchboard_record_feedback: {
+    action: 'switchboard_record_feedback',
     exposedOnMcp: true,
     exposedOnWebTools: false,
     accountModeEnabled: true,
@@ -130,8 +130,8 @@ export const ACTION_POLICIES: Record<Action, ActionPermissionPolicy> = {
     lockScope: 'project',
     legacyRepoCoupling: 'Author match used sessions.member string; filtered by repo.',
   },
-  preflight_record_relation: {
-    action: 'preflight_record_relation',
+  switchboard_record_relation: {
+    action: 'switchboard_record_relation',
     exposedOnMcp: true,
     exposedOnWebTools: false,
     accountModeEnabled: true,
@@ -142,8 +142,8 @@ export const ACTION_POLICIES: Record<Action, ActionPermissionPolicy> = {
     lockScope: 'project',
     legacyRepoCoupling: 'Used member string for mutual confirmation and supersede; queried work_relations by repo.',
   },
-  preflight_record_feedback_use: {
-    action: 'preflight_record_feedback_use',
+  switchboard_record_feedback_use: {
+    action: 'switchboard_record_feedback_use',
     exposedOnMcp: true,
     exposedOnWebTools: false,
     accountModeEnabled: true,
@@ -154,8 +154,8 @@ export const ACTION_POLICIES: Record<Action, ActionPermissionPolicy> = {
     lockScope: 'project',
     legacyRepoCoupling: 'Queried findings by repo; attributed by member string.',
   },
-  preflight_propose_decision: {
-    action: 'preflight_propose_decision',
+  switchboard_propose_decision: {
+    action: 'switchboard_propose_decision',
     exposedOnMcp: true,
     exposedOnWebTools: false,
     accountModeEnabled: true,
@@ -166,8 +166,8 @@ export const ACTION_POLICIES: Record<Action, ActionPermissionPolicy> = {
     lockScope: 'project',
     legacyRepoCoupling: 'decisions lacked project_id; affected_change_ids and dedup checked repo only (cross-project leak).',
   },
-  preflight_review_decision: {
-    action: 'preflight_review_decision',
+  switchboard_review_decision: {
+    action: 'switchboard_review_decision',
     exposedOnMcp: true,
     exposedOnWebTools: false,
     accountModeEnabled: true,
@@ -178,8 +178,8 @@ export const ACTION_POLICIES: Record<Action, ActionPermissionPolicy> = {
     lockScope: 'project',
     legacyRepoCoupling: 'Queried decisions and decision_reviews by repo.',
   },
-  preflight_manage_session: {
-    action: 'preflight_manage_session',
+  switchboard_manage_session: {
+    action: 'switchboard_manage_session',
     exposedOnMcp: true,
     exposedOnWebTools: false,
     accountModeEnabled: true,
@@ -190,8 +190,8 @@ export const ACTION_POLICIES: Record<Action, ActionPermissionPolicy> = {
     lockScope: 'project',
     legacyRepoCoupling: 'Sessions had no project_id or credential_id; matched by repo+member.',
   },
-  preflight_get_updates: {
-    action: 'preflight_get_updates',
+  switchboard_get_updates: {
+    action: 'switchboard_get_updates',
     exposedOnMcp: true,
     exposedOnWebTools: false,
     accountModeEnabled: true,
@@ -202,8 +202,8 @@ export const ACTION_POLICIES: Record<Action, ActionPermissionPolicy> = {
     lockScope: 'none',
     legacyRepoCoupling: 'Filtered deliveries by repo+session_id; publish excluded by member name.',
   },
-  preflight_ack_updates: {
-    action: 'preflight_ack_updates',
+  switchboard_ack_updates: {
+    action: 'switchboard_ack_updates',
     exposedOnMcp: true,
     exposedOnWebTools: false,
     accountModeEnabled: true,
@@ -214,8 +214,8 @@ export const ACTION_POLICIES: Record<Action, ActionPermissionPolicy> = {
     lockScope: 'project',
     legacyRepoCoupling: 'Filtered deliveries by repo+session_id.',
   },
-  preflight_get_project: {
-    action: 'preflight_get_project',
+  switchboard_get_project: {
+    action: 'switchboard_get_project',
     exposedOnMcp: true,
     exposedOnWebTools: false,
     accountModeEnabled: true,
@@ -226,8 +226,8 @@ export const ACTION_POLICIES: Record<Action, ActionPermissionPolicy> = {
     lockScope: 'none',
     legacyRepoCoupling: 'Returned all projects in repo; omitted project_id aggregated across all projects in repo.',
   },
-  preflight_manage_project: {
-    action: 'preflight_manage_project',
+  switchboard_manage_project: {
+    action: 'switchboard_manage_project',
     exposedOnMcp: true,
     exposedOnWebTools: false,
     accountModeEnabled: false,
@@ -238,8 +238,8 @@ export const ACTION_POLICIES: Record<Action, ActionPermissionPolicy> = {
     lockScope: 'project',
     legacyRepoCoupling: 'Allowed any human token in repo to create/update any project in repo.',
   },
-  preflight_manage_milestone: {
-    action: 'preflight_manage_milestone',
+  switchboard_manage_milestone: {
+    action: 'switchboard_manage_milestone',
     exposedOnMcp: true,
     exposedOnWebTools: true,
     accountModeEnabled: true,
@@ -250,8 +250,8 @@ export const ACTION_POLICIES: Record<Action, ActionPermissionPolicy> = {
     lockScope: 'project',
     legacyRepoCoupling: 'Checked planning_agents string list and repo.',
   },
-  preflight_manage_goal: {
-    action: 'preflight_manage_goal',
+  switchboard_manage_goal: {
+    action: 'switchboard_manage_goal',
     exposedOnMcp: true,
     exposedOnWebTools: true,
     accountModeEnabled: true,
@@ -262,8 +262,8 @@ export const ACTION_POLICIES: Record<Action, ActionPermissionPolicy> = {
     lockScope: 'project',
     legacyRepoCoupling: 'Checked planning_agents string list and repo.',
   },
-  preflight_manage_work: {
-    action: 'preflight_manage_work',
+  switchboard_manage_work: {
+    action: 'switchboard_manage_work',
     exposedOnMcp: true,
     exposedOnWebTools: true,
     accountModeEnabled: true,
@@ -274,8 +274,8 @@ export const ACTION_POLICIES: Record<Action, ActionPermissionPolicy> = {
     lockScope: 'project',
     legacyRepoCoupling: 'Cycle detection loaded all change_dependencies in repo; creator checked member name.',
   },
-  preflight_manage_claim: {
-    action: 'preflight_manage_claim',
+  switchboard_manage_claim: {
+    action: 'switchboard_manage_claim',
     exposedOnMcp: true,
     exposedOnWebTools: false,
     accountModeEnabled: true,
@@ -286,8 +286,8 @@ export const ACTION_POLICIES: Record<Action, ActionPermissionPolicy> = {
     lockScope: 'project',
     legacyRepoCoupling: 'Filtered claims and relations by repo; peer check compared member name.',
   },
-  preflight_search_findings: {
-    action: 'preflight_search_findings',
+  switchboard_search_findings: {
+    action: 'switchboard_search_findings',
     exposedOnMcp: true,
     exposedOnWebTools: false,
     accountModeEnabled: true,
@@ -298,8 +298,8 @@ export const ACTION_POLICIES: Record<Action, ActionPermissionPolicy> = {
     lockScope: 'none',
     legacyRepoCoupling: 'Omitted project_id searched entire repo; amendments query lacked project_id.',
   },
-  preflight_report_run: {
-    action: 'preflight_report_run',
+  switchboard_report_run: {
+    action: 'switchboard_report_run',
     exposedOnMcp: true,
     exposedOnWebTools: false,
     accountModeEnabled: true,
@@ -415,8 +415,8 @@ export const BACKGROUND_AND_CLIENT_POLICIES: BackgroundAndClientPolicy[] = [
   },
   {
     component: 'scripts/agent-runtime.ts',
-    scopeBoundary: 'Per-user PREFLIGHT_AGENT_TOKEN env var + project_id',
-    legacyIssue: 'Read shared .preflight/client-tokens.json file.',
-    targetRequirement: 'Support PREFLIGHT_AGENT_TOKEN without requiring client-tokens.json.',
+    scopeBoundary: 'Per-user SWITCHBOARD_AGENT_TOKEN env var + project_id',
+    legacyIssue: 'Read shared .switchboard/client-tokens.json file.',
+    targetRequirement: 'Support SWITCHBOARD_AGENT_TOKEN without requiring client-tokens.json.',
   },
 ];

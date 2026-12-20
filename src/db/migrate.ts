@@ -2,6 +2,9 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import postgres from 'postgres';
+import { applyLegacyEnv } from '../legacy.js';
+
+applyLegacyEnv();
 export async function migrate(url: string, searchPath?: string) {
   const client = postgres(url, { max: 1, onnotice: () => {}, ...(searchPath ? { connection: { search_path: searchPath } } : {}) });
   try {

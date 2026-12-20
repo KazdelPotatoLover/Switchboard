@@ -15,15 +15,15 @@ import { installAgentsBlock } from '../src/client/setup.js';
 
 describe('D2/D3 multi-user client setup and bridge journal isolation', () => {
   it('keeps shared AGENTS.md generic in accounts mode without embedding member or private project ID', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'preflight-d2-'));
+    const dir = mkdtempSync(join(tmpdir(), 'switchboard-d2-'));
     try {
       const cfg = parseConnection({
         version: 1,
-        server_url: 'https://preflight.example.com/mcp',
+        server_url: 'https://switchboard.example.com/mcp',
         project_id: randomUUID(),
         repo: 'github.com/org/shared-repo',
         member: 'alice',
-        token_env_var: 'PREFLIGHT_AGENT_TOKEN',
+        token_env_var: 'SWITCHBOARD_AGENT_TOKEN',
         instance_id: randomUUID(),
         user_id: randomUUID(),
         membership_id: randomUUID(),
@@ -34,18 +34,18 @@ describe('D2/D3 multi-user client setup and bridge journal isolation', () => {
       const agentsMd = readFileSync(join(dir, 'AGENTS.md'), 'utf8');
       expect(agentsMd).not.toContain(cfg.project_id);
       expect(agentsMd).not.toContain('alice');
-      expect(agentsMd).toContain('preflight_get_project');
+      expect(agentsMd).toContain('switchboard_get_project');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });
 
   it('halts automatic replay and reports pending count on account, membership, credential, server, or legacy journal mismatch', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'preflight-d3-'));
+    const dir = mkdtempSync(join(tmpdir(), 'switchboard-d3-'));
     try {
       const baseCtx = {
         clientId: randomUUID(),
-        serverUrl: 'https://preflight.example.com/mcp',
+        serverUrl: 'https://switchboard.example.com/mcp',
         instanceId: randomUUID(),
         userId: randomUUID(),
         membershipId: randomUUID(),
@@ -56,8 +56,8 @@ describe('D2/D3 multi-user client setup and bridge journal isolation', () => {
         member: 'alice',
       };
       const j = loadOrCreateJournal(dir, baseCtx);
-      enqueueOutbox(dir, j, 'preflight_record_feedback', randomUUID(), { content: 'pending 1' }, 'queued');
-      enqueueOutbox(dir, j, 'preflight_record_feedback', randomUUID(), { content: 'pending 2' }, 'queued');
+      enqueueOutbox(dir, j, 'switchboard_record_feedback', randomUUID(), { content: 'pending 1' }, 'queued');
+      enqueueOutbox(dir, j, 'switchboard_record_feedback', randomUUID(), { content: 'pending 2' }, 'queued');
 
       // Same context reloads cleanly
       const reloaded = loadOrCreateJournal(dir, baseCtx);
@@ -90,7 +90,7 @@ describe('D2/D3 multi-user client setup and bridge journal isolation', () => {
         clientId: randomUUID(),
         anonymous: true,
       });
-      enqueueOutbox(dir, anonOld, 'preflight_record_feedback', randomUUID(), { content: 'anon pending' }, 'queued');
+      enqueueOutbox(dir, anonOld, 'switchboard_record_feedback', randomUUID(), { content: 'anon pending' }, 'queued');
 
       const newAccountJournal = loadOrCreateJournal(dir, {
         ...baseCtx,
@@ -113,7 +113,7 @@ describe('D2/D3 multi-user client setup and bridge journal isolation', () => {
         repo: baseCtx.repo,
         member: 'alice',
       });
-      enqueueOutbox(dir, legacy, 'preflight_record_feedback', randomUUID(), { content: 'legacy pending' }, 'queued');
+      enqueueOutbox(dir, legacy, 'switchboard_record_feedback', randomUUID(), { content: 'legacy pending' }, 'queued');
       expect(() => loadOrCreateJournal(dir, { ...baseCtx, clientId: legacyId })).toThrow(JournalContextMismatchError);
     } finally {
       rmSync(dir, { recursive: true, force: true });

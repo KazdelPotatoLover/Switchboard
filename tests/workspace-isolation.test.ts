@@ -13,7 +13,7 @@ import {
 } from '../src/orchestration/workspace.js';
 
 function createTempGitRepo(): string {
-  const dir = mkdtempSync(join(tmpdir(), 'preflight-wt-test-'));
+  const dir = mkdtempSync(join(tmpdir(), 'switchboard-wt-test-'));
   execFileSync('git', ['init', '-b', 'main'], { cwd: dir });
   execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: dir });
   execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir });
@@ -28,7 +28,7 @@ function createTempGitRepo(): string {
 describe('Git worktree & test execution isolation (B3)', () => {
   it('isolates edits in run worktree without touching user dirty files, validates scope/symlinks, and runs deterministic tests', async () => {
     const repo = createTempGitRepo();
-    const outsideFile = join(tmpdir(), `preflight-outside-${Date.now()}.txt`);
+    const outsideFile = join(tmpdir(), `switchboard-outside-${Date.now()}.txt`);
     writeFileSync(outsideFile, 'outside secret', 'utf8');
     try {
       // Simulate user having uncommitted edits in their main working tree
@@ -39,7 +39,7 @@ describe('Git worktree & test execution isolation (B3)', () => {
 
       const wt = await createRunWorktree({
         repoRoot: repo,
-        worktreesDir: '.preflight/worktrees',
+        worktreesDir: '.switchboard/worktrees',
         branchPrefix: 'codex/run-',
         runId: '11111111-2222-4333-8444-555555555555',
         baseSha: baseline.head_sha,
@@ -55,14 +55,14 @@ describe('Git worktree & test execution isolation (B3)', () => {
         worktreePath: wt.worktree_path,
         baseSha: baseline.head_sha,
         allowedWritePaths: ['src'],
-        denyWritePaths: ['.env', '.preflight', '.git'],
+        denyWritePaths: ['.env', '.switchboard', '.git'],
       });
       expect(badInspect.violations.length).toBe(2);
       await expect(createCheckpointCommit({
         worktreePath: wt.worktree_path,
         baseSha: baseline.head_sha,
         allowedWritePaths: ['src'],
-        denyWritePaths: ['.env', '.preflight', '.git'],
+        denyWritePaths: ['.env', '.switchboard', '.git'],
         message: 'should fail',
       })).rejects.toThrow(/scope violations/i);
 
@@ -80,14 +80,14 @@ describe('Git worktree & test execution isolation (B3)', () => {
         worktreePath: wt.worktree_path,
         baseSha: baseline.head_sha,
         allowedWritePaths: ['src'],
-        denyWritePaths: ['.env', '.preflight', '.git'],
+        denyWritePaths: ['.env', '.switchboard', '.git'],
         message: 'feat: update value to 2',
       });
       expect(committed.committed).toBe(true);
       expect(committed.sha).not.toBe(baseline.head_sha);
 
       // Run approved deterministic test commands with sanitized env
-      process.env.PREFLIGHT_AGENT_TOKEN = 'must-not-leak-to-test';
+      process.env.SWITCHBOARD_AGENT_TOKEN = 'must-not-leak-to-test';
       const report = await runApprovedTestCommands({
         worktreePath: wt.worktree_path,
         commands: [
@@ -95,14 +95,14 @@ describe('Git worktree & test execution isolation (B3)', () => {
             id: 'check_env_and_value',
             label: 'Check value and clean env',
             command: process.execPath,
-            args: ['-e', 'const fs=require("fs"); if (process.env.PREFLIGHT_AGENT_TOKEN) process.exit(2); if (!fs.readFileSync("src/index.ts","utf8").includes("value = 2")) process.exit(3); console.log("PASS");'],
+            args: ['-e', 'const fs=require("fs"); if (process.env.SWITCHBOARD_AGENT_TOKEN) process.exit(2); if (!fs.readFileSync("src/index.ts","utf8").includes("value = 2")) process.exit(3); console.log("PASS");'],
             timeout_seconds: 15,
             env_allowlist: [],
           },
         ],
         criteriaIndices: [0],
       });
-      delete process.env.PREFLIGHT_AGENT_TOKEN;
+      delete process.env.SWITCHBOARD_AGENT_TOKEN;
 
       expect(report.overall_passed).toBe(true);
       expect(report.candidate_sha).toBe(committed.sha);

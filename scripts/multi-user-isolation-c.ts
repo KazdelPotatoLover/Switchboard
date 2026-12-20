@@ -14,7 +14,7 @@ import { collaborationMetrics } from '../src/domain/metrics.js';
 import { CollaborationService } from '../src/domain/service.js';
 
 if (!process.env.DATABASE_URL) throw new Error('DATABASE_URL is required');
-const testSchema = `preflight_iso_c_${randomUUID().replaceAll('-', '')}`;
+const testSchema = `switchboard_iso_c_${randomUUID().replaceAll('-', '')}`;
 const admin = postgres(process.env.DATABASE_URL, { max: 1, onnotice: () => {} });
 await admin.unsafe(`CREATE SCHEMA "${testSchema}"`);
 const connection = connectDatabase(process.env.DATABASE_URL, testSchema);
@@ -139,7 +139,7 @@ try {
     const sharedFp = ['ERR_PG_POOL_504'];
 
     // Create work in P, Q, and S with IDENTICAL request_id, conversation_key, intent_key, title, scope, fingerprint, and model!
-    const workP = await callOk<{ goal: { id: string }; change: { id: string; version: number }; session_id: string }>(aliceP, 'preflight_begin_work', {
+    const workP = await callOk<{ goal: { id: string }; change: { id: string; version: number }; session_id: string }>(aliceP, 'switchboard_begin_work', {
       request_id: sharedReqId, project_id: projP.id, conversation_key: sharedConvKey, intent_key: sharedIntentKey,
       title: 'Fix login pool timeout', objective: 'CANARY_P_OBJECTIVE', acceptance: ['Pool never exhausts'],
       likely_scope: sharedScope, error_fingerprints: sharedFp, model_name: 'GPT-5',
@@ -148,7 +148,7 @@ try {
     const etagSBeforeP = (await aliceWeb.req('GET', `/api/v1/atlas?project_id=${projS.id}`)).headers.get('etag');
     assert.ok(etagSBeforeP);
 
-    const workQ = await callOk<{ goal: { id: string }; change: { id: string; version: number }; session_id: string; related_work: unknown[] }>(bobQ, 'preflight_begin_work', {
+    const workQ = await callOk<{ goal: { id: string }; change: { id: string; version: number }; session_id: string; related_work: unknown[] }>(bobQ, 'switchboard_begin_work', {
       request_id: sharedReqId, project_id: projQ.id, conversation_key: sharedConvKey, intent_key: sharedIntentKey,
       title: 'Fix login pool timeout', objective: 'CANARY_Q_OBJECTIVE', acceptance: ['Pool never exhausts'],
       likely_scope: sharedScope, error_fingerprints: sharedFp, model_name: 'GPT-5',
@@ -177,24 +177,24 @@ try {
     console.log('✓ C1: DB composite foreign keys block direct cross-project writes, and identical request_id/intent keys isolate cleanly across P/Q/S');
 
     // ---- T04: Multi-client same user (Alice S1 + Alice S2) + Bob S with same model_name ----
-    const rtS1 = await callOk<{ session: { id: string }; runtime: { instance_id: string; epoch: number; version: number } }>(aliceS1, 'preflight_manage_session', {
+    const rtS1 = await callOk<{ session: { id: string }; runtime: { instance_id: string; epoch: number; version: number } }>(aliceS1, 'switchboard_manage_session', {
       request_id: randomUUID(), operation: 'open', project_id: projS.id, instance_id: randomUUID(), agent_type: 'codex-1', model_name: 'GPT-5',
     });
-    const rtS2 = await callOk<{ session: { id: string }; runtime: { instance_id: string; epoch: number; version: number } }>(aliceS2, 'preflight_manage_session', {
+    const rtS2 = await callOk<{ session: { id: string }; runtime: { instance_id: string; epoch: number; version: number } }>(aliceS2, 'switchboard_manage_session', {
       request_id: randomUUID(), operation: 'open', project_id: projS.id, instance_id: randomUUID(), agent_type: 'codex-2', model_name: 'GPT-5',
     });
-    const rtBobS = await callOk<{ session: { id: string }; runtime: { instance_id: string; epoch: number; version: number } }>(bobS, 'preflight_manage_session', {
+    const rtBobS = await callOk<{ session: { id: string }; runtime: { instance_id: string; epoch: number; version: number } }>(bobS, 'switchboard_manage_session', {
       request_id: randomUUID(), operation: 'open', project_id: projS.id, instance_id: randomUUID(), agent_type: 'claude-code', model_name: 'GPT-5',
     });
 
     // Alice's Client 2 CANNOT heartbeat or ack on behalf of Alice's Client 1!
-    assert.equal(await callErr(aliceS2, 'preflight_manage_session', {
+    assert.equal(await callErr(aliceS2, 'switchboard_manage_session', {
       request_id: randomUUID(), operation: 'heartbeat', session_id: rtS1.session.id,
       runtime_id: rtS1.runtime.instance_id, runtime_epoch: rtS1.runtime.epoch, state: 'running',
     }), 'SESSION_NOT_FOUND');
 
     // Alice Client 1 registers work in S
-    const workSA = await callOk<{ goal: { id: string; version: number }; change: { id: string; version: number }; session_id: string }>(aliceS1, 'preflight_begin_work', {
+    const workSA = await callOk<{ goal: { id: string; version: number }; change: { id: string; version: number }; session_id: string }>(aliceS1, 'switchboard_begin_work', {
       request_id: sharedReqId, project_id: projS.id, conversation_key: sharedConvKey, intent_key: sharedIntentKey,
       session_id: rtS1.session.id, runtime_id: rtS1.runtime.instance_id, runtime_epoch: rtS1.runtime.epoch,
       title: 'Fix login pool timeout', objective: 'CANARY_S_ALICE', acceptance: ['Pool recovered'],
@@ -202,22 +202,22 @@ try {
     });
 
     // BOTH Alice Client 2 (same user!) AND Bob S receive notifications about Alice Client 1's work!
-    const updatesS2 = await callOk<{ updates: { delivery_id: string; action: string }[] }>(aliceS2, 'preflight_get_updates', {
+    const updatesS2 = await callOk<{ updates: { delivery_id: string; action: string }[] }>(aliceS2, 'switchboard_get_updates', {
       session_id: rtS2.session.id, runtime_id: rtS2.runtime.instance_id, runtime_epoch: rtS2.runtime.epoch,
     });
     assert.ok(updatesS2.updates.some(u => u.action === 'change.created'), 'Same-user second client must receive updates from first client');
-    const updatesBob = await callOk<{ updates: { delivery_id: string; action: string }[] }>(bobS, 'preflight_get_updates', {
+    const updatesBob = await callOk<{ updates: { delivery_id: string; action: string }[] }>(bobS, 'switchboard_get_updates', {
       session_id: rtBobS.session.id, runtime_id: rtBobS.runtime.instance_id, runtime_epoch: rtBobS.runtime.epoch,
     });
     assert.ok(updatesBob.updates.some(u => u.action === 'change.created'), 'Bob must receive updates from Alice in S');
     // Alice Client 1 cannot ack Alice Client 2's delivery!
-    assert.equal(await callErr(aliceS1, 'preflight_ack_updates', {
+    assert.equal(await callErr(aliceS1, 'switchboard_ack_updates', {
       request_id: randomUUID(), session_id: rtS2.session.id, runtime_id: rtS2.runtime.instance_id, runtime_epoch: rtS2.runtime.epoch,
       updates: [{ delivery_id: updatesS2.updates[0]!.delivery_id, outcome: 'handled' }],
     }), 'SESSION_NOT_FOUND');
 
     // Bob registers similar work in S with the SAME conversation_key + intent_key (distinct user -> succeeds!)
-    const workSB = await callOk<{ goal: { id: string; version: number }; change: { id: string; version: number }; session_id: string; related_work: { change_id: string; high_confidence_duplicate: boolean }[] }>(bobS, 'preflight_begin_work', {
+    const workSB = await callOk<{ goal: { id: string; version: number }; change: { id: string; version: number }; session_id: string; related_work: { change_id: string; high_confidence_duplicate: boolean }[] }>(bobS, 'switchboard_begin_work', {
       request_id: sharedReqId, project_id: projS.id, conversation_key: sharedConvKey, intent_key: sharedIntentKey,
       session_id: rtBobS.session.id, runtime_id: rtBobS.runtime.instance_id, runtime_epoch: rtBobS.runtime.epoch,
       title: 'Fix login pool timeout retry', objective: 'CANARY_S_BOB', acceptance: ['Retry handles pool timeout'],
@@ -226,35 +226,35 @@ try {
     assert.ok(workSB.related_work.some(r => r.change_id === workSA.change.id && r.high_confidence_duplicate), 'Bob must discover Alice work in S');
     assert.ok(!workSB.related_work.some(r => r.change_id === workP.change.id || r.change_id === workQ.change.id), 'S must not leak P or Q work');
 
-    // Bob CANNOT modify Alice's conversation goal via preflight_update_intent!
-    assert.equal(await callErr(bobS, 'preflight_update_intent', {
+    // Bob CANNOT modify Alice's conversation goal via switchboard_update_intent!
+    assert.equal(await callErr(bobS, 'switchboard_update_intent', {
       request_id: randomUUID(), goal_id: workSA.goal.id, expected_version: workSA.goal.version, title: 'Hijacked',
       runtime_id: rtBobS.runtime.instance_id, runtime_epoch: rtBobS.runtime.epoch,
     }), 'FORBIDDEN');
 
     // Alice claims her work in S; Alice Client 2 cannot renew Client 1's lease!
-    const claimSA = await callOk<{ change: { version: number }; claim: { id: string; epoch: number } }>(aliceS1, 'preflight_manage_claim', {
+    const claimSA = await callOk<{ change: { version: number }; claim: { id: string; epoch: number } }>(aliceS1, 'switchboard_manage_claim', {
       request_id: randomUUID(), operation: 'claim', change_id: workSA.change.id, expected_version: workSA.change.version,
       session_id: rtS1.session.id, runtime_id: rtS1.runtime.instance_id, runtime_epoch: rtS1.runtime.epoch, model_name: 'GPT-5',
     });
-    assert.equal(await callErr(aliceS2, 'preflight_manage_claim', {
+    assert.equal(await callErr(aliceS2, 'switchboard_manage_claim', {
       request_id: randomUUID(), operation: 'renew', change_id: workSA.change.id,
       session_id: rtS1.session.id, lease_id: claimSA.claim.id, lease_epoch: claimSA.claim.epoch,
       runtime_id: rtS2.runtime.instance_id, runtime_epoch: rtS2.runtime.epoch,
     }), 'SESSION_NOT_FOUND');
-    assert.equal(await callErr(aliceS2, 'preflight_manage_claim', {
+    assert.equal(await callErr(aliceS2, 'switchboard_manage_claim', {
       request_id: randomUUID(), operation: 'renew', change_id: workSA.change.id,
       session_id: rtS2.session.id, lease_id: claimSA.claim.id, lease_epoch: claimSA.claim.epoch,
       runtime_id: rtS2.runtime.instance_id, runtime_epoch: rtS2.runtime.epoch,
     }), 'LEASE_REQUIRED');
 
     // Bob records explicit collaborates relation, then claims his work in S (with switched model_name)
-    await callOk(bobS, 'preflight_record_relation', {
+    await callOk(bobS, 'switchboard_record_relation', {
       request_id: randomUUID(), change_id: workSB.change.id, session_id: rtBobS.session.id,
       other_change_id: workSA.change.id, relation: 'collaborates', rationale: 'Splitting pool vs retry',
       runtime_id: rtBobS.runtime.instance_id, runtime_epoch: rtBobS.runtime.epoch,
     });
-    const claimSB = await callOk<{ change: { version: number; model_name: string }; claim: { id: string; epoch: number } }>(bobS, 'preflight_manage_claim', {
+    const claimSB = await callOk<{ change: { version: number; model_name: string }; claim: { id: string; epoch: number } }>(bobS, 'switchboard_manage_claim', {
       request_id: randomUUID(), operation: 'claim', change_id: workSB.change.id, expected_version: workSB.change.version,
       session_id: rtBobS.session.id, runtime_id: rtBobS.runtime.instance_id, runtime_epoch: rtBobS.runtime.epoch, model_name: 'Claude-Sonnet-4.5',
     });
@@ -262,7 +262,7 @@ try {
     console.log('✓ T04: multi-client same-user notifications, session/lease fencing, cross-user intent guard, and model switch verified');
 
     // ---- T05: Negative feedback, adoption, decision negotiation, owner-only human resolution, and Q isolation ----
-    const fbS = await callOk<{ finding: { id: string } }>(aliceS1, 'preflight_record_feedback', {
+    const fbS = await callOk<{ finding: { id: string } }>(aliceS1, 'switchboard_record_feedback', {
       request_id: randomUUID(), change_id: workSA.change.id, session_id: rtS1.session.id,
       content: 'CANARY_S_FEEDBACK: Increasing pool max to 100 exhausted PG memory',
       reason: 'User rejected raising pool cap beyond 20', conditions: 'PG max_connections=50',
@@ -271,24 +271,24 @@ try {
     });
 
     // Bob S sees Alice's feedback in context and records adoption
-    const ctxBobS = await callOk<{ knowledge: { findings: { id: string; content: string }[] } }>(bobS, 'preflight_get_context', {
+    const ctxBobS = await callOk<{ knowledge: { findings: { id: string; content: string }[] } }>(bobS, 'switchboard_get_context', {
       change_id: workSB.change.id, session_id: rtBobS.session.id,
     });
     assert.ok(ctxBobS.knowledge.findings.some(f => f.id === fbS.finding.id && f.content.includes('CANARY_S_FEEDBACK')));
-    await callOk(bobS, 'preflight_record_feedback_use', {
+    await callOk(bobS, 'switchboard_record_feedback_use', {
       request_id: randomUUID(), change_id: workSB.change.id, session_id: rtBobS.session.id,
       finding_id: fbS.finding.id, outcome: 'adopted', rationale: 'Will keep pool cap <= 20 and add backoff',
       runtime_id: rtBobS.runtime.instance_id, runtime_epoch: rtBobS.runtime.epoch,
     });
 
     // Bob's private project Q sees ZERO S knowledge!
-    const ctxBobQ = await callOk<{ knowledge: { findings: { content: string }[] } }>(bobQ, 'preflight_get_context', {
+    const ctxBobQ = await callOk<{ knowledge: { findings: { content: string }[] } }>(bobQ, 'switchboard_get_context', {
       change_id: workQ.change.id, session_id: workQ.session_id,
     });
     assert.equal(ctxBobQ.knowledge.findings.some(f => f.content.includes('CANARY_S')), false, 'Private Q must never read Shared S knowledge');
 
     // Decision negotiation in S -> agent_resolved; plus needs_input decision -> member cannot resolve, owner can!
-    const decWg = await callOk<{ decision: { id: string; version: number; options: { id: string; label: string }[] } }>(aliceS1, 'preflight_propose_decision', {
+    const decWg = await callOk<{ decision: { id: string; version: number; options: { id: string; label: string }[] } }>(aliceS1, 'switchboard_propose_decision', {
       request_id: randomUUID(), change_id: workSA.change.id, session_id: rtS1.session.id,
       question: 'Retry backoff strategy?', context: 'Both touch auth pool', category: 'product_behavior', urgency: 'blocking',
       options: [
@@ -299,7 +299,7 @@ try {
       runtime_id: rtS1.runtime.instance_id, runtime_epoch: rtS1.runtime.epoch,
     });
     const expOptId = decWg.decision.options.find(o => o.label === 'Exponential')!.id;
-    const rev1 = await callOk<{ decision: { version: number; status: string } }>(aliceS1, 'preflight_review_decision', {
+    const rev1 = await callOk<{ decision: { version: number; status: string } }>(aliceS1, 'switchboard_review_decision', {
       request_id: randomUUID(), change_id: workSA.change.id, session_id: rtS1.session.id,
       decision_id: decWg.decision.id, expected_version: decWg.decision.version,
       lease_id: claimSA.claim.id, lease_epoch: claimSA.claim.epoch,
@@ -307,7 +307,7 @@ try {
       evidence: { goal_alignment: 'Matches goal', constraints_check: 'Safe under 20 conns', verification: 'Unit test backoff' },
       runtime_id: rtS1.runtime.instance_id, runtime_epoch: rtS1.runtime.epoch,
     });
-    const rev2 = await callOk<{ decision: { version: number; status: string } }>(bobS, 'preflight_review_decision', {
+    const rev2 = await callOk<{ decision: { version: number; status: string } }>(bobS, 'switchboard_review_decision', {
       request_id: randomUUID(), change_id: workSB.change.id, session_id: rtBobS.session.id,
       decision_id: decWg.decision.id, expected_version: rev1.decision.version,
       lease_id: claimSB.claim.id, lease_epoch: claimSB.claim.epoch,
@@ -318,7 +318,7 @@ try {
     assert.equal(rev2.decision.status, 'agent_resolved');
 
     // Exception needs_input decision: Bob (member) gets 403; Alice (owner) gets 200
-    const decNeed = await callOk<{ decision: { id: string; version: number; options: { id: string }[] } }>(aliceS1, 'preflight_propose_decision', {
+    const decNeed = await callOk<{ decision: { id: string; version: number; options: { id: string }[] } }>(aliceS1, 'switchboard_propose_decision', {
       request_id: randomUUID(), change_id: workSA.change.id, session_id: rtS1.session.id,
       question: 'Drop legacy TLS 1.1 clients?', context: 'Goal boundary', category: 'auth_security',
       authority: 'goal_boundary', urgency: 'normal',
@@ -335,29 +335,29 @@ try {
 
     // ---- T03: Cross-project indirect ID probing across MCP & REST ----
     // Bob Q tries to reference S's change, finding, goal, decision across tools
-    assert.equal(await callErr(bobQ, 'preflight_propose_decision', {
+    assert.equal(await callErr(bobQ, 'switchboard_propose_decision', {
       request_id: randomUUID(), change_id: workQ.change.id, session_id: workQ.session_id,
       question: 'Cross project?', context: 'Probe', category: 'unknown', urgency: 'low',
       options: [{ label: 'A', description: 'A' }, { label: 'B', description: 'B' }],
       affected_change_ids: [workSA.change.id],
     }), 'CHANGE_NOT_FOUND');
-    assert.equal(await callErr(bobQ, 'preflight_record_relation', {
+    assert.equal(await callErr(bobQ, 'switchboard_record_relation', {
       request_id: randomUUID(), change_id: workQ.change.id, session_id: workQ.session_id,
       other_change_id: workSA.change.id, relation: 'related_but_distinct', rationale: 'Cross probe',
     }), 'CHANGE_NOT_FOUND');
-    assert.equal(await callErr(bobQ, 'preflight_record_feedback_use', {
+    assert.equal(await callErr(bobQ, 'switchboard_record_feedback_use', {
       request_id: randomUUID(), change_id: workQ.change.id, session_id: workQ.session_id,
       finding_id: fbS.finding.id, outcome: 'adopted', rationale: 'Cross probe',
     }), 'FINDING_NOT_FOUND');
-    assert.equal(await callErr(bobQ, 'preflight_search_findings', { project_id: projS.id }), 'PROJECT_NOT_FOUND');
-    const searchQ = await callOk<{ findings: { content: string }[] }>(bobQ, 'preflight_search_findings', { query: 'CANARY_S' });
+    assert.equal(await callErr(bobQ, 'switchboard_search_findings', { project_id: projS.id }), 'PROJECT_NOT_FOUND');
+    const searchQ = await callOk<{ findings: { content: string }[] }>(bobQ, 'switchboard_search_findings', { query: 'CANARY_S' });
     assert.equal(searchQ.findings.length, 0);
 
-    // Web REST checks: scope=repo rejected, foreign change findings 404, generic preflight_manage_project blocked
+    // Web REST checks: scope=repo rejected, foreign change findings 404, generic switchboard_manage_project blocked
     assert.equal((await bobWeb.req('GET', '/api/v1/findings?scope=repo')).status, 400);
     assert.equal((await bobWeb.req('GET', `/api/v1/findings?scope=change&change_id=${workP.change.id}`)).status, 404);
     assert.equal((await charlieWeb.req('GET', `/api/v1/findings?scope=project&project_id=${projS.id}`)).status, 404);
-    assert.equal((await aliceWeb.req('POST', '/api/v1/tools/preflight_manage_project', {
+    assert.equal((await aliceWeb.req('POST', '/api/v1/tools/switchboard_manage_project', {
       request_id: randomUUID(), operation: 'create', title: 'Bypass',
     })).status, 403);
     console.log('✓ T03: cross-project direct/indirect ID probes, search_findings, REST scope=repo, and generic tool bypass all blocked');
@@ -389,7 +389,7 @@ try {
     const workSBView = atlasAfterRemoval.changes.find((c: { id: string }) => c.id === workSB.change.id);
     assert.equal(workSBView.claim, null, 'Removed member active lease must be released');
     // Alice Client 2 takes over workSB!
-    const takeover = await callOk<{ claim: { epoch: number } }>(aliceS2, 'preflight_manage_claim', {
+    const takeover = await callOk<{ claim: { epoch: number } }>(aliceS2, 'switchboard_manage_claim', {
       request_id: randomUUID(), operation: 'claim', change_id: workSB.change.id, expected_version: workSBView.version,
       session_id: rtS2.session.id, runtime_id: rtS2.runtime.instance_id, runtime_epoch: rtS2.runtime.epoch,
     });

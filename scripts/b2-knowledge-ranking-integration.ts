@@ -74,26 +74,26 @@ try {
   };
   const [lead, alice, bob] = await Promise.all([connect(secretTokens.lead), connect(secretTokens.alice), connect(secretTokens.bob)]);
 
-  const { project: projA } = await write<{ project: typeof t.projects.$inferSelect }>(lead, 'preflight_manage_project', { operation: 'create', title: 'Project A' });
-  const { project: projB } = await write<{ project: typeof t.projects.$inferSelect }>(lead, 'preflight_manage_project', { operation: 'create', title: 'Project B' });
+  const { project: projA } = await write<{ project: typeof t.projects.$inferSelect }>(lead, 'switchboard_manage_project', { operation: 'create', title: 'Project A' });
+  const { project: projB } = await write<{ project: typeof t.projects.$inferSelect }>(lead, 'switchboard_manage_project', { operation: 'create', title: 'Project B' });
 
   // 1. Create strongly relevant historical feedback on a COMPLETED work in Project A (with null reason).
-  const oldWork = await write<BeginRes>(alice, 'preflight_begin_work', {
+  const oldWork = await write<BeginRes>(alice, 'switchboard_begin_work', {
     project_id: projA.id, conversation_key: randomUUID(), intent_key: randomUUID(),
     title: 'Fix login timeout', objective: 'Avoid auth database pool exhaustion on login',
     acceptance: ['Login succeeds under 2s'], likely_scope: ['src/auth/login.ts'], error_fingerprints: ['ETIMEDOUT_POOL'],
   });
-  const oldClaim = await write<ClaimRes>(alice, 'preflight_manage_claim', {
+  const oldClaim = await write<ClaimRes>(alice, 'switchboard_manage_claim', {
     operation: 'claim', change_id: oldWork.change.id, expected_version: oldWork.change.version, session_id: oldWork.session_id,
   });
   let oc = oldClaim.change;
   for (const status of ['implementing', 'verifying']) {
-    ({ change: oc } = await write<{ change: t.Change }>(alice, 'preflight_report_progress', {
+    ({ change: oc } = await write<{ change: t.Change }>(alice, 'switchboard_report_progress', {
       change_id: oc.id, session_id: oldWork.session_id, lease_id: oldClaim.claim.id, lease_epoch: oldClaim.claim.epoch,
       expected_version: oc.version, status, summary: status,
     }));
   }
-  await write(alice, 'preflight_report_progress', {
+  await write(alice, 'switchboard_report_progress', {
     change_id: oc.id, session_id: oldWork.session_id, lease_id: oldClaim.claim.id, lease_epoch: oldClaim.claim.epoch,
     expected_version: oc.version, status: 'completed', summary: 'Completed pool fix',
     verification: {
@@ -102,7 +102,7 @@ try {
       criteria: [{ index: 0, passed: true, evidence: 'All green' }],
     },
   });
-  const { finding: oldFeedback } = await write<{ finding: typeof t.findings.$inferSelect }>(alice, 'preflight_record_feedback', {
+  const { finding: oldFeedback } = await write<{ finding: typeof t.findings.$inferSelect }>(alice, 'switchboard_record_feedback', {
     change_id: oldWork.change.id, session_id: oldWork.session_id,
     content: 'User rejected raising global Postgres max_connections to solve login timeout',
     reason: null,
@@ -114,7 +114,7 @@ try {
 
   // Record a correction (supersedes_id) and a not_applicable use from Bob, plus bump goal definition version.
   nowMs += 3600_000;
-  const { finding: latestCorrection } = await write<{ finding: typeof t.findings.$inferSelect }>(alice, 'preflight_record_feedback', {
+  const { finding: latestCorrection } = await write<{ finding: typeof t.findings.$inferSelect }>(alice, 'switchboard_record_feedback', {
     change_id: oldWork.change.id, session_id: oldWork.session_id,
     content: 'Narrowed scope: local dev max_connections adjustment is acceptable, only prod cluster is restricted',
     reason: 'User clarified environment boundary',
@@ -125,29 +125,29 @@ try {
   });
 
   // Bump oldWork goal definition version so version_applicability.goal_definition_changed is exercised.
-  await write(alice, 'preflight_update_intent', {
+  await write(alice, 'switchboard_update_intent', {
     goal_id: oldWork.goal.id, expected_version: oldWork.goal.version,
     acceptance: ['Login succeeds under 2s', 'Pool metrics emitted'],
   });
 
   // Record a not_applicable use on oldFeedback.
-  const otherWork = await write<BeginRes>(bob, 'preflight_begin_work', {
+  const otherWork = await write<BeginRes>(bob, 'switchboard_begin_work', {
     project_id: projA.id, conversation_key: randomUUID(), intent_key: randomUUID(),
     title: 'Local seed script', objective: 'Seed local database fixtures', acceptance: ['Seed succeeds'],
     likely_scope: ['scripts/seed.ts'],
   });
-  await write(bob, 'preflight_record_feedback_use', {
+  await write(bob, 'switchboard_record_feedback_use', {
     change_id: otherWork.change.id, session_id: otherWork.session_id, finding_id: oldFeedback.id,
     outcome: 'not_applicable', rationale: 'Local seed script does not run against production RDS',
   });
 
   // 2. Insert a strongly matching finding in Project B (MUST NEVER leak into Project A).
-  const projBWork = await write<BeginRes>(alice, 'preflight_begin_work', {
+  const projBWork = await write<BeginRes>(alice, 'switchboard_begin_work', {
     project_id: projB.id, conversation_key: randomUUID(), intent_key: randomUUID(),
     title: 'Fix login timeout', objective: 'Avoid auth database pool exhaustion on login',
     acceptance: ['Login succeeds under 2s'], likely_scope: ['src/auth/login.ts'], error_fingerprints: ['ETIMEDOUT_POOL'],
   });
-  const { finding: crossProjectFinding } = await write<{ finding: typeof t.findings.$inferSelect }>(alice, 'preflight_record_feedback', {
+  const { finding: crossProjectFinding } = await write<{ finding: typeof t.findings.$inferSelect }>(alice, 'switchboard_record_feedback', {
     change_id: projBWork.change.id, session_id: projBWork.session_id,
     content: 'PROJECT_B_SECRET_FEEDBACK_DO_NOT_LEAK',
     reason: 'Cross project test', conditions: 'Project B only', basis: 'user_feedback', disposition: 'rejected',
@@ -156,7 +156,7 @@ try {
   // 3. Insert 32 unrelated newer findings in Project A (pushing oldFeedback well past top 20 by time).
   for (let i = 0; i < 32; i++) {
     nowMs += 60_000;
-    await write(bob, 'preflight_publish_findings', {
+    await write(bob, 'switchboard_publish_findings', {
       change_id: otherWork.change.id, session_id: otherWork.session_id,
       findings: [{ kind: 'observation', content: `Unrelated footer layout spacing check #${i}`, confidence: 0.6 }],
     });
@@ -164,14 +164,14 @@ try {
 
   // 4. Compare original time-sorted search top 5 vs relevance-ranked begin_work & get_context top 5.
   nowMs += 60_000;
-  const timeSorted = await call<{ findings: { id: string }[] }>(bob, 'preflight_search_findings', {
+  const timeSorted = await call<{ findings: { id: string }[] }>(bob, 'switchboard_search_findings', {
     project_id: projA.id, limit: 5,
   });
   const timeTop5Ids = timeSorted.findings.map(f => f.id);
   assert(!timeTop5Ids.includes(oldFeedback.id), 'Time-sorted top 5 should be saturated by newer unrelated findings');
   assert(!timeTop5Ids.includes(latestCorrection.id), 'Time-sorted top 5 should not include old correction');
 
-  const newBobWork = await write<BeginRes>(bob, 'preflight_begin_work', {
+  const newBobWork = await write<BeginRes>(bob, 'switchboard_begin_work', {
     project_id: projA.id, conversation_key: randomUUID(), intent_key: randomUUID(),
     title: 'Fix login timeout retries', objective: 'Prevent auth database pool exhaustion during login retries',
     acceptance: ['Login succeeds under 2s'], likely_scope: ['src/auth/login.ts'], error_fingerprints: ['ETIMEDOUT_POOL'],
@@ -194,8 +194,8 @@ try {
   assert(oldRanked.relevance_reasons.some(r => r.feature === 'scope_module'));
   assert(oldRanked.relevance_reasons.some(r => r.feature === 'error_fingerprint'));
 
-  // Verify preflight_get_context also returns the same relevance-ranked knowledge.
-  const ctx = await call<{ knowledge: { findings: RankedFinding[]; ranking_mode: string } }>(bob, 'preflight_get_context', {
+  // Verify switchboard_get_context also returns the same relevance-ranked knowledge.
+  const ctx = await call<{ knowledge: { findings: RankedFinding[]; ranking_mode: string } }>(bob, 'switchboard_get_context', {
     change_id: newBobWork.change.id, session_id: newBobWork.session_id,
   });
   assert.equal(ctx.knowledge.ranking_mode, 'relevance');

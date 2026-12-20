@@ -10,11 +10,11 @@ import { appendFileSync, existsSync, readFileSync, writeFileSync, mkdirSync } fr
 import { dirname, resolve } from 'node:path';
 
 if (process.env.MOCK_ACP_ASSERT_CLEAN_ENV === '1') {
-  if (process.env.PREFLIGHT_AGENT_TOKEN || process.env.COMPANY_GPT_API_KEY) {
+  if (process.env.SWITCHBOARD_AGENT_TOKEN || process.env.COMPANY_GPT_API_KEY) {
     process.stderr.write('SECRET_ENV_LEAKED\n');
     process.exit(99);
   }
-  if (process.env.PREFLIGHT_ORCHESTRATION_SUBAGENT !== '1') {
+  if (process.env.SWITCHBOARD_ORCHESTRATION_SUBAGENT !== '1') {
     process.stderr.write('MISSING_ANTI_RECURSION_FLAG\n');
     process.exit(98);
   }

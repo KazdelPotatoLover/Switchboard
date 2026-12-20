@@ -13,7 +13,7 @@ import { migrate } from '../src/db/migrate.js';
 import { CollaborationService } from '../src/domain/service.js';
 
 if (!process.env.DATABASE_URL) throw new Error('DATABASE_URL is required');
-const testSchema = `preflight_ui_t07_${randomUUID().replaceAll('-', '')}`;
+const testSchema = `switchboard_ui_t07_${randomUUID().replaceAll('-', '')}`;
 const admin = postgres(process.env.DATABASE_URL, { max: 1, onnotice: () => {} });
 await admin.unsafe(`CREATE SCHEMA "${testSchema}"`);
 const connection = connectDatabase(process.env.DATABASE_URL, testSchema);
@@ -51,7 +51,7 @@ try {
 
   browser = await chromium.launch({
     headless: true,
-    ...(process.env.PREFLIGHT_CHROMIUM_PATH ? { executablePath: process.env.PREFLIGHT_CHROMIUM_PATH } : {}),
+    ...(process.env.SWITCHBOARD_CHROMIUM_PATH ? { executablePath: process.env.SWITCHBOARD_CHROMIUM_PATH } : {}),
   });
   const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
   const page = await context.newPage();
@@ -68,7 +68,7 @@ try {
   await page.click('#account-register-form button.primary');
   await page.waitForSelector('#workspace:not([hidden])');
   await page.waitForSelector('#empty-canvas:not([hidden])');
-  assert.ok((await page.textContent('#empty-canvas'))?.includes('欢迎使用 Preflight'));
+  assert.ok((await page.textContent('#empty-canvas'))?.includes('欢迎使用 Switchboard'));
 
   // 2. Alice creates Private Project P and Shared Project S with same repo
   await page.click('#new-project');
@@ -104,7 +104,7 @@ try {
     requestInit: { headers: { Authorization: `Bearer ${issuedToken}` } },
   }));
   await mcpS.callTool({
-    name: 'preflight_begin_work',
+    name: 'switchboard_begin_work',
     arguments: {
       request_id: randomUUID(), project_id: projectSId, conversation_key: randomUUID(), intent_key: randomUUID(),
       title: 'SHARED_S_CANVAS_WORK', objective: 'Visible in Shared S', acceptance: ['Tests pass'],
@@ -121,7 +121,7 @@ try {
     requestInit: { headers: { Authorization: `Bearer ${pCred.token}` } },
   }));
   await mcpP.callTool({
-    name: 'preflight_begin_work',
+    name: 'switchboard_begin_work',
     arguments: {
       request_id: randomUUID(), project_id: projectPId, conversation_key: randomUUID(), intent_key: randomUUID(),
       title: 'PRIVATE_P_SECRET_WORK', objective: 'Only Alice in P', acceptance: ['Secret'],

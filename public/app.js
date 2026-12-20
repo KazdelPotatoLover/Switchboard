@@ -622,7 +622,7 @@ function renderCanvas(force = false) {
     const card = el("div", "empty-card");
     if (!hasProjects) {
       if (authMode === "accounts") {
-        card.append(el("h2", "", "欢迎使用 Preflight"));
+        card.append(el("h2", "", "欢迎使用 Switchboard"));
         card.append(el("p", "", "项目默认私有。创建你的第一个项目并绑定仓库，或接受同伴的项目邀请即可开始在编程对话中协作。"));
         const actions = el("div", "list-card-actions");
         const btn = el("button", "primary", "＋ 新建第一个私有项目");
@@ -1362,7 +1362,7 @@ function renderAccountsOnboardingDrawer(body) {
     const reveal = el("div", "token-reveal");
     reveal.append(el("h4", "", `新凭据已签发（${issuedTokenBanner.label}）— 仅显示这一次！`));
     reveal.append(el("code", "", issuedTokenBanner.token));
-    const setupCmd = `export PREFLIGHT_AGENT_TOKEN=${JSON.stringify(issuedTokenBanner.token)}\nnpm run client:setup -- --cwd /path/to/your-repo --server ${mcpUrl} --force`;
+    const setupCmd = `export SWITCHBOARD_AGENT_TOKEN=${JSON.stringify(issuedTokenBanner.token)}\nnpm run client:setup -- --cwd /path/to/your-repo --server ${mcpUrl} --force`;
     const row = el("div", "list-card-actions");
     const copyTok = el("button", "primary compact-btn", "复制令牌");
     copyTok.addEventListener("click", () => copyText(issuedTokenBanner.token, "已复制 Agent 令牌"));
@@ -1840,7 +1840,7 @@ function renderOrchestrationDrawer(body) {
   if (orchSubtab === "config") {
     const sec = el("section", "drawer-section");
     sec.append(el("h3", "", "脱敏模型与角色配置"));
-    sec.append(el("p", "small muted", "个人模型账号与本机配置保存在开发机 .preflight/orchestration.json，网页仅展示运行上报的脱敏摘要（不含密钥与本地路径）。"));
+    sec.append(el("p", "small muted", "个人模型账号与本机配置保存在开发机 .switchboard/orchestration.json，网页仅展示运行上报的脱敏摘要（不含密钥与本地路径）。"));
     const runs = orchestrationRunsData?.runs ?? [];
     const snap = runs.find((r) => r.config_snapshot && Object.keys(r.config_snapshot).length > 0)?.config_snapshot ?? null;
     if (!snap) {
@@ -2958,7 +2958,7 @@ $("account-register-form").addEventListener("submit", async (event) => {
     fittedOnce = false;
     movedByUser = false;
     await refresh();
-    message("账号创建成功，欢迎使用 Preflight！");
+    message("账号创建成功，欢迎使用 Switchboard！");
   } catch (error) {
     message(error.message, true);
   } finally {
@@ -3063,7 +3063,7 @@ $("manage-form").addEventListener("submit", async (e) => {
       form.dataset.requestId = newRequestId();
       form.dataset.fingerprint = fingerprint;
     }
-    const saved = await api("/api/v1/tools/preflight_manage_project", { ...input, request_id: form.dataset.requestId });
+    const saved = await api("/api/v1/tools/switchboard_manage_project", { ...input, request_id: form.dataset.requestId });
     $("manage-dialog").close();
     fittedOnce = false;
     movedByUser = false;

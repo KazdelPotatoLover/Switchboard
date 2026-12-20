@@ -1,11 +1,12 @@
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, resolve } from 'node:path';
 import { z } from 'zod';
+import { resolveStateRelative } from '../legacy.js';
 
-export const CONNECTION_RELATIVE_PATH = join('.preflight', 'connection.json');
-export const SESSIONS_RELATIVE_DIR = join('.preflight', 'client-sessions');
+export const CONNECTION_RELATIVE_PATH = '.switchboard/connection.json';
+export const SESSIONS_RELATIVE_DIR = '.switchboard/client-sessions';
 
 export const connectionSchema = z.object({
   version: z.literal(1),
@@ -16,7 +17,7 @@ export const connectionSchema = z.object({
   project_id: z.uuid(),
   repo: z.string().trim().min(1).max(200),
   member: z.string().trim().min(1).max(100),
-  token_env_var: z.string().regex(/^[A-Z_][A-Z0-9_]*$/, 'token_env_var must be an uppercase environment variable name').default('PREFLIGHT_AGENT_TOKEN'),
+  token_env_var: z.string().regex(/^[A-Z_][A-Z0-9_]*$/, 'token_env_var must be an uppercase environment variable name').default('SWITCHBOARD_AGENT_TOKEN'),
   instance_id: z.uuid().optional(),
   user_id: z.uuid().optional(),
   membership_id: z.uuid().optional(),
@@ -64,7 +65,7 @@ export function atomicWritePrivateFile(filePath: string, content: string): void 
 }
 
 export function connectionPath(cwd: string): string {
-  return resolve(cwd, CONNECTION_RELATIVE_PATH);
+  return resolve(cwd, resolveStateRelative(cwd, CONNECTION_RELATIVE_PATH));
 }
 
 export function parseConnection(raw: unknown): ConnectionConfig {
@@ -73,7 +74,7 @@ export function parseConnection(raw: unknown): ConnectionConfig {
 
 export function readConnection(cwd: string): ConnectionConfig {
   const file = connectionPath(cwd);
-  if (!existsSync(file)) throw new Error(`Preflight connection file not found at ${CONNECTION_RELATIVE_PATH}`);
+  if (!existsSync(file)) throw new Error(`Switchboard connection file not found at ${CONNECTION_RELATIVE_PATH}`);
   let parsed: unknown;
   try {
     parsed = JSON.parse(readFileSync(file, 'utf8'));
@@ -122,9 +123,9 @@ export function detectGitRemoteRepo(cwd: string): string | null {
   }
 }
 
-export function isPreflightIgnored(cwd: string): boolean {
+export function isSwitchboardIgnored(cwd: string): boolean {
   try {
-    execFileSync('git', ['check-ignore', '-q', '.preflight/connection.json'], { cwd, stdio: 'ignore' });
+    execFileSync('git', ['check-ignore', '-q', resolveStateRelative(cwd, CONNECTION_RELATIVE_PATH)], { cwd, stdio: 'ignore' });
     return true;
   } catch {
     return false;
@@ -133,7 +134,7 @@ export function isPreflightIgnored(cwd: string): boolean {
 
 export function conversationStatePath(cwd: string, conversationKey: string): string {
   z.uuid().parse(conversationKey);
-  return resolve(cwd, SESSIONS_RELATIVE_DIR, `${conversationKey}.json`);
+  return resolve(cwd, resolveStateRelative(cwd, SESSIONS_RELATIVE_DIR), `${conversationKey}.json`);
 }
 
 export function loadOrCreateConversation(

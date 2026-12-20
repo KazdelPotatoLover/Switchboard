@@ -92,19 +92,19 @@ try {
   }
 
   // Create two active projects with planning_agents = [].
-  const { project: projA } = await write<{ project: typeof t.projects.$inferSelect }>(lead, 'preflight_manage_project', {
+  const { project: projA } = await write<{ project: typeof t.projects.$inferSelect }>(lead, 'switchboard_manage_project', {
     operation: 'create', title: 'Project A', description: 'Zero planning_agents project', planning_agents: [],
   });
-  const { project: projB } = await write<{ project: typeof t.projects.$inferSelect }>(lead, 'preflight_manage_project', {
+  const { project: projB } = await write<{ project: typeof t.projects.$inferSelect }>(lead, 'switchboard_manage_project', {
     operation: 'create', title: 'Project B', description: 'Separate project for isolation check', planning_agents: [],
   });
 
   // Old register_goal behavior stays unchanged.
-  const { goal: backlogGoal } = await write<{ goal: typeof t.goals.$inferSelect }>(alice, 'preflight_register_goal', {
+  const { goal: backlogGoal } = await write<{ goal: typeof t.goals.$inferSelect }>(alice, 'switchboard_register_goal', {
     project_id: projA.id, title: 'Manual backlog goal', objective: 'Legacy entry', acceptance: ['Done'],
   });
   assert.equal(backlogGoal.plan_state, 'backlog');
-  await fails(alice, 'preflight_register_goal', {
+  await fails(alice, 'switchboard_register_goal', {
     project_id: projA.id, title: 'Forbidden ready', objective: 'Should fail without planning authority', acceptance: ['Done'], plan_state: 'ready',
   }, 'FORBIDDEN');
 
@@ -123,7 +123,7 @@ try {
     error_fingerprints: ['LOGIN_POOL_TIMEOUT'],
     agent_type: 'codex', model_name: 'model-planner',
   };
-  const started = await call<BeginWorkResult>(alice, 'preflight_begin_work', beginPayload);
+  const started = await call<BeginWorkResult>(alice, 'switchboard_begin_work', beginPayload);
   assert.equal(started.goal.plan_state, 'ready');
   assert.equal(started.goal.origin_source, 'agent_report');
   assert.equal(started.goal.origin_member, 'alice');
@@ -138,12 +138,12 @@ try {
   assert.equal(started.next_action, 'review_context');
 
   // Same request_id retry -> exact replay.
-  const sameReqReplay = await call<BeginWorkResult>(alice, 'preflight_begin_work', beginPayload);
+  const sameReqReplay = await call<BeginWorkResult>(alice, 'switchboard_begin_work', beginPayload);
   assert.equal(sameReqReplay.goal.id, started.goal.id);
   assert.equal(sameReqReplay.change.id, started.change.id);
 
   // Different request_id, same intent & same content -> idempotent return without duplicate rows.
-  const diffReqReplay = await write<BeginWorkResult>(alice, 'preflight_begin_work', {
+  const diffReqReplay = await write<BeginWorkResult>(alice, 'switchboard_begin_work', {
     ...beginPayload,
     request_id: randomUUID(),
   });
@@ -151,7 +151,7 @@ try {
   assert.equal(diffReqReplay.change.id, started.change.id);
 
   // Different request_id, same intent & changed content -> INTENT_CONFLICT.
-  await fails(alice, 'preflight_begin_work', {
+  await fails(alice, 'switchboard_begin_work', {
     ...beginPayload,
     request_id: randomUUID(),
     title: 'Fix login timeout differently',
@@ -159,34 +159,34 @@ try {
   console.log('✓ Conversation entry works with planning_agents=[]; retries idempotent; changed intent returns INTENT_CONFLICT');
 
   // 3. Permission isolation.
-  await fails(bob, 'preflight_update_intent', { goal_id: started.goal.id, expected_version: started.goal.version, title: 'Hijack' }, 'FORBIDDEN');
-  await fails(alice, 'preflight_update_intent', { goal_id: legacyGoalId, expected_version: 1, title: 'Edit legacy' }, 'FORBIDDEN');
-  await fails(alice, 'preflight_update_intent', { goal_id: backlogGoal.id, expected_version: backlogGoal.version, plan_state: 'ready' }, 'FORBIDDEN');
-  await fails(lead, 'preflight_begin_work', { ...beginPayload, request_id: randomUUID(), intent_key: randomUUID() }, 'FORBIDDEN');
-  await fails(outsider, 'preflight_begin_work', { ...beginPayload, request_id: randomUUID(), intent_key: randomUUID() }, 'PROJECT_NOT_FOUND');
-  await fails(outsider, 'preflight_update_intent', { goal_id: started.goal.id, expected_version: started.goal.version, title: 'Foreign' }, 'GOAL_NOT_FOUND');
+  await fails(bob, 'switchboard_update_intent', { goal_id: started.goal.id, expected_version: started.goal.version, title: 'Hijack' }, 'FORBIDDEN');
+  await fails(alice, 'switchboard_update_intent', { goal_id: legacyGoalId, expected_version: 1, title: 'Edit legacy' }, 'FORBIDDEN');
+  await fails(alice, 'switchboard_update_intent', { goal_id: backlogGoal.id, expected_version: backlogGoal.version, plan_state: 'ready' }, 'FORBIDDEN');
+  await fails(lead, 'switchboard_begin_work', { ...beginPayload, request_id: randomUUID(), intent_key: randomUUID() }, 'FORBIDDEN');
+  await fails(outsider, 'switchboard_begin_work', { ...beginPayload, request_id: randomUUID(), intent_key: randomUUID() }, 'PROJECT_NOT_FOUND');
+  await fails(outsider, 'switchboard_update_intent', { goal_id: started.goal.id, expected_version: started.goal.version, title: 'Foreign' }, 'GOAL_NOT_FOUND');
   console.log('✓ Ownership, legacy goal, human role and repository boundaries enforced');
 
   // 4. alice reads context, claims, publishes finding, and completes; bob starts related work in same project and sees completed evidence + project knowledge.
-  const ctx = await call<{ goal: typeof t.goals.$inferSelect; current_change: t.Change }>(alice, 'preflight_get_context', {
+  const ctx = await call<{ goal: typeof t.goals.$inferSelect; current_change: t.Change }>(alice, 'switchboard_get_context', {
     change_id: started.change.id, session_id: started.session_id,
   });
   assert.equal(ctx.goal.id, started.goal.id);
-  const claimed = await write<ClaimResult>(alice, 'preflight_manage_claim', {
+  const claimed = await write<ClaimResult>(alice, 'switchboard_manage_claim', {
     operation: 'claim', model_name: 'model-builder', change_id: started.change.id, expected_version: started.change.version, session_id: started.session_id,
   });
   assert.equal(claimed.change.model_name, 'model-builder');
-  await write(alice, 'preflight_publish_findings', {
+  await write(alice, 'switchboard_publish_findings', {
     change_id: started.change.id, session_id: started.session_id,
     findings: [{ kind: 'root_cause', content: 'Pool client leaked on rejected auth retry', confidence: 0.95 }],
   });
   // Put an unrelated finding in Project B to verify project isolation.
-  const projBWork = await write<BeginWorkResult>(bob, 'preflight_begin_work', {
+  const projBWork = await write<BeginWorkResult>(bob, 'switchboard_begin_work', {
     project_id: projB.id, conversation_key: randomUUID(), intent_key: randomUUID(),
     title: 'Fix login timeout', objective: 'Other project', acceptance: ['Done'],
     likely_scope: ['src/auth/login.ts'], error_fingerprints: ['LOGIN_POOL_TIMEOUT'],
   });
-  await write(bob, 'preflight_publish_findings', {
+  await write(bob, 'switchboard_publish_findings', {
     change_id: projBWork.change.id, session_id: projBWork.session_id,
     findings: [{ kind: 'observation', content: 'Project B private finding', confidence: 0.9 }],
   });
@@ -194,7 +194,7 @@ try {
   // Complete alice's task.
   let currentChange = claimed.change;
   for (const status of ['implementing', 'verifying', 'completed']) {
-    const res = await write<{ change: t.Change }>(alice, 'preflight_report_progress', {
+    const res = await write<{ change: t.Change }>(alice, 'switchboard_report_progress', {
       change_id: currentChange.id, session_id: started.session_id,
       lease_id: claimed.claim.id, lease_epoch: claimed.claim.epoch,
       expected_version: currentChange.version, status, summary: `Moved to ${status}`,
@@ -235,7 +235,7 @@ try {
   assert.equal((await collaborationMetrics(connection.db, repo, projB.id)).totals.reported_extra_user_actions, null);
 
   // Same conversation_key & intent_key used by bob does NOT collide with alice, and sees alice's completed work + finding, NOT Project B.
-  const bobSameKey = await write<BeginWorkResult>(bob, 'preflight_begin_work', {
+  const bobSameKey = await write<BeginWorkResult>(bob, 'switchboard_begin_work', {
     project_id: projA.id, conversation_key: convA, intent_key: intentA,
     title: 'Fix login timeout', objective: 'Investigate login timeout for bob', acceptance: ['Verified'],
     likely_scope: ['src/auth/login.ts'], error_fingerprints: ['LOGIN_POOL_TIMEOUT'],
@@ -253,12 +253,12 @@ try {
 
   // 5. Concurrent begin_work preserves both identities and second transaction sees first.
   const [conc1, conc2] = await Promise.all([
-    write<BeginWorkResult>(alice, 'preflight_begin_work', {
+    write<BeginWorkResult>(alice, 'switchboard_begin_work', {
       project_id: projA.id, conversation_key: randomUUID(), intent_key: randomUUID(),
       title: 'Refactor session store', objective: 'Split store adapter', acceptance: ['Tests green'],
       likely_scope: ['src/session/store.ts'], error_fingerprints: ['STORE_RACE'],
     }),
-    write<BeginWorkResult>(bob, 'preflight_begin_work', {
+    write<BeginWorkResult>(bob, 'switchboard_begin_work', {
       project_id: projA.id, conversation_key: randomUUID(), intent_key: randomUUID(),
       title: 'Refactor session store', objective: 'Clean up store adapter', acceptance: ['Tests green'],
       likely_scope: ['src/session/store.ts'], error_fingerprints: ['STORE_RACE'],
@@ -275,24 +275,24 @@ try {
   console.log('✓ Concurrent begin_work keeps distinct identities, never auto-claims, and exposes peer candidate');
 
   // 6. Acceptance change invalidates old verification; pause/cancel blocks claims and emits control event; runtime fencing respected.
-  const bobClaim = await write<ClaimResult>(bob, 'preflight_manage_claim', {
+  const bobClaim = await write<ClaimResult>(bob, 'switchboard_manage_claim', {
     operation: 'claim', change_id: bobSameKey.change.id, expected_version: bobSameKey.change.version, session_id: bobSameKey.session_id,
   });
   let bobChange = bobClaim.change;
   for (const status of ['implementing', 'verifying']) {
-    ({ change: bobChange } = await write<{ change: t.Change }>(bob, 'preflight_report_progress', {
+    ({ change: bobChange } = await write<{ change: t.Change }>(bob, 'switchboard_report_progress', {
       change_id: bobChange.id, session_id: bobSameKey.session_id,
       lease_id: bobClaim.claim.id, lease_epoch: bobClaim.claim.epoch,
       expected_version: bobChange.version, status, summary: `Moved to ${status}`,
     }));
   }
-  const { goal: updatedBobGoal } = await write<{ goal: typeof t.goals.$inferSelect }>(bob, 'preflight_update_intent', {
+  const { goal: updatedBobGoal } = await write<{ goal: typeof t.goals.$inferSelect }>(bob, 'switchboard_update_intent', {
     goal_id: bobSameKey.goal.id, expected_version: bobSameKey.goal.version,
     acceptance: ['Verified', 'Added regression test'],
   });
   assert.equal(updatedBobGoal.definition_version, bobSameKey.goal.definition_version + 1);
   // Attempting to complete against stale goal_definition_version fails (blocked by replan_required).
-  await fails(bob, 'preflight_report_progress', {
+  await fails(bob, 'switchboard_report_progress', {
     change_id: bobChange.id, session_id: bobSameKey.session_id,
     lease_id: bobClaim.claim.id, lease_epoch: bobClaim.claim.epoch,
     expected_version: bobChange.version, status: 'completed', summary: 'Old verification',
@@ -304,36 +304,36 @@ try {
   }, 'WORK_BLOCKED');
 
   // Subscribed runtime receives goal.updated control event on pause, and stale runtime epoch is fenced.
-  const rt = await write<OpenResult>(alice, 'preflight_manage_session', {
+  const rt = await write<OpenResult>(alice, 'switchboard_manage_session', {
     operation: 'open', project_id: projA.id, instance_id: randomUUID(),
   });
   const rtId = { session_id: rt.session.id, runtime_id: rt.runtime.instance_id, runtime_epoch: rt.runtime.epoch };
-  const rtWork = await write<BeginWorkResult>(alice, 'preflight_begin_work', {
+  const rtWork = await write<BeginWorkResult>(alice, 'switchboard_begin_work', {
     ...rtId, project_id: projA.id, conversation_key: randomUUID(), intent_key: randomUUID(),
     title: 'Controlled runtime conversation task', objective: 'Test fencing', acceptance: ['Pass'],
   });
-  const { goal: pausedRtGoal } = await write<{ goal: typeof t.goals.$inferSelect }>(alice, 'preflight_update_intent', {
+  const { goal: pausedRtGoal } = await write<{ goal: typeof t.goals.$inferSelect }>(alice, 'switchboard_update_intent', {
     ...rtId, goal_id: rtWork.goal.id, expected_version: rtWork.goal.version, plan_state: 'paused',
   });
   assert.equal(pausedRtGoal.plan_state, 'paused');
-  await fails(alice, 'preflight_manage_claim', {
+  await fails(alice, 'switchboard_manage_claim', {
     ...rtId, operation: 'claim', change_id: rtWork.change.id, expected_version: rtWork.change.version,
   }, 'GOAL_NOT_READY');
-  const updates = await call<{ updates: { action: string; aggregate_id: string; entity_version: number }[] }>(alice, 'preflight_get_updates', rtId);
+  const updates = await call<{ updates: { action: string; aggregate_id: string; entity_version: number }[] }>(alice, 'switchboard_get_updates', rtId);
   assert(updates.updates.some(u => u.action === 'goal.updated' && u.aggregate_id === rtWork.goal.id && u.entity_version === pausedRtGoal.version));
 
   // Stale runtime epoch & wrong project runtime are rejected.
-  await fails(alice, 'preflight_begin_work', {
+  await fails(alice, 'switchboard_begin_work', {
     ...rtId, project_id: projB.id, conversation_key: randomUUID(), intent_key: randomUUID(),
     title: 'Wrong project', objective: 'Mismatch', acceptance: ['Fail'],
   }, 'RUNTIME_PROJECT_MISMATCH');
   instant += 120001;
   await service.maintain();
-  const recovered = await write<{ runtime: typeof t.runtimes.$inferSelect }>(alice, 'preflight_manage_session', {
+  const recovered = await write<{ runtime: typeof t.runtimes.$inferSelect }>(alice, 'switchboard_manage_session', {
     operation: 'recover', session_id: rt.session.id, instance_id: randomUUID(), expected_version: rt.runtime.version,
   });
   assert.equal(recovered.runtime.epoch, 2);
-  await fails(alice, 'preflight_update_intent', {
+  await fails(alice, 'switchboard_update_intent', {
     ...rtId, goal_id: rtWork.goal.id, expected_version: pausedRtGoal.version, plan_state: 'cancelled',
   }, 'RUNTIME_STALE');
   console.log('✓ Acceptance change invalidates stale completion; pause blocks claims & delivers control update; runtime fencing preserved');

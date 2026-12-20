@@ -1,4 +1,4 @@
-// Pure layout engine for the Preflight multi-agent collaboration canvas.
+// Pure layout engine for the Switchboard multi-agent collaboration canvas.
 // Deterministic left-to-right layered DAG layout, hotspot file hub aggregation
 // (linear O(N) edges instead of O(N^2)), alert grading aligned with B1 relations,
 // bounded edge/label geometry, CJK-aware line wrapping, zero DOM dependencies.

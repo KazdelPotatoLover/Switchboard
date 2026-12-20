@@ -67,7 +67,7 @@ export function createApp(options: AppOptions) {
 
   const app = new Hono<AppEnvironment>();
   const loginSessions = new Map<string, { token: string; expires: number }>();
-  const cookieName = 'preflight_session';
+  const cookieName = 'switchboard_session';
   const allowedHosts = (options.allowedHosts ?? ['localhost', '127.0.0.1']).map(h => h.toLowerCase());
 
   const clientIp = (c: Context<AppEnvironment>): string => {
@@ -663,7 +663,7 @@ export function createApp(options: AppOptions) {
   // ---- Shared Board & Collaboration Routes ----
 
   app.get('/api/v1/atlas', async c => {
-    const query = schemas.preflight_get_project.parse(c.req.query());
+    const query = schemas.switchboard_get_project.parse(c.req.query());
     let actor: Actor;
     if (authMode === 'accounts') {
       const { projectAccess: pa, web } = requireAccountsMode(c);
@@ -679,11 +679,11 @@ export function createApp(options: AppOptions) {
       const etag = await options.service.atlasFingerprint(actor, query.project_id);
       c.header('ETag', etag);
       if (ifNoneMatch === etag) return c.body(null, 304);
-      return c.json({ data: await options.service.execute(actor, 'preflight_get_project', query), meta: { request_id: c.get('requestId') } });
+      return c.json({ data: await options.service.execute(actor, 'switchboard_get_project', query), meta: { request_id: c.get('requestId') } });
     }
     const [etag, data] = await Promise.all([
       options.service.atlasFingerprint(actor, query.project_id),
-      options.service.execute(actor, 'preflight_get_project', query),
+      options.service.execute(actor, 'switchboard_get_project', query),
     ]);
     c.header('ETag', etag);
     return c.json({ data, meta: { request_id: c.get('requestId') } });
@@ -759,7 +759,7 @@ export function createApp(options: AppOptions) {
     } else {
       actor = c.get('actor')!;
     }
-    return c.json({ data: await options.service.execute(actor, 'preflight_get_context', q), meta: { request_id: c.get('requestId') } });
+    return c.json({ data: await options.service.execute(actor, 'switchboard_get_context', q), meta: { request_id: c.get('requestId') } });
   });
 
   app.post('/api/v1/tools/:action', async c => {

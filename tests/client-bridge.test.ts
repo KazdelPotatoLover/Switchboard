@@ -18,13 +18,13 @@ import { BRIDGE_CAPABILITIES, BridgeLifecycle } from '../src/client/lifecycle.js
 
 describe('A2 bridge journal and lifecycle boundaries', () => {
   it('classifies safe summary outbox tools separately from stateful tools and writes 0600 redacted journals', () => {
-    expect(SAFE_OUTBOX_TOOLS.has('preflight_begin_work')).toBe(true);
-    expect(SAFE_OUTBOX_TOOLS.has('preflight_record_feedback')).toBe(true);
-    expect(SAFE_OUTBOX_TOOLS.has('preflight_report_progress')).toBe(false);
-    expect(STATEFUL_NO_REPLAY_TOOLS.has('preflight_report_progress')).toBe(true);
-    expect(STATEFUL_NO_REPLAY_TOOLS.has('preflight_manage_claim')).toBe(true);
+    expect(SAFE_OUTBOX_TOOLS.has('switchboard_begin_work')).toBe(true);
+    expect(SAFE_OUTBOX_TOOLS.has('switchboard_record_feedback')).toBe(true);
+    expect(SAFE_OUTBOX_TOOLS.has('switchboard_report_progress')).toBe(false);
+    expect(STATEFUL_NO_REPLAY_TOOLS.has('switchboard_report_progress')).toBe(true);
+    expect(STATEFUL_NO_REPLAY_TOOLS.has('switchboard_manage_claim')).toBe(true);
 
-    const dir = mkdtempSync(join(tmpdir(), 'preflight-a2-'));
+    const dir = mkdtempSync(join(tmpdir(), 'switchboard-a2-'));
     try {
       const projectId = randomUUID();
       const j = loadOrCreateJournal(dir, { projectId, repo: 'owner/repo', member: 'codex' });
@@ -32,7 +32,7 @@ describe('A2 bridge journal and lifecycle boundaries', () => {
       expect(statSync(file).mode & 0o777).toBe(0o600);
 
       const reqId = randomUUID();
-      const entry = enqueueOutbox(dir, j, 'preflight_record_feedback', reqId, {
+      const entry = enqueueOutbox(dir, j, 'switchboard_record_feedback', reqId, {
         request_id: reqId,
         runtime_id: randomUUID(),
         runtime_epoch: 1,

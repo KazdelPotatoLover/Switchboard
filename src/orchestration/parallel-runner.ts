@@ -152,7 +152,7 @@ export async function executeParallelWaves(params: {
   let cumulativeSha = journal.candidate_sha ?? journal.base_sha;
   let cumulativeWt: ManagedWorktree | undefined = params.existingWorktree;
   const implArtifacts: ImplementationArtifact[] = [];
-  const capacityWaitTimeoutMs = params.capacityWaitTimeoutMs ?? Number(process.env.PREFLIGHT_ORCH_CAPACITY_WAIT_MS ?? 120_000);
+  const capacityWaitTimeoutMs = params.capacityWaitTimeoutMs ?? Number(process.env.SWITCHBOARD_ORCH_CAPACITY_WAIT_MS ?? 120_000);
 
   for (const wave of waves) {
     const preWave = await checkControl();

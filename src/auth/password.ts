@@ -143,7 +143,7 @@ export async function verifyPassword(password: string, encoded: string): Promise
 
 let cachedDummyHash: Promise<string> | null = null;
 export async function dummyVerifyPassword(password: string): Promise<void> {
-  cachedDummyHash ??= hashPassword('preflight-dummy-timing-equalizer-password');
+  cachedDummyHash ??= hashPassword('switchboard-dummy-timing-equalizer-password');
   const dummy = await cachedDummyHash;
   await verifyPassword(password || 'dummy', dummy);
 }

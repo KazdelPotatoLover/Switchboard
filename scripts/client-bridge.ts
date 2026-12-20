@@ -1,6 +1,9 @@
 import { resolve } from 'node:path';
 import { readConnection } from '../src/client/connection.js';
-import { PreflightStdioBridge } from '../src/client/bridge.js';
+import { SwitchboardStdioBridge } from '../src/client/bridge.js';
+import { applyLegacyEnv } from '../src/legacy.js';
+
+applyLegacyEnv();
 
 function parseFlags(argv: string[]) {
   const flags: Record<string, string> = {};
@@ -20,14 +23,14 @@ async function main() {
   const conn = readConnection(cwd);
   const token = process.env[conn.token_env_var] ?? '';
   if (!token) {
-    process.stderr.write(`[preflight-bridge] Missing token in environment variable ${conn.token_env_var}\n`);
+    process.stderr.write(`[switchboard-bridge] Missing token in environment variable ${conn.token_env_var}\n`);
     process.exit(1);
   }
-  const bridge = new PreflightStdioBridge({
+  const bridge = new SwitchboardStdioBridge({
     cwd,
     token,
     clientId: flags['client-id'],
-    modelName: flags.model ?? process.env.PREFLIGHT_MODEL_NAME,
+    modelName: flags.model ?? process.env.SWITCHBOARD_MODEL_NAME,
     heartbeatMs: flags['heartbeat-ms'] ? Number(flags['heartbeat-ms']) : undefined,
     inactivityTimeoutMs: flags['idle-ms'] ? Number(flags['idle-ms']) : undefined,
   });
@@ -35,6 +38,6 @@ async function main() {
 }
 
 main().catch((error) => {
-  process.stderr.write(`[preflight-bridge] fatal: ${error instanceof Error ? error.message : String(error)}\n`);
+  process.stderr.write(`[switchboard-bridge] fatal: ${error instanceof Error ? error.message : String(error)}\n`);
   process.exit(1);
 });

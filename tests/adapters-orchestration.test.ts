@@ -10,7 +10,7 @@ const MOCK_CODEX = resolve('tests/helpers/mock-codex-server.mjs');
 
 describe('AntigravityACPAdapter (B1)', () => {
   it('discovers models, selects requested model, verifies clean env, and runs task', async () => {
-    process.env.PREFLIGHT_AGENT_TOKEN = 'secret-should-be-stripped';
+    process.env.SWITCHBOARD_AGENT_TOKEN = 'secret-should-be-stripped';
     const adapter = new AntigravityACPAdapter({
       binary: process.execPath,
       args: [MOCK_ACP],
@@ -42,7 +42,7 @@ describe('AntigravityACPAdapter (B1)', () => {
       const s2 = await adapter.selectModel(session, 'Gemini Hydrogen');
       expect(s2.actual_model).toBe('Gemini Hydrogen');
     } finally {
-      delete process.env.PREFLIGHT_AGENT_TOKEN;
+      delete process.env.SWITCHBOARD_AGENT_TOKEN;
       await adapter.dispose();
     }
   });
@@ -91,7 +91,7 @@ describe('AntigravityACPAdapter (B1)', () => {
 
   it('blocks recursive orchestration tool calls via permission policy (T06)', () => {
     const decision = evaluatePermissionPolicy(
-      { request_id: 'r1', action: 'mcp_tool', tool_name: 'preflight_run_start', summary: 'start nested run' },
+      { request_id: 'r1', action: 'mcp_tool', tool_name: 'switchboard_run_start', summary: 'start nested run' },
       { cwd: resolve('.'), accessMode: 'workspace_write', allowedWritePaths: ['src'], denyWritePaths: ['.env'] },
     );
     expect(decision.decision).toBe('deny');
@@ -144,7 +144,7 @@ describe('AntigravityACPAdapter (B1)', () => {
 
 describe('CodexAppServerAdapter (B2)', () => {
   it('enforces read-only sandbox on start & resume, verifies clean env, and captures usage', async () => {
-    process.env.PREFLIGHT_AGENT_TOKEN = 'secret-codex-stripped';
+    process.env.SWITCHBOARD_AGENT_TOKEN = 'secret-codex-stripped';
     const adapter = new CodexAppServerAdapter({
       binary: process.execPath,
       args: [MOCK_CODEX],
@@ -172,7 +172,7 @@ describe('CodexAppServerAdapter (B2)', () => {
       expect(res.usage?.cost_usd).toBeNull();
       expect(JSON.parse(res.final_text).verdict).toBe('pass');
     } finally {
-      delete process.env.PREFLIGHT_AGENT_TOKEN;
+      delete process.env.SWITCHBOARD_AGENT_TOKEN;
       await adapter.dispose();
     }
   });

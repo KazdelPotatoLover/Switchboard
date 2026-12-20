@@ -205,8 +205,8 @@ export class CollaborationService {
 
   async execute(actor: Actor, action: Action, raw: unknown): Promise<unknown> {
     const parsed = schemas[action].parse(raw);
-    if (action === 'preflight_get_project') {
-      const requestedProjectId = schemas.preflight_get_project.parse(parsed).project_id;
+    if (action === 'switchboard_get_project') {
+      const requestedProjectId = schemas.switchboard_get_project.parse(parsed).project_id;
       if (actor.account) {
         if (requestedProjectId && requestedProjectId !== actor.account.project_id) {
           throw new DomainError('PROJECT_NOT_FOUND', 'Project was not found', 404);
@@ -215,14 +215,14 @@ export class CollaborationService {
       }
       return this.project(actor, requestedProjectId);
     }
-    if (action === 'preflight_get_updates') {
+    if (action === 'switchboard_get_updates') {
       return this.db.transaction(db => new Reliability(db, actor, this.clock).updates(parsed), { isolationLevel: 'repeatable read', accessMode: 'read only' });
     }
-    if (action === 'preflight_search_findings') {
+    if (action === 'switchboard_search_findings') {
       return this.db.transaction(db => new Management(db, actor, this.clock).search(parsed), { isolationLevel: 'repeatable read', accessMode: 'read only' });
     }
-    if (action === 'preflight_get_context') {
-      const input = schemas.preflight_get_context.parse(parsed);
+    if (action === 'switchboard_get_context') {
+      const input = schemas.switchboard_get_context.parse(parsed);
       if (input.goal_id) {
         return this.db.transaction(async db => {
           const management = new Management(db, actor, this.clock), goal = await management.goal(input.goal_id!);
@@ -279,8 +279,8 @@ export class CollaborationService {
       }
 
       const reliability = new Reliability(db, actor, this.clock);
-      if (action !== 'preflight_manage_session' || !['open', 'recover'].includes((parsed as { operation: string }).operation)) {
-        await reliability.guard(parsed, action === 'preflight_manage_session' && (parsed as { operation: string }).operation === 'close');
+      if (action !== 'switchboard_manage_session' || !['open', 'recover'].includes((parsed as { operation: string }).operation)) {
+        await reliability.guard(parsed, action === 'switchboard_manage_session' && (parsed as { operation: string }).operation === 'close');
       }
       await reliability.maintain(actor.account?.project_id);
 
@@ -352,16 +352,16 @@ export class CollaborationService {
 
   private async perform(db: QueryDatabase, actor: Actor, action: Action, input: unknown): Promise<Record<string, unknown>> {
     const management = new Management(db, actor, this.clock);
-    if (action === 'preflight_manage_session') return new Reliability(db, actor, this.clock).manage(input);
-    if (action === 'preflight_ack_updates') return new Reliability(db, actor, this.clock).ack(input);
-    if (['preflight_manage_project', 'preflight_manage_milestone', 'preflight_manage_goal', 'preflight_manage_work', 'preflight_manage_claim'].includes(action)) {
+    if (action === 'switchboard_manage_session') return new Reliability(db, actor, this.clock).manage(input);
+    if (action === 'switchboard_ack_updates') return new Reliability(db, actor, this.clock).ack(input);
+    if (['switchboard_manage_project', 'switchboard_manage_milestone', 'switchboard_manage_goal', 'switchboard_manage_work', 'switchboard_manage_claim'].includes(action)) {
       return management.execute(action, input);
     }
 
     switch (action) {
-      case 'preflight_begin_work': {
+      case 'switchboard_begin_work': {
         if (actor.role !== 'agent') throw new DomainError('FORBIDDEN', 'Conversation work entry requires an agent credential', 403);
-        const data = schemas.preflight_begin_work.parse(input);
+        const data = schemas.switchboard_begin_work.parse(input);
         const project = await management.project(data.project_id);
         if (project.state !== 'active') throw new DomainError('PROJECT_ARCHIVED', 'Cannot register work in an archived project', 409);
         const taskTitle = data.task_title ?? data.title;
@@ -396,7 +396,7 @@ export class CollaborationService {
           const sameGoal = existingGoal.title === data.title && existingGoal.objective === data.objective && canonical(existingGoal.acceptance) === canonical(data.acceptance);
           const sameChange = Boolean(initialChange) && initialChange!.title === taskTitle && canonical(initialChange!.likely_scope) === canonical(data.likely_scope) && canonical(initialChange!.error_fingerprints) === canonical(data.error_fingerprints);
           if (!sameGoal || !sameChange) {
-            throw new DomainError('INTENT_CONFLICT', 'This conversation intent is already registered with different content; use preflight_update_intent to update your goal or supply a new intent_key', 409);
+            throw new DomainError('INTENT_CONFLICT', 'This conversation intent is already registered with different content; use switchboard_update_intent to update your goal or supply a new intent_key', 409);
           }
           goal = existingGoal;
           change = initialChange!;
@@ -491,9 +491,9 @@ export class CollaborationService {
         const knowledge = await queryRankedProjectKnowledge(db, actor, { change, goal, now: this.clock() }, 20);
         return { goal, change, session_id: sessionId, claim: null, related_work: related, knowledge, next_action: 'review_context' };
       }
-      case 'preflight_update_intent': {
+      case 'switchboard_update_intent': {
         if (actor.role !== 'agent') throw new DomainError('FORBIDDEN', 'Intent updates require an agent credential', 403);
-        const data = schemas.preflight_update_intent.parse(input);
+        const data = schemas.switchboard_update_intent.parse(input);
         const g = await management.goal(data.goal_id);
         const isOriginOwner = actor.account
           ? g.origin_user_id === actor.account.user_id
@@ -517,8 +517,8 @@ export class CollaborationService {
         await this.record(db, actor, 'goal.updated', g.id, { before: g, after: goal, origin_source: 'agent_report' });
         return { goal };
       }
-      case 'preflight_register_goal': {
-        const data = schemas.preflight_register_goal.parse(input);
+      case 'switchboard_register_goal': {
+        const data = schemas.switchboard_register_goal.parse(input);
         const targetProjectId = data.project_id ?? actor.account?.project_id;
         const project = targetProjectId ? await management.project(targetProjectId) : await management.defaultProject();
         if (project.state !== 'active') throw new DomainError('PROJECT_ARCHIVED', 'Cannot add goals to an archived project', 409);
@@ -545,8 +545,8 @@ export class CollaborationService {
         await this.record(db, actor, 'goal.created', goal.id, { title: goal.title });
         return { goal };
       }
-      case 'preflight_start_work': {
-        const data = schemas.preflight_start_work.parse(input);
+      case 'switchboard_start_work': {
+        const data = schemas.switchboard_start_work.parse(input);
         const goal = await management.goal(data.goal_id);
         const project = await management.project(goal.project_id);
         if (project.state !== 'active' || ['paused', 'cancelled', 'archived'].includes(goal.plan_state)) {
@@ -608,8 +608,8 @@ export class CollaborationService {
           blocking: (await this.blocking(db, actor, change)).length > 0,
         };
       }
-      case 'preflight_report_progress': {
-        const data = schemas.preflight_report_progress.parse(input);
+      case 'switchboard_report_progress': {
+        const data = schemas.switchboard_report_progress.parse(input);
         const change = await this.participant(db, actor, data.change_id, data.session_id);
         const goal = await management.goal(change.goal_id);
         if (data.status !== 'abandoned') await management.ready(goal);
@@ -643,7 +643,7 @@ export class CollaborationService {
           if (activeRun) {
             throw new DomainError(
               'ORCHESTRATION_ACTIVE',
-              `Change ${change.id} is governed by active workflow run ${activeRun.id}; complete via preflight_report_run(operation="complete") after verified tests and audit`,
+              `Change ${change.id} is governed by active workflow run ${activeRun.id}; complete via switchboard_report_run(operation="complete") after verified tests and audit`,
               409,
             );
           }
@@ -714,8 +714,8 @@ export class CollaborationService {
         });
         return { change: updated, status_source: 'agent_report' };
       }
-      case 'preflight_publish_findings': {
-        const data = schemas.preflight_publish_findings.parse(input);
+      case 'switchboard_publish_findings': {
+        const data = schemas.switchboard_publish_findings.parse(input);
         const change = await this.participant(db, actor, data.change_id, data.session_id);
         for (const f of data.findings) {
           if (f.kind === 'failed_attempt' && (!f.conditions || !f.evidence.length)) {
@@ -737,8 +737,8 @@ export class CollaborationService {
         await this.record(db, actor, 'findings.published', data.change_id, { count: findings.length, session_id: data.session_id });
         return { findings };
       }
-      case 'preflight_record_feedback': {
-        const data = schemas.preflight_record_feedback.parse(input);
+      case 'switchboard_record_feedback': {
+        const data = schemas.switchboard_record_feedback.parse(input);
         const change = await this.participant(db, actor, data.change_id, data.session_id);
         if (data.basis === 'test_failure' && !data.evidence.length) {
           throw new DomainError('VALIDATION_ERROR', 'Test failure feedback requires evidence (command, result, or description)');
@@ -778,8 +778,8 @@ export class CollaborationService {
         await this.record(db, actor, 'findings.published', data.change_id, { count: 1, kind, basis: data.basis, disposition: data.disposition, session_id: data.session_id });
         return { finding };
       }
-      case 'preflight_record_feedback_use': {
-        const data = schemas.preflight_record_feedback_use.parse(input);
+      case 'switchboard_record_feedback_use': {
+        const data = schemas.switchboard_record_feedback_use.parse(input);
         const change = await this.participant(db, actor, data.change_id, data.session_id);
         const [refRow] = await db.select({ id: t.findings.id, project_id: t.findings.project_id })
           .from(t.findings)
@@ -807,8 +807,8 @@ export class CollaborationService {
         await this.record(db, actor, 'feedback.used', data.change_id, { finding_id: data.finding_id, outcome: data.outcome, session_id: data.session_id });
         return { feedback_use };
       }
-      case 'preflight_record_relation': {
-        const data = schemas.preflight_record_relation.parse(input);
+      case 'switchboard_record_relation': {
+        const data = schemas.switchboard_record_relation.parse(input);
         const change = await this.participant(db, actor, data.change_id, data.session_id);
         if (data.other_change_id === change.id) throw new DomainError('VALIDATION_ERROR', 'Cannot relate work to itself');
         const other = await this.change(db, actor, data.other_change_id);
@@ -843,7 +843,7 @@ export class CollaborationService {
             .from(t.dependencies)
             .where(and(eq(t.dependencies.project_id, change.project_id), eq(t.dependencies.change_id, change.id)));
           const merged = [...new Set([...existingDeps.map(d => d.id), other.id])];
-          updated = await management.editWork(change, schemas.preflight_manage_work.parse({
+          updated = await management.editWork(change, schemas.switchboard_manage_work.parse({
             request_id: data.request_id,
             change_id: change.id,
             session_id: data.session_id,
@@ -922,8 +922,8 @@ export class CollaborationService {
         await this.record(db, actor, 'relation.recorded', change.id, { other_change_id: other.id, relation: data.relation, status, supersedes_id: data.supersedes_id ?? null, session_id: data.session_id });
         return updated ? { relation, change: updated } : { relation };
       }
-      case 'preflight_propose_decision': {
-        const data = schemas.preflight_propose_decision.parse(input);
+      case 'switchboard_propose_decision': {
+        const data = schemas.switchboard_propose_decision.parse(input);
         const sourceChange = await this.participant(db, actor, data.change_id, data.session_id);
         const projectId = sourceChange.project_id;
         const affected = [...new Set([data.change_id, ...data.affected_change_ids])];
@@ -1014,9 +1014,9 @@ export class CollaborationService {
         });
         return { decision: (await this.decisionViews(db, actor, [decision]))[0], attached: Boolean(identicalOptions), affected_change_ids: affected };
       }
-      case 'preflight_review_decision': {
+      case 'switchboard_review_decision': {
         if (actor.role !== 'agent') throw new DomainError('FORBIDDEN', 'Only agents may review coordination decisions', 403);
-        const data = schemas.preflight_review_decision.parse(input);
+        const data = schemas.switchboard_review_decision.parse(input);
         const reviewing = await this.participant(db, actor, data.change_id, data.session_id);
         if (reviewing.lifecycle === 'managed') await management.requireLease(reviewing, data.session_id, data.lease_id, data.lease_epoch);
         const [decision] = await db.select().from(t.decisions).where(and(
@@ -1128,8 +1128,8 @@ export class CollaborationService {
         if (!resolved) throw new Error('Missing resolved decision');
         return { decision: (await this.decisionViews(db, actor, [resolved]))[0] };
       }
-      case 'preflight_report_run': {
-        return new OrchestrationDomain(db, actor, this.clock).reportRun(schemas.preflight_report_run.parse(input));
+      case 'switchboard_report_run': {
+        return new OrchestrationDomain(db, actor, this.clock).reportRun(schemas.switchboard_report_run.parse(input));
       }
       default: throw new DomainError('VALIDATION_ERROR', 'Unsupported mutation');
     }
@@ -1140,7 +1140,7 @@ export class CollaborationService {
     for (const p of activeProjects) {
       await this.db.transaction(async db => {
         await db.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${`project:${p.id}`}, 0))`);
-        await new Reliability(db, { repo: p.repo, member: 'preflight-worker', role: 'agent' }, this.clock).maintain(p.id);
+        await new Reliability(db, { repo: p.repo, member: 'switchboard-worker', role: 'agent' }, this.clock).maintain(p.id);
       });
     }
     // Mark expired pending project invitations as expired (safe in both modes; empty table in local mode).
@@ -1504,9 +1504,9 @@ export class CollaborationService {
         limits: { goals: 200, changes: 500, sessions: 500, decisions: 200, events: 30 },
         truncated,
         continuation: {
-          goals_hint: goalsTruncated ? 'Snapshot truncated at 200 goals; call preflight_get_context(goal_id) for specific goals.' : null,
-          changes_hint: changesTruncated ? 'Snapshot truncated at 500 changes; call preflight_get_context(change_id, session_id) for specific tasks.' : null,
-          decisions_hint: decisionsTruncated ? 'Snapshot truncated at 200 decisions; call preflight_get_context(change_id, session_id) for task-specific blockers.' : null,
+          goals_hint: goalsTruncated ? 'Snapshot truncated at 200 goals; call switchboard_get_context(goal_id) for specific goals.' : null,
+          changes_hint: changesTruncated ? 'Snapshot truncated at 500 changes; call switchboard_get_context(change_id, session_id) for specific tasks.' : null,
+          decisions_hint: decisionsTruncated ? 'Snapshot truncated at 200 decisions; call switchboard_get_context(change_id, session_id) for task-specific blockers.' : null,
         },
       };
     }, { isolationLevel: 'repeatable read', accessMode: 'read only' });

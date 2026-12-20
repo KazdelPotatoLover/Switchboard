@@ -1,6 +1,9 @@
 import { fileURLToPath } from 'node:url';
 import { AccountService } from '../auth/accounts.js';
 import { connectDatabase } from '../db/client.js';
+import { applyLegacyEnv } from '../legacy.js';
+
+applyLegacyEnv();
 
 function parseFlags(argv: string[]) {
   const command = argv[0];
@@ -21,7 +24,7 @@ function parseFlags(argv: string[]) {
 }
 
 function usage() {
-  console.log(`Preflight Admin CLI (run on server with DATABASE_URL)
+  console.log(`Switchboard Admin CLI (run on server with DATABASE_URL)
 
 Commands:
   create-invite [--username <reserved>] [--hours 24] [--note <text>]

@@ -231,7 +231,7 @@ export const artifactHeaderSchema = z.object({
   step_id: z.string().min(1).max(120),
   attempt: z.number().int().positive(),
   requirement_version: z.number().int().positive(),
-  source: z.enum(['preflight_server', 'local_executor', 'model_output', 'git_fact', 'test_fact']),
+  source: z.enum(['switchboard_server', 'local_executor', 'model_output', 'git_fact', 'test_fact']),
 });
 
 export const requirementSnapshotSchema = z.object({

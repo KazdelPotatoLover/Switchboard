@@ -29,7 +29,7 @@ describe('A1 client onboarding connection and context', () => {
       project_id: randomUUID(),
       repo: 'owner/repo',
       member: 'codex',
-      token_env_var: 'PREFLIGHT_AGENT_TOKEN',
+      token_env_var: 'SWITCHBOARD_AGENT_TOKEN',
     };
     expect(parseConnection(valid).version).toBe(1);
     expect(() => parseConnection({ ...valid, server_url: 'ftp://example.com/mcp' })).toThrow();
@@ -39,15 +39,15 @@ describe('A1 client onboarding connection and context', () => {
   });
 
   it('writes connection.json with 0600 permissions, refuses silent overwrite, and parses git remotes', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'preflight-a1-'));
+    const dir = mkdtempSync(join(tmpdir(), 'switchboard-a1-'));
     try {
       const cfg = {
         version: 1 as const,
         server_url: 'http://127.0.0.1:3000/mcp',
         project_id: randomUUID(),
-        repo: 'KazdelPotatoLover/preflight',
+        repo: 'KazdelPotatoLover/switchboard',
         member: 'codex',
-        token_env_var: 'PREFLIGHT_CODEX_TOKEN',
+        token_env_var: 'SWITCHBOARD_CODEX_TOKEN',
       };
       const file = writeConnection(dir, cfg);
       expect(readConnection(dir)).toEqual(cfg);
@@ -57,11 +57,11 @@ describe('A1 client onboarding connection and context', () => {
       expect(readConnection(dir).member).toBe('gemini');
 
       const toml = renderCodexTomlSnippet(cfg);
-      expect(toml).toContain('bearer_token_env_var = "PREFLIGHT_CODEX_TOKEN"');
+      expect(toml).toContain('bearer_token_env_var = "SWITCHBOARD_CODEX_TOKEN"');
       expect(toml).not.toContain('Bearer ');
 
-      expect(parseGitRemoteSlug('https://github.com/KazdelPotatoLover/preflight.git')).toBe('KazdelPotatoLover/preflight');
-      expect(parseGitRemoteSlug('git@github.com:KazdelPotatoLover/preflight.git')).toBe('KazdelPotatoLover/preflight');
+      expect(parseGitRemoteSlug('https://github.com/KazdelPotatoLover/switchboard.git')).toBe('KazdelPotatoLover/switchboard');
+      expect(parseGitRemoteSlug('git@github.com:KazdelPotatoLover/switchboard.git')).toBe('KazdelPotatoLover/switchboard');
       expect(sanitizeSecret('Auth failed for tok_1234567890', 'tok_1234567890')).toBe('Auth failed for [REDACTED]');
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -69,7 +69,7 @@ describe('A1 client onboarding connection and context', () => {
   });
 
   it('installs, updates idempotently, and revokes the managed AGENTS.md block without losing user rules', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'preflight-a1-agents-'));
+    const dir = mkdtempSync(join(tmpdir(), 'switchboard-a1-agents-'));
     try {
       const userRules = '# Existing Repo Rules\n\nKeep commits atomic.\n';
       writeFileSync(join(dir, 'AGENTS.md'), userRules, 'utf8');
@@ -79,7 +79,7 @@ describe('A1 client onboarding connection and context', () => {
         project_id: randomUUID(),
         repo: 'owner/repo',
         member: 'codex',
-        token_env_var: 'PREFLIGHT_AGENT_TOKEN',
+        token_env_var: 'SWITCHBOARD_AGENT_TOKEN',
       };
       const first = installAgentsBlock(dir, cfg1);
       expect(first.status).toBe('appended');
@@ -104,7 +104,7 @@ describe('A1 client onboarding connection and context', () => {
   });
 
   it('isolates two independent conversations in the same directory and recovers intents on restart', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'preflight-a1-conv-'));
+    const dir = mkdtempSync(join(tmpdir(), 'switchboard-a1-conv-'));
     try {
       const projectId = randomUUID();
       const conv1 = loadOrCreateConversation(dir, { projectId, member: 'codex' });

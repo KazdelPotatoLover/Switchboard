@@ -34,7 +34,7 @@ function makeChange(overrides: Partial<Change> = {}): Change {
 }
 
 describe('conversation entry contracts', () => {
-  it('validates preflight_begin_work required UUIDs, scope paths and strict fields', () => {
+  it('validates switchboard_begin_work required UUIDs, scope paths and strict fields', () => {
     const valid = {
       request_id: randomUUID(),
       project_id: randomUUID(),
@@ -46,30 +46,30 @@ describe('conversation entry contracts', () => {
       likely_scope: ['src/auth/login.ts'],
       error_fingerprints: ['ETIMEDOUT'],
     };
-    const parsed = schemas.preflight_begin_work.parse(valid);
+    const parsed = schemas.switchboard_begin_work.parse(valid);
     expect(parsed.agent_type).toBe('coding-agent');
     expect(parsed.likely_scope).toEqual(['src/auth/login.ts']);
 
-    expect(schemas.preflight_begin_work.safeParse({ ...valid, conversation_key: 'not-a-uuid' }).success).toBe(false);
-    expect(schemas.preflight_begin_work.safeParse({ ...valid, intent_key: 'chat-1' }).success).toBe(false);
-    expect(schemas.preflight_begin_work.safeParse({ ...valid, acceptance: [] }).success).toBe(false);
-    expect(schemas.preflight_begin_work.safeParse({ ...valid, likely_scope: ['../.env'] }).success).toBe(false);
-    expect(schemas.preflight_begin_work.safeParse({ ...valid, priority: 1 }).success).toBe(false);
-    expect(schemas.preflight_begin_work.safeParse({ ...valid, plan_state: 'ready' }).success).toBe(false);
+    expect(schemas.switchboard_begin_work.safeParse({ ...valid, conversation_key: 'not-a-uuid' }).success).toBe(false);
+    expect(schemas.switchboard_begin_work.safeParse({ ...valid, intent_key: 'chat-1' }).success).toBe(false);
+    expect(schemas.switchboard_begin_work.safeParse({ ...valid, acceptance: [] }).success).toBe(false);
+    expect(schemas.switchboard_begin_work.safeParse({ ...valid, likely_scope: ['../.env'] }).success).toBe(false);
+    expect(schemas.switchboard_begin_work.safeParse({ ...valid, priority: 1 }).success).toBe(false);
+    expect(schemas.switchboard_begin_work.safeParse({ ...valid, plan_state: 'ready' }).success).toBe(false);
   });
 
-  it('restricts preflight_update_intent to self-intent fields and rejects global planning fields', () => {
+  it('restricts switchboard_update_intent to self-intent fields and rejects global planning fields', () => {
     const base = {
       request_id: randomUUID(),
       goal_id: randomUUID(),
       expected_version: 1,
     };
-    expect(schemas.preflight_update_intent.safeParse(base).success).toBe(false);
-    expect(schemas.preflight_update_intent.safeParse({ ...base, title: 'Updated title' }).success).toBe(true);
-    expect(schemas.preflight_update_intent.safeParse({ ...base, plan_state: 'paused' }).success).toBe(true);
-    expect(schemas.preflight_update_intent.safeParse({ ...base, plan_state: 'cancelled' }).success).toBe(true);
-    expect(schemas.preflight_update_intent.safeParse({ ...base, plan_state: 'backlog' }).success).toBe(false);
-    expect(schemas.preflight_update_intent.safeParse({ ...base, plan_state: 'archived' }).success).toBe(false);
+    expect(schemas.switchboard_update_intent.safeParse(base).success).toBe(false);
+    expect(schemas.switchboard_update_intent.safeParse({ ...base, title: 'Updated title' }).success).toBe(true);
+    expect(schemas.switchboard_update_intent.safeParse({ ...base, plan_state: 'paused' }).success).toBe(true);
+    expect(schemas.switchboard_update_intent.safeParse({ ...base, plan_state: 'cancelled' }).success).toBe(true);
+    expect(schemas.switchboard_update_intent.safeParse({ ...base, plan_state: 'backlog' }).success).toBe(false);
+    expect(schemas.switchboard_update_intent.safeParse({ ...base, plan_state: 'archived' }).success).toBe(false);
 
     for (const forbidden of [
       { priority: 1 },
@@ -78,7 +78,7 @@ describe('conversation entry contracts', () => {
       { owner: 'lead' },
       { due_date: '2026-12-31' },
     ]) {
-      expect(schemas.preflight_update_intent.safeParse({ ...base, title: 'Ok', ...forbidden }).success).toBe(false);
+      expect(schemas.switchboard_update_intent.safeParse({ ...base, title: 'Ok', ...forbidden }).success).toBe(false);
     }
   });
 

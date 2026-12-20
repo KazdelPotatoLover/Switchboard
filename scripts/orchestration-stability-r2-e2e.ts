@@ -39,7 +39,7 @@ function makeTempRepo(prefix: string): string {
   execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir });
   mkdirSync(join(dir, 'src'), { recursive: true });
   mkdirSync(join(dir, 'scripts'), { recursive: true });
-  writeFileSync(join(dir, '.gitignore'), '.preflight/\n', 'utf8');
+  writeFileSync(join(dir, '.gitignore'), '.switchboard/\n', 'utf8');
   writeFileSync(join(dir, 'src', 'app.ts'), 'export const fixed = false;\nexport const v1Compat = true;\n', 'utf8');
   writeFileSync(join(dir, 'scripts', 'check-fix.mjs'), 'import { readFileSync } from "node:fs"; if (!readFileSync("src/app.ts", "utf8").includes("fixed = true")) process.exit(1); console.log("CRIT0_OK");\n', 'utf8');
   writeFileSync(join(dir, 'scripts', 'check-compat.mjs'), 'import { readFileSync } from "node:fs"; if (!readFileSync("src/app.ts", "utf8").includes("v1Compat = true")) process.exit(1); console.log("CRIT1_OK");\n', 'utf8');
@@ -139,7 +139,7 @@ try {
   ) => {
     const repo = makeTempRepo(prefix);
     tempDirs.push(repo);
-    mkdirSync(join(repo, '.preflight'), { recursive: true, mode: 0o700 });
+    mkdirSync(join(repo, '.switchboard'), { recursive: true, mode: 0o700 });
     writeConnection(repo, {
       version: 1,
       server_url: `${baseUrl}/mcp`,
@@ -151,7 +151,7 @@ try {
       project_id: project.id,
       repo: 'org/stability-r2',
       member: 'alice',
-      token_env_var: 'PREFLIGHT_AGENT_TOKEN',
+      token_env_var: 'SWITCHBOARD_AGENT_TOKEN',
     });
     const cfg = createDefaultOrchestrationConfig();
     cfg.enabled = true;
@@ -167,7 +167,7 @@ try {
   // R04: Multi-level descendant process tree killed & confirmed stopped on cancel
   // ==========================================================================
   if (!onlyCase || onlyCase === 'R04') {
-    const work = await mcpCall<{ goal: { id: string }; change: { id: string } }>(mcpClient, 'preflight_begin_work', {
+    const work = await mcpCall<{ goal: { id: string }; change: { id: string } }>(mcpClient, 'switchboard_begin_work', {
       request_id: randomUUID(),
       project_id: project.id,
       conversation_key: randomUUID(),
@@ -178,7 +178,7 @@ try {
       agent_type: 'codex-chat',
       likely_scope: ['src/app.ts'],
     });
-    const repo = setupRepoWorkspace('preflight-r04-', [
+    const repo = setupRepoWorkspace('switchboard-r04-', [
       {
         id: 'slow_tree',
         label: 'Multi-level descendant test',
@@ -203,10 +203,10 @@ setTimeout(() => process.exit(0), 25000);
     execFileSync('git', ['add', '.'], { cwd: repo });
     execFileSync('git', ['commit', '-m', 'add multi-level test'], { cwd: repo });
 
-    const readyFile = join(repo, '.preflight', 'r04-ready');
-    const codexLog = join(repo, '.preflight', 'r04-codex.jsonl');
+    const readyFile = join(repo, '.switchboard', 'r04-ready');
+    const codexLog = join(repo, '.switchboard', 'r04-codex.jsonl');
     const proc = spawnCli(['exec', '--cwd', repo, '--change-id', work.change.id, '--template', 'quick_fix'], {
-      PREFLIGHT_AGENT_TOKEN: cred.token,
+      SWITCHBOARD_AGENT_TOKEN: cred.token,
       R04_READY_FILE: readyFile,
       MOCK_ACP_EDIT_FILE: 'src/app.ts',
       MOCK_ACP_EDIT_CONTENT: 'export const fixed = true;\nexport const v1Compat = true;\n',
@@ -239,7 +239,7 @@ setTimeout(() => process.exit(0), 25000);
   // R05: Pause -> exit -> correct (single & consecutive & conflict) -> resume
   // ==========================================================================
   if (!onlyCase || onlyCase === 'R05') {
-    const work = await mcpCall<{ goal: { id: string; version: number }; change: { id: string } }>(mcpClient, 'preflight_begin_work', {
+    const work = await mcpCall<{ goal: { id: string; version: number }; change: { id: string } }>(mcpClient, 'switchboard_begin_work', {
       request_id: randomUUID(),
       project_id: project.id,
       conversation_key: randomUUID(),
@@ -250,13 +250,13 @@ setTimeout(() => process.exit(0), 25000);
       agent_type: 'codex-chat',
       likely_scope: ['src/app.ts'],
     });
-    const repo = setupRepoWorkspace('preflight-r05-', [
+    const repo = setupRepoWorkspace('switchboard-r05-', [
       { id: 'unit', label: 'Unit', command: process.execPath, args: ['scripts/check-fix.mjs'], timeout_seconds: 15, env_allowlist: [] },
     ]);
-    const ready = join(repo, '.preflight', 'r05-ready');
-    const release = join(repo, '.preflight', 'r05-release');
+    const ready = join(repo, '.switchboard', 'r05-ready');
+    const release = join(repo, '.switchboard', 'r05-release');
     const proc = spawnCli(['exec', '--cwd', repo, '--change-id', work.change.id], {
-      PREFLIGHT_AGENT_TOKEN: cred.token,
+      SWITCHBOARD_AGENT_TOKEN: cred.token,
       MOCK_ACP_WAIT_ON: 'PLAN_ARTIFACT',
       MOCK_ACP_READY_FILE: ready,
       MOCK_ACP_RELEASE_FILE: release,
@@ -290,7 +290,7 @@ setTimeout(() => process.exit(0), 25000);
       token: cred.token,
     });
 
-    const promptLog = join(repo, '.preflight', 'r05-prompts.jsonl');
+    const promptLog = join(repo, '.switchboard', 'r05-prompts.jsonl');
     const prevLog = process.env.MOCK_ACP_PROMPT_LOG;
     const prevEditF = process.env.MOCK_ACP_EDIT_FILE;
     const prevEditC = process.env.MOCK_ACP_EDIT_CONTENT;
@@ -338,7 +338,7 @@ setTimeout(() => process.exit(0), 25000);
   // R06: Out-of-scope file committed while waiting_input + rename + dangling symlink
   // ==========================================================================
   if (!onlyCase || onlyCase === 'R06') {
-    const work = await mcpCall<{ goal: { id: string }; change: { id: string } }>(mcpClient, 'preflight_begin_work', {
+    const work = await mcpCall<{ goal: { id: string }; change: { id: string } }>(mcpClient, 'switchboard_begin_work', {
       request_id: randomUUID(),
       project_id: project.id,
       conversation_key: randomUUID(),
@@ -349,11 +349,11 @@ setTimeout(() => process.exit(0), 25000);
       agent_type: 'codex-chat',
       likely_scope: ['src/app.ts'],
     });
-    const repo = setupRepoWorkspace('preflight-r06-', [
+    const repo = setupRepoWorkspace('switchboard-r06-', [
       { id: 'c0', label: 'C0', command: process.execPath, args: ['scripts/check-fix.mjs'], timeout_seconds: 15, env_allowlist: [], covers_criteria: [0] },
     ]);
     await spawnCli(['exec', '--cwd', repo, '--change-id', work.change.id], {
-      PREFLIGHT_AGENT_TOKEN: cred.token,
+      SWITCHBOARD_AGENT_TOKEN: cred.token,
       MOCK_ACP_EDIT_FILE: 'src/app.ts',
       MOCK_ACP_EDIT_CONTENT: 'export const fixed = true;\nexport const v1Compat = true;\n',
     }).done;
@@ -373,7 +373,7 @@ setTimeout(() => process.exit(0), 25000);
     writeFileSync(join(repo, ORCHESTRATION_CONFIG_RELATIVE_PATH), JSON.stringify(cfg, null, 2), 'utf8');
 
     await spawnCli(['resume', '--cwd', repo, '--run-id', r06RunId], {
-      PREFLIGHT_AGENT_TOKEN: cred.token,
+      SWITCHBOARD_AGENT_TOKEN: cred.token,
       MOCK_CODEX_SCENARIO: 'audit_pass',
     }).done;
 
@@ -384,7 +384,7 @@ setTimeout(() => process.exit(0), 25000);
     assert.ok(existsSync(join(wt, 'outside.txt')), 'R06: Must preserve user outside.txt without deleting or reverting');
 
     // Also test rename out-of-scope & dangling symlink escape directly via verifyCandidateWorktreeScope!
-    const scopeRepo = makeTempRepo('preflight-r06-unit-');
+    const scopeRepo = makeTempRepo('switchboard-r06-unit-');
     tempDirs.push(scopeRepo);
     const baseSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: scopeRepo }).toString().trim();
     execFileSync('git', ['mv', 'src/app.ts', 'outside-renamed.ts'], { cwd: scopeRepo });
@@ -414,7 +414,7 @@ setTimeout(() => process.exit(0), 25000);
   // R07: Pause -> exit -> cancel syncs server & releases slot; late cancel cannot overwrite completed
   // ==========================================================================
   if (!onlyCase || onlyCase === 'R07') {
-    const work = await mcpCall<{ goal: { id: string }; change: { id: string } }>(mcpClient, 'preflight_begin_work', {
+    const work = await mcpCall<{ goal: { id: string }; change: { id: string } }>(mcpClient, 'switchboard_begin_work', {
       request_id: randomUUID(),
       project_id: project.id,
       conversation_key: randomUUID(),
@@ -425,13 +425,13 @@ setTimeout(() => process.exit(0), 25000);
       agent_type: 'codex-chat',
       likely_scope: ['src/app.ts'],
     });
-    const repo = setupRepoWorkspace('preflight-r07-', [
+    const repo = setupRepoWorkspace('switchboard-r07-', [
       { id: 'unit', label: 'Unit', command: process.execPath, args: ['scripts/check-fix.mjs'], timeout_seconds: 15, env_allowlist: [] },
     ]);
-    const ready = join(repo, '.preflight', 'r07-ready');
-    const release = join(repo, '.preflight', 'r07-release');
+    const ready = join(repo, '.switchboard', 'r07-ready');
+    const release = join(repo, '.switchboard', 'r07-release');
     const proc = spawnCli(['exec', '--cwd', repo, '--change-id', work.change.id], {
-      PREFLIGHT_AGENT_TOKEN: cred.token,
+      SWITCHBOARD_AGENT_TOKEN: cred.token,
       MOCK_ACP_WAIT_ON: 'PLAN_ARTIFACT',
       MOCK_ACP_READY_FILE: ready,
       MOCK_ACP_RELEASE_FILE: release,
@@ -454,7 +454,7 @@ setTimeout(() => process.exit(0), 25000);
 
     // Immediately restart same change via CLI exec -> must NOT fail with RUN_ALREADY_ACTIVE!
     const restart = await spawnCli(['exec', '--cwd', repo, '--change-id', work.change.id], {
-      PREFLIGHT_AGENT_TOKEN: cred.token,
+      SWITCHBOARD_AGENT_TOKEN: cred.token,
       MOCK_ACP_EDIT_FILE: 'src/app.ts',
       MOCK_ACP_EDIT_CONTENT: 'export const fixed = true;\nexport const v1Compat = true;\n',
       MOCK_CODEX_SCENARIO: 'audit_pass',
@@ -471,7 +471,7 @@ setTimeout(() => process.exit(0), 25000);
     saveRunJournal(repo, staleLocal);
     const cliCancel = await spawnCli([
       'cancel', '--cwd', repo, '--run-id', completedRun.run_id, '--control-version', String(completedRun.control_version),
-    ], { PREFLIGHT_AGENT_TOKEN: cred.token }).done;
+    ], { SWITCHBOARD_AGENT_TOKEN: cred.token }).done;
     assert.equal(cliCancel.code, 0);
     const [completedSrv] = await connection.client`SELECT state FROM workflow_runs WHERE id = ${completedRun.run_id}`;
     assert.equal(completedSrv?.state, 'completed', 'Late cancel must NEVER overwrite server completed state');
@@ -484,7 +484,7 @@ setTimeout(() => process.exit(0), 25000);
   // ==========================================================================
   if (!onlyCase || onlyCase === 'R08_R09') {
     // Part A (R09): 2 free slots -> parallel_split completes BOTH children as `completed` with real verification!
-    const workFull = await mcpCall<{ goal: { id: string }; change: { id: string } }>(mcpClient, 'preflight_begin_work', {
+    const workFull = await mcpCall<{ goal: { id: string }; change: { id: string } }>(mcpClient, 'switchboard_begin_work', {
       request_id: randomUUID(),
       project_id: project.id,
       conversation_key: randomUUID(),
@@ -495,11 +495,11 @@ setTimeout(() => process.exit(0), 25000);
       agent_type: 'codex-chat',
       likely_scope: ['src'],
     });
-    const repo9 = setupRepoWorkspace('preflight-r09-', [
+    const repo9 = setupRepoWorkspace('switchboard-r09-', [
       { id: 'unit', label: 'Check both modules', command: 'git', args: ['ls-files', '--error-unmatch', 'src/server.ts', 'src/view.ts'], timeout_seconds: 15, env_allowlist: [] },
     ]);
     const r9 = await spawnCli(['exec', '--cwd', repo9, '--change-id', workFull.change.id, '--template', 'parallel_split'], {
-      PREFLIGHT_AGENT_TOKEN: cred.token,
+      SWITCHBOARD_AGENT_TOKEN: cred.token,
       MOCK_ACP_PARALLEL_MODE: '1',
       MOCK_CODEX_SCENARIO: 'audit_pass',
     }).done;
@@ -516,7 +516,7 @@ setTimeout(() => process.exit(0), 25000);
     assert.equal(openLeases9?.cnt, 0);
 
     // Part B (R08 1-slot): Blocker holds 1 of 2 slots -> parallel_split degrades cleanly to serial without PROJECT_CAPACITY failure!
-    const blocker1 = await mcpCall<{ session_id: string; change: { id: string; version: number } }>(mcpClient, 'preflight_begin_work', {
+    const blocker1 = await mcpCall<{ session_id: string; change: { id: string; version: number } }>(mcpClient, 'switchboard_begin_work', {
       request_id: randomUUID(),
       project_id: project.id,
       conversation_key: randomUUID(),
@@ -527,7 +527,7 @@ setTimeout(() => process.exit(0), 25000);
       agent_type: 'codex-chat',
       likely_scope: ['docs/note1.md'],
     });
-    const b1Claim = await mcpCall<{ claim: { id: string; epoch: number } }>(mcpClient, 'preflight_manage_claim', {
+    const b1Claim = await mcpCall<{ claim: { id: string; epoch: number } }>(mcpClient, 'switchboard_manage_claim', {
       request_id: randomUUID(),
       operation: 'claim',
       change_id: blocker1.change.id,
@@ -536,7 +536,7 @@ setTimeout(() => process.exit(0), 25000);
       agent_type: 'codex-chat',
     });
 
-    const workCap1 = await mcpCall<{ goal: { id: string }; change: { id: string } }>(mcpClient, 'preflight_begin_work', {
+    const workCap1 = await mcpCall<{ goal: { id: string }; change: { id: string } }>(mcpClient, 'switchboard_begin_work', {
       request_id: randomUUID(),
       project_id: project.id,
       conversation_key: randomUUID(),
@@ -547,11 +547,11 @@ setTimeout(() => process.exit(0), 25000);
       agent_type: 'codex-chat',
       likely_scope: ['src'],
     });
-    const repo8a = setupRepoWorkspace('preflight-r08a-', [
+    const repo8a = setupRepoWorkspace('switchboard-r08a-', [
       { id: 'unit', label: 'Check both modules', command: 'git', args: ['ls-files', '--error-unmatch', 'src/server.ts', 'src/view.ts'], timeout_seconds: 15, env_allowlist: [] },
     ]);
     const r8a = await spawnCli(['exec', '--cwd', repo8a, '--change-id', workCap1.change.id, '--template', 'parallel_split'], {
-      PREFLIGHT_AGENT_TOKEN: cred.token,
+      SWITCHBOARD_AGENT_TOKEN: cred.token,
       MOCK_ACP_PARALLEL_MODE: '1',
       MOCK_CODEX_SCENARIO: 'audit_pass',
     }).done;
@@ -563,7 +563,7 @@ setTimeout(() => process.exit(0), 25000);
     assert.equal(openLeases8a?.cnt, 1, 'Only external blocker 1 lease should remain open');
 
     // Part C (R08 0->1 slot release): 2nd blocker fills 2/2 slots while parallel_split is starting -> waits, then releases -> completes!
-    const workCap0 = await mcpCall<{ goal: { id: string }; change: { id: string } }>(mcpClient, 'preflight_begin_work', {
+    const workCap0 = await mcpCall<{ goal: { id: string }; change: { id: string } }>(mcpClient, 'switchboard_begin_work', {
       request_id: randomUUID(),
       project_id: project.id,
       conversation_key: randomUUID(),
@@ -574,13 +574,13 @@ setTimeout(() => process.exit(0), 25000);
       agent_type: 'codex-chat',
       likely_scope: ['src'],
     });
-    const repo8b = setupRepoWorkspace('preflight-r08b-', [
+    const repo8b = setupRepoWorkspace('switchboard-r08b-', [
       { id: 'unit', label: 'Check both modules', command: 'git', args: ['ls-files', '--error-unmatch', 'src/server.ts', 'src/view.ts'], timeout_seconds: 15, env_allowlist: [] },
     ]);
-    const splitReady = join(repo8b, '.preflight', 'r08b-split-ready');
-    const splitRelease = join(repo8b, '.preflight', 'r08b-split-release');
+    const splitReady = join(repo8b, '.switchboard', 'r08b-split-ready');
+    const splitRelease = join(repo8b, '.switchboard', 'r08b-split-release');
     const p8b = spawnCli(['exec', '--cwd', repo8b, '--change-id', workCap0.change.id, '--template', 'parallel_split'], {
-      PREFLIGHT_AGENT_TOKEN: cred.token,
+      SWITCHBOARD_AGENT_TOKEN: cred.token,
       MOCK_ACP_PARALLEL_MODE: '1',
       MOCK_ACP_WAIT_ON: 'PARALLEL_SPLIT_ARTIFACT',
       MOCK_ACP_READY_FILE: splitReady,
@@ -591,7 +591,7 @@ setTimeout(() => process.exit(0), 25000);
     // Wait briefly then release blocker1 so full capacity opens
     writeFileSync(splitRelease, 'go\n', 'utf8');
     setTimeout(() => {
-      void mcpCall(mcpClient, 'preflight_manage_claim', {
+      void mcpCall(mcpClient, 'switchboard_manage_claim', {
         request_id: randomUUID(),
         operation: 'release',
         change_id: blocker1.change.id,
@@ -610,7 +610,7 @@ setTimeout(() => process.exit(0), 25000);
   // Section 5: Run Epoch Fence, Cross-Epoch Step History, Evidence Invalidation, Full Pending Completion Replay, Migration 012->013
   // ==========================================================================
   if (!onlyCase || onlyCase === 'SEC5') {
-    const work = await mcpCall<{ goal: { id: string; version: number; definition_version: number }; change: { id: string; version: number; definition_version: number } }>(mcpClient, 'preflight_begin_work', {
+    const work = await mcpCall<{ goal: { id: string; version: number; definition_version: number }; change: { id: string; version: number; definition_version: number } }>(mcpClient, 'switchboard_begin_work', {
       request_id: randomUUID(),
       project_id: project.id,
       conversation_key: randomUUID(),
@@ -621,23 +621,23 @@ setTimeout(() => process.exit(0), 25000);
       agent_type: 'codex-chat',
       likely_scope: ['src/app.ts'],
     });
-    const sess1 = await mcpCall<{ session: { id: string }; runtime: { instance_id: string; epoch: number } }>(mcpClient, 'preflight_manage_session', {
+    const sess1 = await mcpCall<{ session: { id: string }; runtime: { instance_id: string; epoch: number } }>(mcpClient, 'switchboard_manage_session', {
       request_id: randomUUID(), operation: 'open', project_id: project.id, instance_id: randomUUID(), agent_type: 'codex-chat',
     });
-    const claim1 = await mcpCall<{ change: { version: number }; claim: { id: string; epoch: number } }>(mcpClient, 'preflight_manage_claim', {
+    const claim1 = await mcpCall<{ change: { version: number }; claim: { id: string; epoch: number } }>(mcpClient, 'switchboard_manage_claim', {
       request_id: randomUUID(), operation: 'claim', change_id: work.change.id, expected_version: work.change.version,
       session_id: sess1.session.id, runtime_id: sess1.runtime.instance_id, runtime_epoch: sess1.runtime.epoch, agent_type: 'codex-chat',
     });
     const runId = randomUUID();
     const sha = 'b'.repeat(40);
-    await mcpCall(mcpClient, 'preflight_report_run', {
+    await mcpCall(mcpClient, 'switchboard_report_run', {
       request_id: randomUUID(), operation: 'register', run_id: runId, change_id: work.change.id,
       session_id: sess1.session.id, runtime_id: sess1.runtime.instance_id, runtime_epoch: sess1.runtime.epoch,
       template: 'standard', base_sha: sha, run_epoch: 1, control_version: 1, state: 'queued',
     });
 
     // 5.1: Normal `update` CANNOT elevate run_epoch 1 -> 2!
-    await mcpExpectError(mcpClient, 'preflight_report_run', {
+    await mcpExpectError(mcpClient, 'switchboard_report_run', {
       request_id: randomUUID(), operation: 'update', run_id: runId, change_id: work.change.id,
       session_id: sess1.session.id, runtime_id: sess1.runtime.instance_id, runtime_epoch: sess1.runtime.epoch,
       lease_id: claim1.claim.id, lease_epoch: claim1.claim.epoch,
@@ -651,7 +651,7 @@ setTimeout(() => process.exit(0), 25000);
       input_version: 1, task_definition_version: 1, candidate_sha: sha,
     };
     const pushStep = (phase: string, attempt: number, status: string, artifact: Record<string, unknown>, state: string) =>
-      mcpCall(mcpClient, 'preflight_report_run', {
+      mcpCall(mcpClient, 'switchboard_report_run', {
         request_id: randomUUID(), operation: 'update', run_id: runId, change_id: work.change.id,
         session_id: sess1.session.id, runtime_id: sess1.runtime.instance_id, runtime_epoch: sess1.runtime.epoch,
         lease_id: claim1.claim.id, lease_epoch: claim1.claim.epoch,
@@ -666,13 +666,13 @@ setTimeout(() => process.exit(0), 25000);
     await pushStep('code_review', 1, 'completed', { verdict: 'pass', reviewed_sha: sha }, 'code_review');
 
     // Advance change to verifying so only step/verdict rules are tested
-    const sImpl = await mcpCall<{ change: { version: number } }>(mcpClient, 'preflight_report_progress', {
+    const sImpl = await mcpCall<{ change: { version: number } }>(mcpClient, 'switchboard_report_progress', {
       request_id: randomUUID(), change_id: work.change.id, session_id: sess1.session.id,
       runtime_id: sess1.runtime.instance_id, runtime_epoch: sess1.runtime.epoch,
       lease_id: claim1.claim.id, lease_epoch: claim1.claim.epoch, expected_version: claim1.change.version,
       status: 'implementing', summary: 'impl',
     });
-    const sVer = await mcpCall<{ change: { version: number } }>(mcpClient, 'preflight_report_progress', {
+    const sVer = await mcpCall<{ change: { version: number } }>(mcpClient, 'switchboard_report_progress', {
       request_id: randomUUID(), change_id: work.change.id, session_id: sess1.session.id,
       runtime_id: sess1.runtime.instance_id, runtime_epoch: sess1.runtime.epoch,
       lease_id: claim1.claim.id, lease_epoch: claim1.claim.epoch, expected_version: sImpl.change.version,
@@ -680,7 +680,7 @@ setTimeout(() => process.exit(0), 25000);
     });
 
     // 5.2a: plan_review with verdict='revise' MUST fail with PLAN_REVIEW_REQUIRED!
-    await mcpExpectError(mcpClient, 'preflight_report_run', {
+    await mcpExpectError(mcpClient, 'switchboard_report_run', {
       request_id: randomUUID(), operation: 'complete', run_id: runId, change_id: work.change.id,
       session_id: sess1.session.id, runtime_id: sess1.runtime.instance_id, runtime_epoch: sess1.runtime.epoch,
       lease_id: claim1.claim.id, lease_epoch: claim1.claim.epoch, run_epoch: 1, control_version: 1,
@@ -691,7 +691,7 @@ setTimeout(() => process.exit(0), 25000);
     // Approve plan_review attempt 2, then add a NEWER FAILED testing attempt 2 -> MUST invalidate attempt 1 pass!
     await pushStep('plan_review', 2, 'completed', { verdict: 'approve', summary: 'ok' }, 'plan_review');
     await pushStep('testing', 2, 'failed', { overall_passed: false, candidate_sha: sha, missing_criteria_indices: [] }, 'testing');
-    await mcpExpectError(mcpClient, 'preflight_report_run', {
+    await mcpExpectError(mcpClient, 'switchboard_report_run', {
       request_id: randomUUID(), operation: 'complete', run_id: runId, change_id: work.change.id,
       session_id: sess1.session.id, runtime_id: sess1.runtime.instance_id, runtime_epoch: sess1.runtime.epoch,
       lease_id: claim1.claim.id, lease_epoch: claim1.claim.epoch, run_epoch: 1, control_version: 1,
@@ -700,16 +700,16 @@ setTimeout(() => process.exit(0), 25000);
     }, 'INCOMPLETE_WORKFLOW');
 
     // 5.1 + 5.2b: Resume to epoch 2 via explicit `resume` with new session -> epoch 1 step preserved (NOT overwritten!) AND old session rejected with STALE_SESSION!
-    const sess2 = await mcpCall<{ session: { id: string }; runtime: { instance_id: string; epoch: number } }>(mcpClient, 'preflight_manage_session', {
+    const sess2 = await mcpCall<{ session: { id: string }; runtime: { instance_id: string; epoch: number } }>(mcpClient, 'switchboard_manage_session', {
       request_id: randomUUID(), operation: 'open', project_id: project.id, instance_id: randomUUID(), agent_type: 'codex-chat',
     });
-    await mcpCall(mcpClient, 'preflight_report_run', {
+    await mcpCall(mcpClient, 'switchboard_report_run', {
       request_id: randomUUID(), operation: 'resume', run_id: runId, change_id: work.change.id,
       session_id: sess2.session.id, runtime_id: sess2.runtime.instance_id, runtime_epoch: sess2.runtime.epoch,
       run_epoch: 2, control_version: 2, state: 'planning',
     });
     // Old session sess1 trying to write to epoch 2 MUST be rejected with STALE_SESSION!
-    await mcpExpectError(mcpClient, 'preflight_report_run', {
+    await mcpExpectError(mcpClient, 'switchboard_report_run', {
       request_id: randomUUID(), operation: 'update', run_id: runId, change_id: work.change.id,
       session_id: sess1.session.id, runtime_id: sess1.runtime.instance_id, runtime_epoch: sess1.runtime.epoch,
       lease_id: claim1.claim.id, lease_epoch: claim1.claim.epoch,
@@ -717,16 +717,16 @@ setTimeout(() => process.exit(0), 25000);
     }, 'STALE_SESSION');
 
     // Record planning attempt 1 under epoch 2 -> BOTH epoch 1 and epoch 2 rows must coexist in workflow_steps!
-    await mcpCall(mcpClient, 'preflight_manage_claim', {
+    await mcpCall(mcpClient, 'switchboard_manage_claim', {
       request_id: randomUUID(), operation: 'release', change_id: work.change.id,
       session_id: sess1.session.id, runtime_id: sess1.runtime.instance_id, runtime_epoch: sess1.runtime.epoch,
       lease_id: claim1.claim.id, lease_epoch: claim1.claim.epoch,
     });
-    const claim2 = await mcpCall<{ change: { version: number }; claim: { id: string; epoch: number } }>(mcpClient, 'preflight_manage_claim', {
+    const claim2 = await mcpCall<{ change: { version: number }; claim: { id: string; epoch: number } }>(mcpClient, 'switchboard_manage_claim', {
       request_id: randomUUID(), operation: 'claim', change_id: work.change.id, expected_version: sVer.change.version + 1,
       session_id: sess2.session.id, runtime_id: sess2.runtime.instance_id, runtime_epoch: sess2.runtime.epoch, agent_type: 'codex-chat',
     });
-    await mcpCall(mcpClient, 'preflight_report_run', {
+    await mcpCall(mcpClient, 'switchboard_report_run', {
       request_id: randomUUID(), operation: 'update', run_id: runId, change_id: work.change.id,
       session_id: sess2.session.id, runtime_id: sess2.runtime.instance_id, runtime_epoch: sess2.runtime.epoch,
       lease_id: claim2.claim.id, lease_epoch: claim2.claim.epoch,
@@ -737,14 +737,14 @@ setTimeout(() => process.exit(0), 25000);
     assert.deepEqual(planRows.map(r => r.run_epoch), [1, 2], 'Migration 013 must preserve epoch 1 and epoch 2 step history separately!');
 
     // Same-length acceptance wording change MUST increment definition_version and invalidate prior evidence!
-    const updGoal = await mcpCall<{ goal: { definition_version: number } }>(mcpClient, 'preflight_update_intent', {
+    const updGoal = await mcpCall<{ goal: { definition_version: number } }>(mcpClient, 'switchboard_update_intent', {
       request_id: randomUUID(), goal_id: work.goal.id, expected_version: work.goal.version,
       acceptance: ['Criterion Alpha (revised wording, same length)'],
     });
     assert.equal(updGoal.goal.definition_version, 2);
 
     // 5.3: Full pending_completion replay when `complete` never reaches server (transport drop -> finalizing -> CLI resume replays exact request_id with 0 duplicate model calls!)
-    const workReplay = await mcpCall<{ goal: { id: string }; change: { id: string } }>(mcpClient, 'preflight_begin_work', {
+    const workReplay = await mcpCall<{ goal: { id: string }; change: { id: string } }>(mcpClient, 'switchboard_begin_work', {
       request_id: randomUUID(), project_id: project.id, conversation_key: randomUUID(), intent_key: randomUUID(),
       title: 'Sec5.3 full pending_completion replay',
       objective: 'Replay persisted completion request without re-running models',
@@ -780,7 +780,7 @@ setTimeout(() => process.exit(0), 25000);
     });
     await new Promise<void>(r => dropProxy.listen(0, '127.0.0.1', r));
     const proxyPort = (dropProxy.address() as { port: number }).port;
-    const repo53 = setupRepoWorkspace('preflight-sec53-', [
+    const repo53 = setupRepoWorkspace('switchboard-sec53-', [
       { id: 'unit', label: 'Unit', command: process.execPath, args: ['scripts/check-fix.mjs'], timeout_seconds: 15, env_allowlist: [] },
     ]);
     // Point initial exec at dropProxy so `complete` fails with transient transport drop AFTER persisting full `pending_completion`!
@@ -795,11 +795,11 @@ setTimeout(() => process.exit(0), 25000);
       project_id: project.id,
       repo: 'org/stability-r2',
       member: 'alice',
-      token_env_var: 'PREFLIGHT_AGENT_TOKEN',
+      token_env_var: 'SWITCHBOARD_AGENT_TOKEN',
     }, { overwrite: true });
     try {
       const p53 = await spawnCli(['exec', '--cwd', repo53, '--change-id', workReplay.change.id, '--template', 'quick_fix'], {
-        PREFLIGHT_AGENT_TOKEN: cred.token,
+        SWITCHBOARD_AGENT_TOKEN: cred.token,
         MOCK_ACP_EDIT_FILE: 'src/app.ts',
         MOCK_ACP_EDIT_CONTENT: 'export const fixed = true;\nexport const v1Compat = true;\n',
         MOCK_CODEX_SCENARIO: 'audit_pass',
@@ -825,12 +825,12 @@ setTimeout(() => process.exit(0), 25000);
         project_id: project.id,
         repo: 'org/stability-r2',
         member: 'alice',
-        token_env_var: 'PREFLIGHT_AGENT_TOKEN',
+        token_env_var: 'SWITCHBOARD_AGENT_TOKEN',
       }, { overwrite: true });
-      const replayAcpLog = join(repo53, '.preflight', 'replay53-acp.jsonl');
-      const replayCodexLog = join(repo53, '.preflight', 'replay53-codex.jsonl');
+      const replayAcpLog = join(repo53, '.switchboard', 'replay53-acp.jsonl');
+      const replayCodexLog = join(repo53, '.switchboard', 'replay53-codex.jsonl');
       const p53Resume = await spawnCli(['resume', '--cwd', repo53, '--run-id', j53Before.run_id], {
-        PREFLIGHT_AGENT_TOKEN: cred.token,
+        SWITCHBOARD_AGENT_TOKEN: cred.token,
         MOCK_ACP_PROMPT_LOG: replayAcpLog,
         MOCK_CODEX_PROMPT_LOG: replayCodexLog,
       }).done;

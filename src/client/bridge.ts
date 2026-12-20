@@ -34,12 +34,12 @@ import { WORKFLOW_TEMPLATES, type WorkflowTemplateName } from '../orchestration/
 
 const LOCAL_ORCHESTRATION_TOOLS: Tool[] = [
   {
-    name: 'preflight_run_start',
+    name: 'switchboard_run_start',
     description: 'Start a local multi-model orchestration workflow for a registered change_id (local bridge only; returns run_id immediately). Once delegated, stop editing code directly in this conversation.',
     inputSchema: {
       type: 'object',
       properties: {
-        change_id: { type: 'string', description: 'UUID of the change registered via preflight_begin_work' },
+        change_id: { type: 'string', description: 'UUID of the change registered via switchboard_begin_work' },
         template: { type: 'string', enum: [...WORKFLOW_TEMPLATES], description: 'Workflow template (standard, quick_fix, audit_only, parallel_split)' },
         implementer_role: { type: 'string', description: 'Optional implementer role override (e.g., implementer_backend or implementer_frontend)' },
         role_overrides: { type: 'object', additionalProperties: { type: 'string' }, description: 'Optional role -> model_profile overrides' },
@@ -51,7 +51,7 @@ const LOCAL_ORCHESTRATION_TOOLS: Tool[] = [
     },
   },
   {
-    name: 'preflight_run_status',
+    name: 'switchboard_run_status',
     description: 'Inspect local multi-model orchestration run state, current role/actual model, budget usage, audit verdict, and incremental timeline events.',
     inputSchema: {
       type: 'object',
@@ -63,7 +63,7 @@ const LOCAL_ORCHESTRATION_TOOLS: Tool[] = [
     },
   },
   {
-    name: 'preflight_run_control',
+    name: 'switchboard_run_control',
     description: 'Pause, resume, cancel, correct scope/requirements, or switch a role model on a local multi-model orchestration run.',
     inputSchema: {
       type: 'object',
@@ -103,10 +103,10 @@ const LOCAL_ORCHESTRATION_TOOLS: Tool[] = [
 const LOCAL_ORCHESTRATION_TOOL_NAMES = new Set(LOCAL_ORCHESTRATION_TOOLS.map(t => t.name));
 
 const READ_TOOLS = new Set([
-  'preflight_get_project',
-  'preflight_get_context',
-  'preflight_search_findings',
-  'preflight_get_updates',
+  'switchboard_get_project',
+  'switchboard_get_context',
+  'switchboard_search_findings',
+  'switchboard_get_updates',
 ]);
 
 export type BridgeOptions = {
@@ -126,7 +126,7 @@ type UpstreamResult = {
   structuredContent?: Record<string, unknown>;
 };
 
-export class PreflightStdioBridge {
+export class SwitchboardStdioBridge {
   public readonly connection: ConnectionConfig;
   public readonly journal: BridgeJournal;
   private upstream: Client | null = null;
@@ -153,7 +153,7 @@ export class PreflightStdioBridge {
     if (!options.token.trim()) {
       throw new Error(`Missing token in environment variable ${this.connection.token_env_var}`);
     }
-    this.log = (msg) => (options.log ?? ((m) => process.stderr.write(`[preflight-bridge] ${m}\n`)))(sanitizeSecret(msg, options.token));
+    this.log = (msg) => (options.log ?? ((m) => process.stderr.write(`[switchboard-bridge] ${m}\n`)))(sanitizeSecret(msg, options.token));
     const clientId = options.clientId ?? randomUUID();
     this.unlock = lockJournal(options.cwd, clientId);
     try {
@@ -197,16 +197,16 @@ export class PreflightStdioBridge {
 
   private async connectUpstream(): Promise<Client> {
     if (this.upstream) return this.upstream;
-    const client = new Client({ name: 'preflight-stdio-bridge', version: '0.1.0' });
+    const client = new Client({ name: 'switchboard-stdio-bridge', version: '0.1.0' });
     try {
       const transport = new StreamableHTTPClientTransport(new URL(this.connection.server_url), {
         requestInit: { headers: { Authorization: `Bearer ${this.options.token}` } },
       });
       await client.connect(transport);
       const listed = await client.listTools();
-      this.cachedTools = listed.tools.filter(t => t.name !== 'preflight_manage_session');
+      this.cachedTools = listed.tools.filter(t => t.name !== 'switchboard_manage_session');
       if (this.connection.instance_id) {
-        const probeRes = await this.rawCall(client, 'preflight_get_project', {});
+        const probeRes = await this.rawCall(client, 'switchboard_get_project', {});
         if (probeRes.isError) {
           throw new Error(`Credential/context verification failed: ${this.parseErrorCode(probeRes)}`);
         }
@@ -238,9 +238,9 @@ export class PreflightStdioBridge {
     if (this.options.clientId) return;
     this.backlog ??= anonymousBacklog(this.options.cwd, this.journal);
     for (const clientId of [...this.backlog]) {
-      let previous: PreflightStdioBridge | undefined;
+      let previous: SwitchboardStdioBridge | undefined;
       try {
-        previous = new PreflightStdioBridge({ ...this.options, clientId, modelName: undefined });
+        previous = new SwitchboardStdioBridge({ ...this.options, clientId, modelName: undefined });
         if (pendingOutbox(previous.journal).length) {
           const client = await previous.connectUpstream();
           const result = await previous.replayPending(client);
@@ -280,7 +280,7 @@ export class PreflightStdioBridge {
   private async ensureRuntime(client: Client): Promise<void> {
     if (!this.journal.session_id) {
       const instanceId = randomUUID();
-      const opened = await this.rawCall(client, 'preflight_manage_session', {
+      const opened = await this.rawCall(client, 'switchboard_manage_session', {
         request_id: randomUUID(),
         operation: 'open',
         project_id: this.connection.project_id,
@@ -302,7 +302,7 @@ export class PreflightStdioBridge {
 
     // Recover only an expired instance. A stale epoch means another owner took over.
     if (this.journal.runtime_id && this.journal.runtime_epoch) {
-      const hb = await this.rawCall(client, 'preflight_manage_session', {
+      const hb = await this.rawCall(client, 'switchboard_manage_session', {
         request_id: randomUUID(),
         operation: 'heartbeat',
         session_id: this.journal.session_id,
@@ -322,12 +322,12 @@ export class PreflightStdioBridge {
       if (code !== 'RUNTIME_EXPIRED') throw new Error(`Cannot resume runtime: ${code}`);
     }
 
-    const snap = await this.rawCall(client, 'preflight_get_project', { project_id: this.connection.project_id });
+    const snap = await this.rawCall(client, 'switchboard_get_project', { project_id: this.connection.project_id });
     if (snap.isError) throw new Error('Cannot read runtime snapshot');
     const runtimes = (snap.structuredContent as { data?: { reliability?: { runtimes?: { session_id: string; version: number }[] } } })?.data?.reliability?.runtimes ?? [];
     const current = runtimes.find((r) => r.session_id === this.journal.session_id);
     if (!current) throw new Error('Previous runtime not found');
-    const recovered = await this.rawCall(client, 'preflight_manage_session', {
+    const recovered = await this.rawCall(client, 'switchboard_manage_session', {
       request_id: randomUUID(),
       operation: 'recover',
       session_id: this.journal.session_id,
@@ -349,23 +349,23 @@ export class PreflightStdioBridge {
 
   private enrichArgs(name: string, rawArgs: Record<string, unknown>): Record<string, unknown> {
     const args: Record<string, unknown> = { ...rawArgs };
-    if (name === 'preflight_get_project' && !args.project_id) {
+    if (name === 'switchboard_get_project' && !args.project_id) {
       args.project_id = this.connection.project_id;
     }
-    if (name === 'preflight_begin_work' && !args.project_id) {
+    if (name === 'switchboard_begin_work' && !args.project_id) {
       args.project_id = this.connection.project_id;
     }
     if (this.journal.session_id) {
       if (args.session_id && args.session_id !== this.journal.session_id) throw new Error('Session belongs to another bridge');
-      if (['preflight_begin_work', 'preflight_start_work', 'preflight_manage_claim', 'preflight_get_updates', 'preflight_ack_updates'].includes(name)) {
+      if (['switchboard_begin_work', 'switchboard_start_work', 'switchboard_manage_claim', 'switchboard_get_updates', 'switchboard_ack_updates'].includes(name)) {
         args.session_id = this.journal.session_id;
       }
-      if (name === 'preflight_get_context' && args.change_id && !args.session_id) {
+      if (name === 'switchboard_get_context' && args.change_id && !args.session_id) {
         args.session_id = this.journal.session_id;
       }
     }
     if (this.journal.runtime_id && this.journal.runtime_epoch) {
-      if (!READ_TOOLS.has(name) || name === 'preflight_get_updates') {
+      if (!READ_TOOLS.has(name) || name === 'switchboard_get_updates') {
         args.runtime_id = this.journal.runtime_id;
         args.runtime_epoch = this.journal.runtime_epoch;
       }
@@ -432,7 +432,7 @@ export class PreflightStdioBridge {
     if (res.isError) return;
     const data = (res.structuredContent as { data?: Record<string, unknown> })?.data;
     if (!data) return;
-    if (name === 'preflight_manage_claim' || name === 'preflight_start_work') {
+    if (name === 'switchboard_manage_claim' || name === 'switchboard_start_work') {
       const op = args.operation ?? args.mode;
       const claim = data.claim as { id: string; epoch: number; change_id: string; expires_at: string } | undefined;
       if ((op === 'claim' || op === 'renew') && claim) {
@@ -446,7 +446,7 @@ export class PreflightStdioBridge {
         removeLease(this.options.cwd, this.journal, args.change_id);
       }
     }
-    if (name === 'preflight_report_progress' && (args.status === 'completed' || args.status === 'abandoned') && typeof args.change_id === 'string') {
+    if (name === 'switchboard_report_progress' && (args.status === 'completed' || args.status === 'abandoned') && typeof args.change_id === 'string') {
       removeLease(this.options.cwd, this.journal, args.change_id);
     }
   }
@@ -468,13 +468,13 @@ export class PreflightStdioBridge {
       };
     }
     try {
-      if (name === 'preflight_run_start') {
+      if (name === 'switchboard_run_start') {
         const changeId = String(rawArgs.change_id ?? '');
         if (!changeId) throw new Error('change_id is required');
         // Entry bridge must NOT hold an active primary lease on this change before delegating
         const held = this.journal.leases.find(l => l.change_id === changeId);
         if (held) {
-          throw new Error(`HANDOFF_REQUIRED: This conversation currently holds the primary lease on ${changeId}. Release the lease via preflight_manage_claim before delegating to multi-model orchestration.`);
+          throw new Error(`HANDOFF_REQUIRED: This conversation currently holds the primary lease on ${changeId}. Release the lease via switchboard_manage_claim before delegating to multi-model orchestration.`);
         }
         const data = launchLocalOrchestrationRun({
           cwd: this.options.cwd,
@@ -488,21 +488,21 @@ export class PreflightStdioBridge {
           request_id: typeof rawArgs.request_id === 'string' ? rawArgs.request_id : randomUUID(),
         }, {
           token: this.options.token,
-          spawnWorker: process.env.PREFLIGHT_ORCH_NO_SPAWN !== '1',
+          spawnWorker: process.env.SWITCHBOARD_ORCH_NO_SPAWN !== '1',
         });
-        const payload = { data, meta: { source: 'preflight-bridge-local', repo: this.connection.repo } };
+        const payload = { data, meta: { source: 'switchboard-bridge-local', repo: this.connection.repo } };
         return { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload };
       }
 
-      if (name === 'preflight_run_status') {
+      if (name === 'switchboard_run_status') {
         const runId = typeof rawArgs.run_id === 'string' ? rawArgs.run_id : undefined;
         const sinceSeq = typeof rawArgs.since_seq === 'number' ? rawArgs.since_seq : 0;
         const data = getLocalRunStatus(this.options.cwd, runId, sinceSeq);
-        const payload = { data, meta: { source: 'preflight-bridge-local', repo: this.connection.repo } };
+        const payload = { data, meta: { source: 'switchboard-bridge-local', repo: this.connection.repo } };
         return { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload };
       }
 
-      if (name === 'preflight_run_control') {
+      if (name === 'switchboard_run_control') {
         const runId = String(rawArgs.run_id ?? '');
         const action = String(rawArgs.action ?? '') as 'pause' | 'resume' | 'cancel' | 'correct' | 'switch_role_model';
         const expectedControlVersion = Number(rawArgs.expected_control_version);
@@ -529,7 +529,7 @@ export class PreflightStdioBridge {
           const synced = await syncOfflineRunCancellation({ cwd: this.options.cwd, runId, token: this.options.token });
           data.state = synced.state as typeof data.state;
         }
-        const payload = { data, meta: { source: 'preflight-bridge-local', repo: this.connection.repo } };
+        const payload = { data, meta: { source: 'switchboard-bridge-local', repo: this.connection.repo } };
         return { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload };
       }
 
@@ -558,7 +558,7 @@ export class PreflightStdioBridge {
   }
 
   private async pollUpdates(client: Client) {
-    const result = await this.rawCall(client, 'preflight_get_updates', this.enrichArgs('preflight_get_updates', { limit: 10 }));
+    const result = await this.rawCall(client, 'switchboard_get_updates', this.enrichArgs('switchboard_get_updates', { limit: 10 }));
     if (result.isError) return;
     this.updates = result.structuredContent?.data as typeof this.updates;
   }
@@ -586,7 +586,7 @@ export class PreflightStdioBridge {
     const outboxEntry = isSafe ? enqueueOutbox(this.options.cwd, this.journal, name, requestId, business) : null;
 
     try {
-      if (name === 'preflight_manage_session') throw new Error('The bridge manages its own session');
+      if (name === 'switchboard_manage_session') throw new Error('The bridge manages its own session');
       const client = await this.connectUpstream();
       await this.recoverAnonymous();
       await this.replayPending(client);
@@ -607,8 +607,8 @@ export class PreflightStdioBridge {
         }
       }
       this.trackLeaseFromResult(name, enriched, res);
-      if (name === 'preflight_ack_updates') this.updates = undefined;
-      if (!res.isError && name !== 'preflight_get_updates' && name !== 'preflight_ack_updates') {
+      if (name === 'switchboard_ack_updates') this.updates = undefined;
+      if (!res.isError && name !== 'switchboard_get_updates' && name !== 'switchboard_ack_updates') {
         // A failed notification read must never turn a committed write into an offline retry.
         await this.pollUpdates(client).catch(() => this.log('Update check deferred'));
         if (this.updates?.updates.length && res.structuredContent) {
@@ -632,7 +632,7 @@ export class PreflightStdioBridge {
             text: JSON.stringify({
               error: {
                 code: 'OFFLINE_STATEFUL_REJECTED',
-                message: `Preflight server is unreachable. Cannot verify lease/version for ${name}; continue local coding safely and refresh context before retrying.`,
+                message: `Switchboard server is unreachable. Cannot verify lease/version for ${name}; continue local coding safely and refresh context before retrying.`,
               },
             }),
           }],
@@ -656,7 +656,7 @@ export class PreflightStdioBridge {
         pending_count: pendingOutbox(this.journal).length,
         reason,
       },
-      meta: { source: 'preflight-bridge', offline: true, repo: this.connection.repo },
+      meta: { source: 'switchboard-bridge', offline: true, repo: this.connection.repo },
     };
     return {
       content: [{ type: 'text', text: JSON.stringify(payload) }],
@@ -670,7 +670,7 @@ export class PreflightStdioBridge {
     }
     const client = this.upstream;
     if (!client || !this.journal.session_id || !this.journal.runtime_id || !this.journal.runtime_epoch) return;
-    const hb = await this.rawCall(client, 'preflight_manage_session', {
+    const hb = await this.rawCall(client, 'switchboard_manage_session', {
       request_id: randomUUID(),
       operation: 'heartbeat',
       session_id: this.journal.session_id,
@@ -695,7 +695,7 @@ export class PreflightStdioBridge {
       for (const lease of [...this.journal.leases]) {
         const remaining = Date.parse(lease.expires_at) - nowMs;
         if (remaining > this.leaseRenewThresholdMs) continue;
-        const renewed = await this.rawCall(client, 'preflight_manage_claim', {
+        const renewed = await this.rawCall(client, 'switchboard_manage_claim', {
           request_id: randomUUID(),
           operation: 'renew',
           change_id: lease.change_id,
@@ -706,7 +706,7 @@ export class PreflightStdioBridge {
           runtime_epoch: this.journal.runtime_epoch,
         });
         if (!renewed.isError) {
-          this.trackLeaseFromResult('preflight_manage_claim', { operation: 'renew', change_id: lease.change_id }, renewed);
+          this.trackLeaseFromResult('switchboard_manage_claim', { operation: 'renew', change_id: lease.change_id }, renewed);
         } else {
           const code = this.parseErrorCode(renewed);
           if (code === 'LEASE_REQUIRED' || code === 'CLAIM_NOT_ALLOWED') {
@@ -721,7 +721,7 @@ export class PreflightStdioBridge {
     if (!this.journal.leases.length || !this.upstream || !this.journal.session_id) return;
     for (const lease of [...this.journal.leases]) {
       try {
-        const result = await this.rawCall(this.upstream, 'preflight_manage_claim', {
+        const result = await this.rawCall(this.upstream, 'switchboard_manage_claim', {
           request_id: randomUUID(),
           operation: 'release',
           change_id: lease.change_id,
@@ -746,7 +746,7 @@ export class PreflightStdioBridge {
     await this.releaseAllLeases('shutdown');
     if (this.upstream && this.journal.session_id && this.journal.runtime_id && this.journal.runtime_epoch) {
       try {
-        await this.rawCall(this.upstream, 'preflight_manage_session', {
+        await this.rawCall(this.upstream, 'switchboard_manage_session', {
           request_id: randomUUID(),
           operation: 'close',
           session_id: this.journal.session_id,
@@ -761,7 +761,7 @@ export class PreflightStdioBridge {
 
   public async startStdio(): Promise<void> {
     const server = new Server(
-      { name: 'preflight-bridge', version: '0.1.0' },
+      { name: 'switchboard-bridge', version: '0.1.0' },
       { capabilities: { tools: {} } },
     );
     server.setRequestHandler(ListToolsRequestSchema, async () => this.handleListTools());

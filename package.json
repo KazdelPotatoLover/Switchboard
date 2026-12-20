@@ -1,5 +1,5 @@
 {
-  "name": "preflight",
+  "name": "switchboard",
   "version": "0.1.0",
   "private": true,
   "description": "A shared MCP collaboration server for coding teams",

@@ -40,8 +40,8 @@ export async function loadBlockingDecisions(db: QueryDatabase, actor: Actor, cha
 }
 
 /**
- * Unified domain completion validator shared by both ordinary `preflight_report_progress`
- * and atomic orchestrated `preflight_report_run(operation='complete')`.
+ * Unified domain completion validator shared by both ordinary `switchboard_report_progress`
+ * and atomic orchestrated `switchboard_report_run(operation='complete')`.
  */
 export async function validateChangeCompletion(input: CompletionCheckInput): Promise<{
   verified: Verification;

@@ -44,9 +44,9 @@ describe('collaboration boundaries', () => {
   });
   it('rejects unknown source-of-truth fields and unsafe scopes', () => {
     const input = { request_id: randomUUID(), goal_id: randomUUID(), title: 'Fix', agent_type: 'test' };
-    expect(schemas.preflight_start_work.safeParse({ ...input, actual_scope: ['auth.ts'] }).success).toBe(false);
+    expect(schemas.switchboard_start_work.safeParse({ ...input, actual_scope: ['auth.ts'] }).success).toBe(false);
     for (const path of ['../secret', '/etc/passwd', '.env', 'src/.env.local', 'key.pem'])
-      expect(schemas.preflight_start_work.safeParse({ ...input, likely_scope: [path] }).success).toBe(false);
+      expect(schemas.switchboard_start_work.safeParse({ ...input, likely_scope: [path] }).success).toBe(false);
   });
   it('uses stable canonical input hashing regardless of key order', () => {
     expect(canonical({ b: 1, a: { y: 2, x: 3 } })).toBe(canonical({ a: { x: 3, y: 2 }, b: 1 }));
@@ -56,24 +56,24 @@ describe('collaboration boundaries', () => {
     const input = { request_id: randomUUID(), change_id: randomUUID(), session_id: randomUUID(), decision_id: randomUUID(),
       expected_version: 1, stance: 'accept', option_id: randomUUID(), rationale: 'Reviewed against the goal',
       evidence: { goal_alignment: 'Matches goal', constraints_check: 'Checked boundaries', verification: 'Actual tests passed' } };
-    expect(schemas.preflight_review_decision.safeParse(input).success).toBe(true);
-    expect(schemas.preflight_review_decision.safeParse({ ...input, option_id: undefined }).success).toBe(false);
-    expect(schemas.preflight_review_decision.safeParse({ ...input, stance: 'object', option_id: undefined }).success).toBe(true);
+    expect(schemas.switchboard_review_decision.safeParse(input).success).toBe(true);
+    expect(schemas.switchboard_review_decision.safeParse({ ...input, option_id: undefined }).success).toBe(false);
+    expect(schemas.switchboard_review_decision.safeParse({ ...input, stance: 'object', option_id: undefined }).success).toBe(true);
     for (const key of ['goal_alignment', 'constraints_check', 'verification']) {
-      expect(schemas.preflight_review_decision.safeParse({ ...input, evidence: { ...input.evidence, [key]: '  ' } }).success).toBe(false);
+      expect(schemas.switchboard_review_decision.safeParse({ ...input, evidence: { ...input.evidence, [key]: '  ' } }).success).toBe(false);
     }
-    expect(schemas.preflight_review_decision.safeParse({ ...input, vote_for_member: 'bob' }).success).toBe(false);
+    expect(schemas.switchboard_review_decision.safeParse({ ...input, vote_for_member: 'bob' }).success).toBe(false);
   });
   it('defaults engineering proposals to within-goal coordination and validates isolation evidence', () => {
     const proposal = { request_id: randomUUID(), change_id: randomUUID(), session_id: randomUUID(), question: 'Choose an approach', context: 'Within existing requirements',
       category: 'product_behavior', urgency: 'blocking', options: [{ label: 'A', description: 'First approach' }, { label: 'B', description: 'Second approach' }] };
-    expect(schemas.preflight_propose_decision.parse(proposal).authority).toBe('within_goal');
-    expect(schemas.preflight_propose_decision.safeParse({ ...proposal, authority: 'human_required' }).success).toBe(false);
+    expect(schemas.switchboard_propose_decision.parse(proposal).authority).toBe('within_goal');
+    expect(schemas.switchboard_propose_decision.safeParse({ ...proposal, authority: 'human_required' }).success).toBe(false);
     const progress = { request_id: randomUUID(), change_id: randomUUID(), session_id: randomUUID(), expected_version: 1, status: 'completed', summary: 'Finished',
       verification: { head_sha: 'a'.repeat(40), command: 'npm test', result: 'passed', criteria: [{ index: 0, passed: true, evidence: 'Actual evidence' }],
         isolated_decisions: [{ decision_id: randomUUID(), mitigation: 'Limit disputed scope', evidence: 'Boundary test passed' }] } };
-    expect(schemas.preflight_report_progress.safeParse(progress).success).toBe(true);
-    expect(schemas.preflight_report_progress.safeParse({ ...progress, verification: { ...progress.verification, isolated_decisions: [{ ...progress.verification.isolated_decisions[0], mitigation: '' }] } }).success).toBe(false);
+    expect(schemas.switchboard_report_progress.safeParse(progress).success).toBe(true);
+    expect(schemas.switchboard_report_progress.safeParse({ ...progress, verification: { ...progress.verification, isolated_decisions: [{ ...progress.verification.isolated_decisions[0], mitigation: '' }] } }).success).toBe(false);
   });
   it('rejects expired or mismatched tokens', () => {
     const token = 'private-test-token';

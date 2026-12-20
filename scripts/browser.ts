@@ -21,7 +21,7 @@ const token = randomBytes(32).toString('hex');
 const actor = { member: 'browser-agent', role: 'agent' as const, repo };
 const peerActor = { member: 'browser-peer', role: 'agent' as const, repo };
 type ReviewDecision = { id: string; version: number; status: string; options: { id: string; label: string }[] };
-const reviewAction = 'preflight_review_decision' as Parameters<CollaborationService['execute']>[1];
+const reviewAction = 'switchboard_review_decision' as Parameters<CollaborationService['execute']>[1];
 const credentials: Credential[] = [{
   member: 'team-lead', role: 'human', repo,
   token_hash: createHash('sha256').update(token).digest('hex'),
@@ -36,23 +36,23 @@ let browser: Browser | undefined;
 
 try {
   await migrate(process.env.DATABASE_URL, testSchema);
-  browser = await chromium.launch({ headless: true, executablePath: process.env.PREFLIGHT_CHROMIUM_PATH });
-  const { goal } = await service.execute(actor, 'preflight_register_goal', {
+  browser = await chromium.launch({ headless: true, executablePath: process.env.SWITCHBOARD_CHROMIUM_PATH });
+  const { goal } = await service.execute(actor, 'switchboard_register_goal', {
     request_id: randomUUID(), title: '修复登录超时', objective: '保持公共接口兼容', acceptance: ['相关测试通过'],
   }) as { goal: typeof t.goals.$inferSelect };
   const unsafeAgentType = '<svg onload=alert(1)> browser-test';
-  const work = await service.execute(actor, 'preflight_start_work', {
+  const work = await service.execute(actor, 'switchboard_start_work', {
     request_id: randomUUID(), goal_id: goal.id, title: '调查登录异常', agent_type: unsafeAgentType, likely_scope: ['src/auth.ts'],
   }) as { change: t.Change; session_id: string };
   const unsafeFinding = '<img src=x onerror=alert(1)>\n保留换行与发现内容';
-  await service.execute(actor, 'preflight_publish_findings', {
+  await service.execute(actor, 'switchboard_publish_findings', {
     request_id: randomUUID(), change_id: work.change.id, session_id: work.session_id,
     findings: [{ kind: 'hypothesis', content: unsafeFinding, confidence: 0.42 }],
   });
-  const peer = await service.execute(peerActor, 'preflight_start_work', {
+  const peer = await service.execute(peerActor, 'switchboard_start_work', {
     request_id: randomUUID(), goal_id: goal.id, title: '验证兼容边界', agent_type: 'browser-test',
   }) as { change: t.Change; session_id: string };
-  const { decision } = await service.execute(actor, 'preflight_propose_decision', {
+  const { decision } = await service.execute(actor, 'switchboard_propose_decision', {
     request_id: randomUUID(), change_id: work.change.id, session_id: work.session_id,
     question: '是否调整公共错误格式？', context: '需要团队共同确认兼容边界', category: 'public_api_behavior',
     urgency: 'blocking', options: [{ label: 'A', description: '修改错误格式' }, { label: 'B', description: '保持兼容' }],
@@ -125,7 +125,7 @@ try {
   assert.match(await coordination.innerText(), /Agent 已达成一致：B/);
 
   // 3-round disagreement -> deferred isolation + input gap.
-  const { decision: disagreement } = await service.execute(actor, 'preflight_propose_decision', {
+  const { decision: disagreement } = await service.execute(actor, 'switchboard_propose_decision', {
     request_id: randomUUID(), change_id: work.change.id, session_id: work.session_id,
     question: '普通实现分歧', context: '三轮后隔离推进', category: 'architecture_boundary', urgency: 'blocking',
     options: [{ label: 'A', description: '实现 A' }, { label: 'B', description: '实现 B' }], affected_change_ids: [peer.change.id],
@@ -134,7 +134,7 @@ try {
     await review(actor, work, disagreement.id, 'object');
     await review(peerActor, peer, disagreement.id, 'object');
   }
-  const { decision: gap } = await service.execute(actor, 'preflight_propose_decision', {
+  const { decision: gap } = await service.execute(actor, 'switchboard_propose_decision', {
     request_id: randomUUID(), change_id: work.change.id, session_id: work.session_id,
     question: '缺少目标边界', context: '需要补充允许变更的目标范围', category: 'product_behavior', urgency: 'normal',
     authority: 'missing_information', options: [{ label: 'A', description: '范围 A' }, { label: 'B', description: '范围 B' }],
@@ -143,7 +143,7 @@ try {
   for (const status of ['implementing', 'verifying', 'completed']) {
     const current = (await service.project(peerActor)).changes.find(c => c.id === peer.change.id);
     assert(current);
-    await service.execute(peerActor, 'preflight_report_progress', {
+    await service.execute(peerActor, 'switchboard_report_progress', {
       request_id: randomUUID(), change_id: peer.change.id, session_id: peer.session_id,
       expected_version: current.version, status, summary: '浏览器测试隔离证据记录',
       ...(status === 'completed' ? {
@@ -170,7 +170,7 @@ try {
   // Escape closes drawer; XSS goal title renders safely with zero DOM injection.
   await page.keyboard.press('Escape');
   assert(await page.locator('#drawer').isHidden());
-  await service.execute(actor, 'preflight_register_goal', {
+  await service.execute(actor, 'switchboard_register_goal', {
     request_id: randomUUID(), title: '<img src=x onerror=alert(1)> 新的计划目标', objective: '保留历史观察', acceptance: ['通过'],
   });
   await page.locator('#refresh').click();
@@ -178,11 +178,11 @@ try {
   assert.equal(await page.locator('#workspace img, #workspace script, #workspace svg').count(), 0);
   assert.equal(await page.evaluate(() => localStorage.length + sessionStorage.length), 0);
 
-  await mkdir('.preflight/screenshots', { recursive: true });
-  await page.screenshot({ path: '.preflight/screenshots/board-desktop.png' });
+  await mkdir('.switchboard/screenshots', { recursive: true });
+  await page.screenshot({ path: '.switchboard/screenshots/board-desktop.png' });
   await page.setViewportSize({ width: 390, height: 844 });
   assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'Mobile canvas overflows horizontally');
-  await page.screenshot({ path: '.preflight/screenshots/board-mobile.png' });
+  await page.screenshot({ path: '.switchboard/screenshots/board-mobile.png' });
 
   await page.locator('#logout').click();
   await page.locator('#login-screen').waitFor({ state: 'visible' });

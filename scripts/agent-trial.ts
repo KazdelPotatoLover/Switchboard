@@ -15,10 +15,10 @@ import type { Actor } from '../src/domain/contracts.js';
 import type { Credential } from '../src/config.js';
 import type * as t from '../src/db/schema.js';
 const run = promisify(execFile), url=process.env.DATABASE_URL; if (!url) throw new Error('DATABASE_URL required');
-const trials=Number(process.env.PREFLIGHT_TRIALS ?? 3); if (!Number.isInteger(trials) || trials<1 || trials>3) throw new Error('Trials must be 1..3');
+const trials=Number(process.env.SWITCHBOARD_TRIALS ?? 3); if (!Number.isInteger(trials) || trials<1 || trials>3) throw new Error('Trials must be 1..3');
 const report: unknown[]=[];
 for(let trial=1;trial<=trials;trial++) {
-  const schema=`agents_${randomUUID().replaceAll('-','')}`,repo=`trial/${randomUUID()}`,root=resolve(`.preflight/agent-trials/${Date.now()}-${trial}`);
+  const schema=`agents_${randomUUID().replaceAll('-','')}`,repo=`trial/${randomUUID()}`,root=resolve(`.switchboard/agent-trials/${Date.now()}-${trial}`);
   const admin=postgres(url,{max:1,onnotice:()=>{}});await admin.unsafe(`CREATE SCHEMA "${schema}"`);
   const connection=connectDatabase(url,schema);await migrate(url,schema);
   const service=new CollaborationService(connection.db),lead: Actor={member:'trial-lead',role:'human',repo};
@@ -30,19 +30,19 @@ for(let trial=1;trial<=trials;trial++) {
   const adapters: AgentRuntime[]=[];let runs: Promise<unknown>[]=[];
   try {
     const write=async <T>(action: Parameters<CollaborationService['execute']>[1], args: Record<string,unknown>)=>service.execute(lead,action,{request_id:randomUUID(),...args}) as Promise<T>;
-    const {project}=await write<{project: typeof t.projects.$inferSelect}>('preflight_manage_project',{operation:'create',title:`Real agent trial ${trial}`,description:'Autonomous project coordination acceptance fixture'});
-    const {milestone}=await write<{milestone: typeof t.milestones.$inferSelect}>('preflight_manage_milestone',{operation:'create',project_id:project.id,title:'Normalization delivery'});
-    const {goal: upstream}=await write<{goal:typeof t.goals.$inferSelect}>('preflight_register_goal',{project_id:project.id,milestone_id:milestone.id,title:'Specify normalization',objective:'Define trim then uppercase normalization and share reusable contract and cases. Work independently within these boundaries.',plan_state:'ready',priority:1,acceptance:['Publish a contract finding naming trim then uppercase and fixture marker; commit contract.json with example and verify it.','Characterize empty, whitespace and mixed-case input; commit cases.json and verify it, publish findings.']});
-    const {goal: downstream}=await write<{goal:typeof t.goals.$inferSelect}>('preflight_register_goal',{project_id:project.id,milestone_id:milestone.id,title:'Implement normalization',objective:'After upstream contract is complete, read its shared finding, implement normalize.mjs exporting normalize(input) and normalize.test.mjs using node:test. Publish a finding citing the upstream finding UUID and fixture marker and actual test results. Commit files and provide SHA-specific evidence.',plan_state:'ready',priority:3,acceptance:['normalize(input) trims then uppercases strings, handles empty strings; node --test normalize.test.mjs passes. A downstream finding explicitly cites upstream contract finding ID and fixture marker.']});
-    const propose=async(goalId:string,title:string,index:number,deps:string[]=[])=>write<{change:t.Change}>('preflight_start_work',{goal_id:goalId,title,agent_type:'fixture-planning',mode:'propose',task_acceptance:[title+' implemented, committed and verified with an actual command'],goal_criteria_indices:[index],depends_on_change_ids:deps});
+    const {project}=await write<{project: typeof t.projects.$inferSelect}>('switchboard_manage_project',{operation:'create',title:`Real agent trial ${trial}`,description:'Autonomous project coordination acceptance fixture'});
+    const {milestone}=await write<{milestone: typeof t.milestones.$inferSelect}>('switchboard_manage_milestone',{operation:'create',project_id:project.id,title:'Normalization delivery'});
+    const {goal: upstream}=await write<{goal:typeof t.goals.$inferSelect}>('switchboard_register_goal',{project_id:project.id,milestone_id:milestone.id,title:'Specify normalization',objective:'Define trim then uppercase normalization and share reusable contract and cases. Work independently within these boundaries.',plan_state:'ready',priority:1,acceptance:['Publish a contract finding naming trim then uppercase and fixture marker; commit contract.json with example and verify it.','Characterize empty, whitespace and mixed-case input; commit cases.json and verify it, publish findings.']});
+    const {goal: downstream}=await write<{goal:typeof t.goals.$inferSelect}>('switchboard_register_goal',{project_id:project.id,milestone_id:milestone.id,title:'Implement normalization',objective:'After upstream contract is complete, read its shared finding, implement normalize.mjs exporting normalize(input) and normalize.test.mjs using node:test. Publish a finding citing the upstream finding UUID and fixture marker and actual test results. Commit files and provide SHA-specific evidence.',plan_state:'ready',priority:3,acceptance:['normalize(input) trims then uppercases strings, handles empty strings; node --test normalize.test.mjs passes. A downstream finding explicitly cites upstream contract finding ID and fixture marker.']});
+    const propose=async(goalId:string,title:string,index:number,deps:string[]=[])=>write<{change:t.Change}>('switchboard_start_work',{goal_id:goalId,title,agent_type:'fixture-planning',mode:'propose',task_acceptance:[title+' implemented, committed and verified with an actual command'],goal_criteria_indices:[index],depends_on_change_ids:deps});
     const {change: contract}=await propose(upstream.id,'Define contract.json and publish contract with fixture marker',0);
     await propose(upstream.id,'Characterize inputs in cases.json and publish tested cases',1);
     const {change: implementation}=await propose(downstream.id,'Implement normalize.mjs with node tests; cite upstream contract finding',0,[contract.id]);
     const marker=randomUUID(),dirs=[resolve(root,'agent-1'),resolve(root,'agent-2')];
     for(const cwd of dirs) {
-      await mkdir(cwd,{recursive:true});await writeFile(resolve(cwd,'AGENTS.md'),'This is an isolated real model acceptance fixture. Do not create subagents or read outside this directory. Use Preflight tools for peer context. Commit local deliverables with an English Conventional Commit title. Do not push.\n');
+      await mkdir(cwd,{recursive:true});await writeFile(resolve(cwd,'AGENTS.md'),'This is an isolated real model acceptance fixture. Do not create subagents or read outside this directory. Use Switchboard tools for peer context. Commit local deliverables with an English Conventional Commit title. Do not push.\n');
       await writeFile(resolve(cwd,'fixture.json'),JSON.stringify({marker,inputs:[' hello ','','   ','MiXeD']}));
-      await run('git',['init','-q','--initial-branch=main'],{cwd});await run('git',['config','user.name','Preflight Trial'],{cwd});await run('git',['config','user.email','trial@localhost'],{cwd});await run('git',['add','.'],{cwd});await run('git',['commit','-qm','chore: initialize isolated acceptance fixture'],{cwd});
+      await run('git',['init','-q','--initial-branch=main'],{cwd});await run('git',['config','user.name','Switchboard Trial'],{cwd});await run('git',['config','user.email','trial@localhost'],{cwd});await run('git',['add','.'],{cwd});await run('git',['commit','-qm','chore: initialize isolated acceptance fixture'],{cwd});
     }
     for(let i=0;i<2;i++) adapters.push(new AgentRuntime({url:`http://127.0.0.1:${address.port}/mcp`,token:tokens[i]!,projectId:project.id,cwd:dirs[i]!,journal:resolve(root,`runtime-${i+1}.json`),maxTurns:8,maxMinutes:8,pollMs:2000}));
     let failure: unknown;
@@ -78,4 +78,4 @@ for(let trial=1;trial<=trials;trial++) {
     for(const a of adapters)a.stop();await Promise.allSettled(runs);clearInterval(worker);await new Promise<void>(r=>server.close(()=>r()));await connection.client.end({timeout:2});await admin.unsafe(`DROP SCHEMA "${schema}" CASCADE`);await admin.end({timeout:2});
   }
 }
-await mkdir('.preflight/agent-trials',{recursive:true});await writeFile('.preflight/agent-trials/report.json',JSON.stringify(report,null,2));
+await mkdir('.switchboard/agent-trials',{recursive:true});await writeFile('.switchboard/agent-trials/report.json',JSON.stringify(report,null,2));

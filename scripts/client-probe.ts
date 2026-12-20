@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { CodexClient } from '../src/adapter/codex.js';
-const cwd = resolve('.preflight/client-probe'); await mkdir(cwd, { recursive: true });
+const cwd = resolve('.switchboard/client-probe'); await mkdir(cwd, { recursive: true });
 await writeFile(resolve(cwd, 'AGENTS.md'), 'This is an isolated capability probe. Do not create subagents, read outside this directory, or change files unless explicitly requested.\n');
 const nonce = randomUUID(); let client = new CodexClient();
 try {

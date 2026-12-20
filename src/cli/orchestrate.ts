@@ -11,6 +11,10 @@ import { createAdaptersFromConfig, OrchestrationEngine } from '../orchestration/
 import { loadRunJournal } from '../orchestration/journal.js';
 import { McpOrchestrationReporter } from '../orchestration/server-reporter.js';
 import type { WorkflowTemplateName } from '../orchestration/types.js';
+import { resolveStateRelative, statePath } from '../legacy.js';
+import { applyLegacyEnv } from '../legacy.js';
+
+applyLegacyEnv();
 
 function parseFlags(args: string[]): { subcommand: string; flags: Record<string, string | boolean> } {
   const subcommand = args[0] && !args[0].startsWith('--') ? args[0] : 'help';
@@ -65,11 +69,11 @@ async function main() {
 
   if (subcommand === 'help' || flags.help) {
     console.log([
-      'Preflight Local Multi-Model Orchestration CLI',
+      'Switchboard Local Multi-Model Orchestration CLI',
       '',
       'Usage: npm run orch -- <command> [options]',
       'Commands:',
-      '  init     [--cwd <repo>] [--enable]                      Create .preflight/orchestration.json from safe defaults',
+      '  init     [--cwd <repo>] [--enable]                      Create .switchboard/orchestration.json from safe defaults',
       '  doctor   [--cwd <repo>] [--online]                      Run offline diagnostics (or explicit --online capability probe)',
       '  models   [--cwd <repo>]                                 Show sanitized configured providers, models, and role bindings',
       '  list     [--cwd <repo>]                                 List local orchestration runs',
@@ -85,14 +89,14 @@ async function main() {
   }
 
   if (subcommand === 'init') {
-    const target = resolve(cwd, ORCHESTRATION_CONFIG_RELATIVE_PATH);
+    const target = resolve(cwd, resolveStateRelative(cwd, ORCHESTRATION_CONFIG_RELATIVE_PATH));
     if (existsSync(target) && !flags.force) {
       console.error(`Config already exists at ${target}. Use --force to overwrite.`);
       process.exit(1);
     }
     const cfg = createDefaultOrchestrationConfig();
     if (flags.enable) cfg.enabled = true;
-    mkdirSync(resolve(cwd, '.preflight'), { recursive: true, mode: 0o700 });
+    mkdirSync(statePath(cwd), { recursive: true, mode: 0o700 });
     writeFileSync(target, `${JSON.stringify(cfg, null, 2)}\n`, { mode: 0o600 });
     console.log(JSON.stringify({ ok: true, path: target, enabled: cfg.enabled }, null, 2));
     return;
@@ -153,7 +157,7 @@ async function main() {
     let token: string | undefined;
     try {
       const conn = readConnection(cwd);
-      token = process.env[conn.token_env_var]?.trim() ?? process.env.PREFLIGHT_AGENT_TOKEN?.trim() ?? undefined;
+      token = process.env[conn.token_env_var]?.trim() ?? process.env.SWITCHBOARD_AGENT_TOKEN?.trim() ?? undefined;
     } catch { /* local-only */ }
     const result = applyLocalRunControl({
       cwd,
@@ -196,8 +200,8 @@ async function main() {
     if (!runId) throw new Error('--run-id is required');
     const config = loadOrchestrationConfig(cwd, configPath);
     const conn = readConnection(cwd);
-    const token = process.env[conn.token_env_var]?.trim() ?? process.env.PREFLIGHT_AGENT_TOKEN?.trim() ?? '';
-    if (!token) throw new Error(`Missing token in ${conn.token_env_var} or PREFLIGHT_AGENT_TOKEN`);
+    const token = process.env[conn.token_env_var]?.trim() ?? process.env.SWITCHBOARD_AGENT_TOKEN?.trim() ?? '';
+    if (!token) throw new Error(`Missing token in ${conn.token_env_var} or SWITCHBOARD_AGENT_TOKEN`);
 
     const reporter = new McpOrchestrationReporter(conn, token);
     const engine = new OrchestrationEngine(config, undefined, reporter);
@@ -206,7 +210,7 @@ async function main() {
         runId,
         repoRoot: cwd,
         implementerRole: strFlag(flags, 'implementer') || undefined,
-        heartbeatMs: process.env.PREFLIGHT_ORCH_HEARTBEAT_MS ? Number(process.env.PREFLIGHT_ORCH_HEARTBEAT_MS) : undefined,
+        heartbeatMs: process.env.SWITCHBOARD_ORCH_HEARTBEAT_MS ? Number(process.env.SWITCHBOARD_ORCH_HEARTBEAT_MS) : undefined,
       });
       console.log(JSON.stringify(result.delivery, null, 2));
     } finally {
@@ -221,8 +225,8 @@ async function main() {
     const runId = strFlag(flags, 'run-id') || randomUUID();
     const config = loadOrchestrationConfig(cwd, configPath);
     const conn = readConnection(cwd);
-    const token = process.env[conn.token_env_var]?.trim() ?? process.env.PREFLIGHT_AGENT_TOKEN?.trim() ?? '';
-    if (!token) throw new Error(`Missing token in ${conn.token_env_var} or PREFLIGHT_AGENT_TOKEN`);
+    const token = process.env[conn.token_env_var]?.trim() ?? process.env.SWITCHBOARD_AGENT_TOKEN?.trim() ?? '';
+    if (!token) throw new Error(`Missing token in ${conn.token_env_var} or SWITCHBOARD_AGENT_TOKEN`);
 
     const expectedReqVerRaw = strFlag(flags, 'expected-requirement-version');
     const expectedRequirementVersion = expectedReqVerRaw ? Number(expectedReqVerRaw) : undefined;
@@ -231,7 +235,7 @@ async function main() {
     const engine = new OrchestrationEngine(config, undefined, reporter);
     try {
       // F1: NO fake placeholder requirement! Engine hydrates authoritative goal, task_acceptance,
-      // definition versions, related work, and historical feedback directly from the Preflight server.
+      // definition versions, related work, and historical feedback directly from the Switchboard server.
       const result = await engine.run({
         runId,
         repoRoot: cwd,
@@ -241,7 +245,7 @@ async function main() {
         template: (strFlag(flags, 'template') || undefined) as WorkflowTemplateName | undefined,
         implementerRole: strFlag(flags, 'implementer') || undefined,
         allowDirtyBase: Boolean(flags['allow-dirty']),
-        heartbeatMs: process.env.PREFLIGHT_ORCH_HEARTBEAT_MS ? Number(process.env.PREFLIGHT_ORCH_HEARTBEAT_MS) : undefined,
+        heartbeatMs: process.env.SWITCHBOARD_ORCH_HEARTBEAT_MS ? Number(process.env.SWITCHBOARD_ORCH_HEARTBEAT_MS) : undefined,
         identity: {
           serverUrl: conn.server_url,
           instanceId: conn.instance_id,

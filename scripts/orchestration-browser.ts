@@ -32,7 +32,7 @@ const instanceId = randomUUID();
 const connection = connectDatabase(url, schema);
 
 function makeTempRepo(): string {
-  const dir = mkdtempSync(join(tmpdir(), 'preflight-orch-ui-'));
+  const dir = mkdtempSync(join(tmpdir(), 'switchboard-orch-ui-'));
   execFileSync('git', ['init', '-b', 'main'], { cwd: dir });
   execFileSync('git', ['config', 'user.name', 'Test'], { cwd: dir });
   execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir });
@@ -86,7 +86,7 @@ try {
     requestInit: { headers: { Authorization: `Bearer ${cred.token}` } },
   }));
   const begin = await mcpClient.callTool({
-    name: 'preflight_begin_work',
+    name: 'switchboard_begin_work',
     arguments: {
       request_id: randomUUID(),
       project_id: project.id,
@@ -120,7 +120,7 @@ try {
     env: { MOCK_CODEX_SCENARIO: 'audit_pass' },
   });
   const reporter = new McpOrchestrationReporter({
-    version: 1, server_url: `${baseUrl}/mcp`, project_id: project.id, repo: 'org/orch-demo', member: 'alice', token_env_var: 'PREFLIGHT_AGENT_TOKEN',
+    version: 1, server_url: `${baseUrl}/mcp`, project_id: project.id, repo: 'org/orch-demo', member: 'alice', token_env_var: 'SWITCHBOARD_AGENT_TOKEN',
   }, cred.token);
   const engine = new OrchestrationEngine(cfg, { antigravity: acp, codex }, reporter);
   await engine.run({
@@ -135,7 +135,7 @@ try {
   });
   await engine.dispose();
 
-  browser = await chromium.launch({ executablePath: process.env.PREFLIGHT_CHROMIUM_PATH || undefined });
+  browser = await chromium.launch({ executablePath: process.env.SWITCHBOARD_CHROMIUM_PATH || undefined });
   const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
   const page = await context.newPage();
 

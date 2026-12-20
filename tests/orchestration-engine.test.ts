@@ -30,7 +30,7 @@ const MOCK_ACP = resolve('tests/helpers/mock-acp-server.mjs');
 const MOCK_CODEX = resolve('tests/helpers/mock-codex-server.mjs');
 
 function makeTempRepo(): string {
-  const dir = mkdtempSync(join(tmpdir(), 'preflight-orch-eng-'));
+  const dir = mkdtempSync(join(tmpdir(), 'switchboard-orch-eng-'));
   execFileSync('git', ['init', '-b', 'main'], { cwd: dir });
   execFileSync('git', ['config', 'user.name', 'Test'], { cwd: dir });
   execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir });
@@ -387,14 +387,14 @@ describe('OrchestrationEngine serial, audit/repair, SHA invalidation, parallel, 
 
       // 3. Merge conflict preservation test
       const base = await inspectRepoBaseline(repo);
-      const wt1 = await createRunWorktree({ repoRoot: repo, worktreesDir: '.preflight/worktrees', branchPrefix: 'codex/run-', runId: randomUUID(), subtaskId: 'c1', baseSha: base.head_sha });
-      const wt2 = await createRunWorktree({ repoRoot: repo, worktreesDir: '.preflight/worktrees', branchPrefix: 'codex/run-', runId: randomUUID(), subtaskId: 'c2', baseSha: base.head_sha });
+      const wt1 = await createRunWorktree({ repoRoot: repo, worktreesDir: '.switchboard/worktrees', branchPrefix: 'codex/run-', runId: randomUUID(), subtaskId: 'c1', baseSha: base.head_sha });
+      const wt2 = await createRunWorktree({ repoRoot: repo, worktreesDir: '.switchboard/worktrees', branchPrefix: 'codex/run-', runId: randomUUID(), subtaskId: 'c2', baseSha: base.head_sha });
       writeFileSync(join(wt1.worktree_path, 'src', 'app.ts'), 'export const fixed = "branch-1";\n', 'utf8');
       execFileSync('git', ['commit', '-am', 'b1'], { cwd: wt1.worktree_path });
       writeFileSync(join(wt2.worktree_path, 'src', 'app.ts'), 'export const fixed = "branch-2";\n', 'utf8');
       execFileSync('git', ['commit', '-am', 'b2'], { cwd: wt2.worktree_path });
       const mergeRes = await integrateParallelBranches({
-        repoRoot: repo, worktreesDir: '.preflight/worktrees', branchPrefix: 'codex/run-',
+        repoRoot: repo, worktreesDir: '.switchboard/worktrees', branchPrefix: 'codex/run-',
         runId: randomUUID(), baseSha: base.head_sha,
         subtaskBranches: [{ subtaskId: 'c1', branchName: wt1.branch_name }, { subtaskId: 'c2', branchName: wt2.branch_name }],
       });
@@ -410,12 +410,12 @@ describe('OrchestrationEngine serial, audit/repair, SHA invalidation, parallel, 
 
   it('T06 & E2: blocks recursive subagent runs and enforces CompanyGPTAPIAdapter allowlist + redaction', async () => {
     // Anti-recursion check
-    process.env.PREFLIGHT_ORCHESTRATION_SUBAGENT = '1';
+    process.env.SWITCHBOARD_ORCHESTRATION_SUBAGENT = '1';
     const engine = new OrchestrationEngine(makeTestConfig(), {});
     try {
       await expect(engine.run({ repoRoot: resolve('.'), requirement: makeRequirement() })).rejects.toMatchObject({ code: 'policy_blocked' });
     } finally {
-      delete process.env.PREFLIGHT_ORCHESTRATION_SUBAGENT;
+      delete process.env.SWITCHBOARD_ORCHESTRATION_SUBAGENT;
     }
 
     // Company GPT API mock server test

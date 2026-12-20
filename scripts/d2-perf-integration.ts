@@ -37,8 +37,8 @@ try {
   const port = (server.address() as { port: number }).port;
   const baseUrl = `http://127.0.0.1:${port}`;
 
-  const { project: projA } = (await service.execute(human, 'preflight_manage_project', { request_id: randomUUID(), operation: 'create', title: 'Bench A' })) as { project: { id: string } };
-  const { project: projB } = (await service.execute(human, 'preflight_manage_project', { request_id: randomUUID(), operation: 'create', title: 'Bench B' })) as { project: { id: string } };
+  const { project: projA } = (await service.execute(human, 'switchboard_manage_project', { request_id: randomUUID(), operation: 'create', title: 'Bench A' })) as { project: { id: string } };
+  const { project: projB } = (await service.execute(human, 'switchboard_manage_project', { request_id: randomUUID(), operation: 'create', title: 'Bench B' })) as { project: { id: string } };
 
   const sessId = randomUUID();
   await conn.db.insert(t.sessions).values({ id: sessId, repo, member: 'alice', agent_type: 'bench' });

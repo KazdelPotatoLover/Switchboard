@@ -31,7 +31,7 @@ const instanceId = randomUUID();
 const connection = connectDatabase(url, schema);
 
 function makeTempRepo(): string {
-  const dir = mkdtempSync(join(tmpdir(), 'preflight-orch-db-'));
+  const dir = mkdtempSync(join(tmpdir(), 'switchboard-orch-db-'));
   execFileSync('git', ['init', '-b', 'main'], { cwd: dir });
   execFileSync('git', ['config', 'user.name', 'Test'], { cwd: dir });
   execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir });
@@ -64,7 +64,7 @@ class BrowserJar {
         const v = pair!.slice(eqIdx + 1).trim();
         if (v) this.cookies.set(k, v);
         else this.cookies.delete(k);
-        if (k === 'preflight_csrf') this.csrf = v;
+        if (k === 'switchboard_csrf') this.csrf = v;
       }
     }
     const body = res.status === 304 ? null : await res.json().catch(() => null);
@@ -156,7 +156,7 @@ try {
     requestInit: { headers: { Authorization: `Bearer ${aliceToken}` } },
   }));
 
-  const priorWork = await mcpCall<{ session_id: string; change: { id: string } }>(entryClient, 'preflight_begin_work', {
+  const priorWork = await mcpCall<{ session_id: string; change: { id: string } }>(entryClient, 'switchboard_begin_work', {
     request_id: randomUUID(),
     project_id: projectId,
     conversation_key: randomUUID(),
@@ -167,7 +167,7 @@ try {
     agent_type: 'codex-chat',
     likely_scope: ['src/app.ts'],
   });
-  const fbRes = await mcpCall<{ finding: { id: string } }>(entryClient, 'preflight_record_feedback', {
+  const fbRes = await mcpCall<{ finding: { id: string } }>(entryClient, 'switchboard_record_feedback', {
     request_id: randomUUID(),
     change_id: priorWork.change.id,
     session_id: priorWork.session_id,
@@ -181,7 +181,7 @@ try {
 
   const work = await mcpCall<{ session_id: string; goal: { id: string; definition_version: number }; change: { id: string; version: number } }>(
     entryClient,
-    'preflight_begin_work',
+    'switchboard_begin_work',
     {
       request_id: randomUUID(),
       project_id: projectId,
@@ -208,8 +208,8 @@ try {
   }];
   cfg.default_test_command_ids = ['unit'];
 
-  const acpScriptFile = join(repo, '.preflight', 'mock-acp-script.json');
-  mkdirSync(join(repo, '.preflight'), { recursive: true, mode: 0o700 });
+  const acpScriptFile = join(repo, '.switchboard', 'mock-acp-script.json');
+  mkdirSync(join(repo, '.switchboard'), { recursive: true, mode: 0o700 });
   writeFileSync(acpScriptFile, JSON.stringify({
     responses: [
       {
@@ -252,7 +252,7 @@ try {
     project_id: projectId,
     repo: 'org/shared-repo',
     member: 'alice',
-    token_env_var: 'PREFLIGHT_AGENT_TOKEN',
+    token_env_var: 'SWITCHBOARD_AGENT_TOKEN',
   }, aliceToken);
 
   const engine = new OrchestrationEngine(cfg, { antigravity: acp, codex }, reporter);
@@ -278,7 +278,7 @@ try {
         checkedFencing = true;
         // 1. Duplicate run registration on same change must fail with RUN_ALREADY_ACTIVE
         await assert.rejects(
-          mcpCall(entryClient, 'preflight_report_run', {
+          mcpCall(entryClient, 'switchboard_report_run', {
             request_id: randomUUID(),
             operation: 'register',
             run_id: randomUUID(),
@@ -291,7 +291,7 @@ try {
         // 2. Event sequence gap must fail with EVENT_SEQ_GAP (passing active owning session & runtime fence per Section 7.2)
         const [rtRow] = await connection.client`SELECT instance_id, epoch FROM session_runtimes WHERE session_id = ${j.executor_session_id}`;
         await assert.rejects(
-          mcpCall(entryClient, 'preflight_report_run', {
+          mcpCall(entryClient, 'switchboard_report_run', {
             request_id: randomUUID(),
             operation: 'update',
             run_id: j.run_id,

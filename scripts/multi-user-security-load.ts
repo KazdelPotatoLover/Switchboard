@@ -10,7 +10,7 @@ import { migrate } from '../src/db/migrate.js';
 import { CollaborationService } from '../src/domain/service.js';
 
 if (!process.env.DATABASE_URL) throw new Error('DATABASE_URL is required');
-const testSchema = `preflight_sec_load_${randomUUID().replaceAll('-', '')}`;
+const testSchema = `switchboard_sec_load_${randomUUID().replaceAll('-', '')}`;
 const admin = postgres(process.env.DATABASE_URL, { max: 1, onnotice: () => {} });
 await admin.unsafe(`CREATE SCHEMA "${testSchema}"`);
 const connection = connectDatabase(process.env.DATABASE_URL, testSchema);
@@ -36,8 +36,8 @@ try {
     accounts,
     projectAccess,
     instanceId,
-    publicOrigin: 'https://preflight.example.com',
-    allowedHosts: ['preflight.example.com'],
+    publicOrigin: 'https://switchboard.example.com',
+    allowedHosts: ['switchboard.example.com'],
     secureCookies: true,
     trustProxy: true,
   });
@@ -47,7 +47,7 @@ try {
 
   try {
     // Readiness check passes with valid X-Forwarded-Host
-    const readyRes = await fetch(`${baseUrl}/ready`, { headers: { 'X-Forwarded-Host': 'preflight.example.com' } });
+    const readyRes = await fetch(`${baseUrl}/ready`, { headers: { 'X-Forwarded-Host': 'switchboard.example.com' } });
     assert.equal(readyRes.status, 200);
     assert.equal((await readyRes.json() as { status: string }).status, 'ready');
 
@@ -59,7 +59,7 @@ try {
     const badOrigin = await fetch(`${baseUrl}/auth/login`, {
       method: 'POST',
       headers: {
-        'X-Forwarded-Host': 'preflight.example.com',
+        'X-Forwarded-Host': 'switchboard.example.com',
         Origin: 'https://evil.example.com',
         'Content-Type': 'application/json',
       },
@@ -72,10 +72,10 @@ try {
     const regRes = await fetch(`${baseUrl}/auth/register`, {
       method: 'POST',
       headers: {
-        'X-Forwarded-Host': 'preflight.example.com',
+        'X-Forwarded-Host': 'switchboard.example.com',
         'X-Forwarded-Proto': 'https',
         'X-Forwarded-For': '203.0.113.10',
-        Origin: 'https://preflight.example.com',
+        Origin: 'https://switchboard.example.com',
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({ ticket: t0.ticket, username: 'proxya', display_name: 'Proxy A', password: 'Proxy-Password-2026!' }),
@@ -93,7 +93,7 @@ try {
     const mcpRes = await fetch(`${baseUrl}/mcp`, {
       method: 'POST',
       headers: {
-        'X-Forwarded-Host': 'preflight.example.com',
+        'X-Forwarded-Host': 'switchboard.example.com',
         Authorization: `Bearer ${cred.token}`,
         'Content-Type': 'application/json',
         Accept: 'application/json, text/event-stream',
@@ -108,9 +108,9 @@ try {
       const r = await fetch(`${baseUrl}/auth/login`, {
         method: 'POST',
         headers: {
-          'X-Forwarded-Host': 'preflight.example.com',
+          'X-Forwarded-Host': 'switchboard.example.com',
           'X-Forwarded-For': `198.51.100.${i + 1}`,
-          Origin: 'https://preflight.example.com',
+          Origin: 'https://switchboard.example.com',
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({ username: 'proxya', password: 'wrong-password-1234' }),
@@ -149,7 +149,7 @@ try {
       const reg = await accounts.register({
         ticket: tk.ticket, username, displayName: `Load User ${i}`, password: 'Load-Test-Password-2026!',
       });
-      users.push({ id: reg.user.id, username, cookie: `preflight_session=${reg.sessionToken}`, csrf: reg.csrfToken });
+      users.push({ id: reg.user.id, username, cookie: `switchboard_session=${reg.sessionToken}`, csrf: reg.csrfToken });
     }
 
     // 20 projects (2 per user), all bound to the same shared repo to stress-test multi-project isolation under load
@@ -189,7 +189,7 @@ try {
             id: round * 10 + 1,
             method: 'tools/call',
             params: {
-              name: 'preflight_begin_work',
+              name: 'switchboard_begin_work',
               arguments: {
                 request_id: randomUUID(),
                 project_id: agent.projectId,

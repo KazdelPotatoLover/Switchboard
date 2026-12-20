@@ -2,6 +2,7 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { z } from 'zod';
 import type { Actor } from './domain/contracts.js';
+import { withLegacyEnv } from './legacy.js';
 
 export type AuthMode = 'local' | 'accounts';
 
@@ -53,7 +54,7 @@ const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}
 function parsePort(raw: string | undefined): number {
   const port = Number(raw ?? 3000);
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
-    throw new Error('Invalid PREFLIGHT_PORT: must be an integer between 1 and 65535');
+    throw new Error('Invalid SWITCHBOARD_PORT: must be an integer between 1 and 65535');
   }
   return port;
 }
@@ -67,10 +68,10 @@ function parseBool(raw: string | undefined, defaultValue: boolean, name: string)
 
 function parseAllowedHosts(raw: string | undefined, fallback: string[]): string[] {
   const list = (raw ? raw.split(',') : fallback).map(h => h.trim().toLowerCase()).filter(Boolean);
-  if (!list.length) throw new Error('PREFLIGHT_ALLOWED_HOSTS must contain at least one hostname');
+  if (!list.length) throw new Error('SWITCHBOARD_ALLOWED_HOSTS must contain at least one hostname');
   for (const host of list) {
     if (host.includes('://') || host.includes('/') || host.includes(':') || /\s/.test(host)) {
-      throw new Error(`Invalid hostname in PREFLIGHT_ALLOWED_HOSTS: "${host}" (use bare hostname without scheme or port)`);
+      throw new Error(`Invalid hostname in SWITCHBOARD_ALLOWED_HOSTS: "${host}" (use bare hostname without scheme or port)`);
     }
   }
   return [...new Set(list)];
@@ -81,23 +82,24 @@ function parseAllowedHosts(raw: string | undefined, fallback: string[]): string[
  * Never falls back from accounts mode to local file-token mode when configuration is missing or mixed.
  */
 export function resolveServerConfig(env: NodeJS.ProcessEnv): ServerConfig {
-  const rawMode = env.PREFLIGHT_AUTH_MODE?.trim();
+  env = withLegacyEnv(env);
+  const rawMode = env.SWITCHBOARD_AUTH_MODE?.trim();
   const isProd = env.NODE_ENV === 'production';
 
   let authMode: AuthMode;
   if (!rawMode) {
     if (isProd) {
-      throw new Error('PREFLIGHT_AUTH_MODE must be explicitly set ("accounts" or "local") when NODE_ENV=production');
+      throw new Error('SWITCHBOARD_AUTH_MODE must be explicitly set ("accounts" or "local") when NODE_ENV=production');
     }
     // Backwards compatibility for local dev .env created before multi-user mode.
-    if (env.PREFLIGHT_PUBLIC_URL || env.PREFLIGHT_INSTANCE_ID) {
-      throw new Error('Set PREFLIGHT_AUTH_MODE=accounts explicitly when using PREFLIGHT_PUBLIC_URL or PREFLIGHT_INSTANCE_ID');
+    if (env.SWITCHBOARD_PUBLIC_URL || env.SWITCHBOARD_INSTANCE_ID) {
+      throw new Error('Set SWITCHBOARD_AUTH_MODE=accounts explicitly when using SWITCHBOARD_PUBLIC_URL or SWITCHBOARD_INSTANCE_ID');
     }
     authMode = 'local';
   } else if (rawMode === 'local' || rawMode === 'accounts') {
     authMode = rawMode;
   } else {
-    throw new Error(`Invalid PREFLIGHT_AUTH_MODE="${rawMode}": expected "local" or "accounts"`);
+    throw new Error(`Invalid SWITCHBOARD_AUTH_MODE="${rawMode}": expected "local" or "accounts"`);
   }
 
   const databaseUrl = env.DATABASE_URL?.trim();
@@ -105,64 +107,64 @@ export function resolveServerConfig(env: NodeJS.ProcessEnv): ServerConfig {
     throw new Error('DATABASE_URL is required');
   }
 
-  const host = env.PREFLIGHT_HOST?.trim() || '127.0.0.1';
-  const port = parsePort(env.PREFLIGHT_PORT);
-  const trustProxy = parseBool(env.PREFLIGHT_TRUST_PROXY, false, 'PREFLIGHT_TRUST_PROXY');
+  const host = env.SWITCHBOARD_HOST?.trim() || '127.0.0.1';
+  const port = parsePort(env.SWITCHBOARD_PORT);
+  const trustProxy = parseBool(env.SWITCHBOARD_TRUST_PROXY, false, 'SWITCHBOARD_TRUST_PROXY');
 
   if (authMode === 'local') {
-    if (env.PREFLIGHT_PUBLIC_URL?.trim() || env.PREFLIGHT_INSTANCE_ID?.trim()) {
-      throw new Error('Mixed configuration: PREFLIGHT_PUBLIC_URL and PREFLIGHT_INSTANCE_ID cannot be used in local auth mode');
+    if (env.SWITCHBOARD_PUBLIC_URL?.trim() || env.SWITCHBOARD_INSTANCE_ID?.trim()) {
+      throw new Error('Mixed configuration: SWITCHBOARD_PUBLIC_URL and SWITCHBOARD_INSTANCE_ID cannot be used in local auth mode');
     }
-    const authFile = env.PREFLIGHT_AUTH_FILE?.trim();
+    const authFile = env.SWITCHBOARD_AUTH_FILE?.trim();
     if (!authFile) {
-      throw new Error('PREFLIGHT_AUTH_FILE is required in local auth mode (run npm run setup first)');
+      throw new Error('SWITCHBOARD_AUTH_FILE is required in local auth mode (run npm run setup first)');
     }
-    const secureCookies = parseBool(env.PREFLIGHT_SECURE_COOKIES, false, 'PREFLIGHT_SECURE_COOKIES');
-    const allowedHosts = parseAllowedHosts(env.PREFLIGHT_ALLOWED_HOSTS, ['127.0.0.1', 'localhost']);
+    const secureCookies = parseBool(env.SWITCHBOARD_SECURE_COOKIES, false, 'SWITCHBOARD_SECURE_COOKIES');
+    const allowedHosts = parseAllowedHosts(env.SWITCHBOARD_ALLOWED_HOSTS, ['127.0.0.1', 'localhost']);
     return { authMode: 'local', databaseUrl, authFile, host, port, allowedHosts, secureCookies, trustProxy };
   }
 
   // Accounts mode: refuse any mixed file-token configuration; never fall back to local auth.
-  if (env.PREFLIGHT_AUTH_FILE?.trim()) {
-    throw new Error('Mixed configuration: PREFLIGHT_AUTH_FILE must not be set when PREFLIGHT_AUTH_MODE=accounts');
+  if (env.SWITCHBOARD_AUTH_FILE?.trim()) {
+    throw new Error('Mixed configuration: SWITCHBOARD_AUTH_FILE must not be set when SWITCHBOARD_AUTH_MODE=accounts');
   }
-  const publicUrlRaw = env.PREFLIGHT_PUBLIC_URL?.trim();
+  const publicUrlRaw = env.SWITCHBOARD_PUBLIC_URL?.trim();
   if (!publicUrlRaw) {
-    throw new Error('PREFLIGHT_PUBLIC_URL is required when PREFLIGHT_AUTH_MODE=accounts');
+    throw new Error('SWITCHBOARD_PUBLIC_URL is required when SWITCHBOARD_AUTH_MODE=accounts');
   }
   let parsedPublic: URL;
   try {
     parsedPublic = new URL(publicUrlRaw);
   } catch {
-    throw new Error(`Invalid PREFLIGHT_PUBLIC_URL: "${publicUrlRaw}"`);
+    throw new Error(`Invalid SWITCHBOARD_PUBLIC_URL: "${publicUrlRaw}"`);
   }
   if (parsedPublic.protocol !== 'http:' && parsedPublic.protocol !== 'https:') {
-    throw new Error('PREFLIGHT_PUBLIC_URL must use http:// or https://');
+    throw new Error('SWITCHBOARD_PUBLIC_URL must use http:// or https://');
   }
   if (parsedPublic.pathname !== '/' || parsedPublic.search || parsedPublic.hash) {
-    throw new Error('PREFLIGHT_PUBLIC_URL must be an origin without path, query, or hash (e.g. https://preflight.example.com)');
+    throw new Error('SWITCHBOARD_PUBLIC_URL must be an origin without path, query, or hash (e.g. https://switchboard.example.com)');
   }
 
-  const secureCookies = parseBool(env.PREFLIGHT_SECURE_COOKIES, parsedPublic.protocol === 'https:', 'PREFLIGHT_SECURE_COOKIES');
+  const secureCookies = parseBool(env.SWITCHBOARD_SECURE_COOKIES, parsedPublic.protocol === 'https:', 'SWITCHBOARD_SECURE_COOKIES');
   if (isProd && parsedPublic.protocol !== 'https:') {
-    throw new Error('PREFLIGHT_PUBLIC_URL must use https:// when NODE_ENV=production');
+    throw new Error('SWITCHBOARD_PUBLIC_URL must use https:// when NODE_ENV=production');
   }
   if (isProd && !secureCookies) {
-    throw new Error('PREFLIGHT_SECURE_COOKIES must be true when NODE_ENV=production');
+    throw new Error('SWITCHBOARD_SECURE_COOKIES must be true when NODE_ENV=production');
   }
   if (secureCookies && parsedPublic.protocol !== 'https:') {
-    throw new Error('PREFLIGHT_SECURE_COOKIES=true requires an https:// PREFLIGHT_PUBLIC_URL');
+    throw new Error('SWITCHBOARD_SECURE_COOKIES=true requires an https:// SWITCHBOARD_PUBLIC_URL');
   }
 
-  const instanceId = env.PREFLIGHT_INSTANCE_ID?.trim();
+  const instanceId = env.SWITCHBOARD_INSTANCE_ID?.trim();
   if (!instanceId || !uuidRegex.test(instanceId)) {
-    throw new Error('PREFLIGHT_INSTANCE_ID must be a valid UUID when PREFLIGHT_AUTH_MODE=accounts');
+    throw new Error('SWITCHBOARD_INSTANCE_ID must be a valid UUID when SWITCHBOARD_AUTH_MODE=accounts');
   }
 
   const publicHost = parsedPublic.hostname.toLowerCase();
-  const allowedHosts = parseAllowedHosts(env.PREFLIGHT_ALLOWED_HOSTS, [publicHost]);
+  const allowedHosts = parseAllowedHosts(env.SWITCHBOARD_ALLOWED_HOSTS, [publicHost]);
   if (!allowedHosts.includes(publicHost)) {
-    throw new Error(`PREFLIGHT_ALLOWED_HOSTS must include PREFLIGHT_PUBLIC_URL hostname "${publicHost}"`);
+    throw new Error(`SWITCHBOARD_ALLOWED_HOSTS must include SWITCHBOARD_PUBLIC_URL hostname "${publicHost}"`);
   }
 
   return {

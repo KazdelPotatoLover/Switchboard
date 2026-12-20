@@ -104,7 +104,7 @@ export class CodexClient {
     });
   }
   async initialize() {
-    await this.request('initialize', { clientInfo: { name: 'preflight', version: '0.1.0' }, capabilities: { experimentalApi: true } });
+    await this.request('initialize', { clientInfo: { name: 'switchboard', version: '0.1.0' }, capabilities: { experimentalApi: true } });
     this.send({ method: 'initialized', params: {} });
   }
   async start(cwd: string, tools: ToolSpec[] = [], instructions = '', options: CodexThreadOptions = {}) {

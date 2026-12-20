@@ -11,7 +11,7 @@ import { CollaborationService } from '../src/domain/service.js';
 import { AgentRuntime } from '../src/adapter/runtime.js';
 import type * as t from '../src/db/schema.js';
 const url=process.env.DATABASE_URL;if(!url)throw new Error('DATABASE_URL required');
-const schema=`faults_${randomUUID().replaceAll('-','')}`,repo=`faults/${randomUUID()}`,root=resolve(`.preflight/runtime-faults/${randomUUID()}`);
+const schema=`faults_${randomUUID().replaceAll('-','')}`,repo=`faults/${randomUUID()}`,root=resolve(`.switchboard/runtime-faults/${randomUUID()}`);
 const admin=postgres(url,{max:1,onnotice:()=>{}});await admin.unsafe(`CREATE SCHEMA "${schema}"`);await migrate(url,schema);
 const connection=connectDatabase(url,schema),service=new CollaborationService(connection.db),lead={member:'lead',role:'human' as const,repo};
 const token=randomBytes(32).toString('hex');
@@ -31,7 +31,7 @@ createInterface({input:process.stdin}).on('line',line=>{const m=JSON.parse(line)
   if(existsSync(${JSON.stringify(resolve(root,'checkpoint-mode'))})){send({method:'turn/completed',params:{threadId:thread,turn:{id,status:'completed',items:[{type:'agentMessage',text:'Conversation compacted. Continue from the encrypted checkpoint.\\n\\n[checkpoint-ref:test]'}]}}});active=undefined;return;}
   if(existsSync(${JSON.stringify(resolve(root,'empty-mode'))})){send({method:'turn/completed',params:{threadId:thread,turn:{id,status:'completed',items:[]}}});active=undefined;return;}
   const work=board.available_work[0];
-  if(work)send({id:'tool-'+serial,method:'item/tool/call',params:{threadId:thread,turnId:id,callId:'claim-'+serial,tool:'preflight_manage_claim',arguments:{request_id:'00000000-0000-4000-8000-000000000001',operation:'claim',change_id:work.id,expected_version:work.version}}});
+  if(work)send({id:'tool-'+serial,method:'item/tool/call',params:{threadId:thread,turnId:id,callId:'claim-'+serial,tool:'switchboard_manage_claim',arguments:{request_id:'00000000-0000-4000-8000-000000000001',operation:'claim',change_id:work.id,expected_version:work.version}}});
   else {send({method:'turn/completed',params:{threadId:thread,turn:{id,status:'completed',items:[]}}});active=undefined;}
  }
  if(m.id==='tool-1' && m.result?.success && existsSync(${JSON.stringify(resolve(root,'finish-claim'))})){
@@ -44,9 +44,9 @@ let adapter: AgentRuntime|undefined, running: Promise<unknown>|undefined;
 const wait=async(predicate:()=>Promise<boolean>)=>{const deadline=Date.now()+15000;while(Date.now()<deadline){if(await predicate())return;await new Promise(r=>setTimeout(r,100));}throw new Error('Fault assertion timed out');};
 try {
   const write=async<T>(action:Parameters<CollaborationService['execute']>[1],args:Record<string,unknown>)=>service.execute(lead,action,{request_id:randomUUID(),...args}) as Promise<T>;
-  const {project:p}=await write<{project:typeof t.projects.$inferSelect}>('preflight_manage_project',{operation:'create',title:'Fault fixture'});
-  let {goal:g}=await write<{goal:typeof t.goals.$inferSelect}>('preflight_register_goal',{project_id:p.id,title:'Long task',objective:'Transport fault fixture',acceptance:['Remain unfinished'],plan_state:'ready'});
-  await write('preflight_start_work',{goal_id:g.id,title:'Long task',agent_type:'fixture',mode:'propose',task_acceptance:['Remain unfinished'],goal_criteria_indices:[0]});
+  const {project:p}=await write<{project:typeof t.projects.$inferSelect}>('switchboard_manage_project',{operation:'create',title:'Fault fixture'});
+  let {goal:g}=await write<{goal:typeof t.goals.$inferSelect}>('switchboard_register_goal',{project_id:p.id,title:'Long task',objective:'Transport fault fixture',acceptance:['Remain unfinished'],plan_state:'ready'});
+  await write('switchboard_start_work',{goal_id:g.id,title:'Long task',agent_type:'fixture',mode:'propose',task_acceptance:['Remain unfinished'],goal_criteria_indices:[0]});
   const config={url:`http://127.0.0.1:${address.port}/mcp`,token,projectId:p.id,cwd:root,journal:resolve(root,'journal.json'),binary:fake,pollMs:100,heartbeatMs:300,maxTurns:5,maxMinutes:1};
   adapter=new AgentRuntime(config);running=adapter.run();
   await wait(async()=>Boolean((await service.project(lead,p.id)).changes[0]?.claim));
@@ -56,7 +56,7 @@ try {
   await wait(async()=>Date.parse((await service.project(lead,p.id)).changes[0]!.claim?.expires_at??'0')>Date.now()+300000);
   console.log('✓ Simulated long inference does not block real SDK heartbeat and lease renewal');
   await assert.rejects(new AgentRuntime(config).run(),/Another process owns/);
-  ({goal:g}=await write<{goal:typeof g}>('preflight_manage_goal',{goal_id:g.id,expected_version:g.version,plan_state:'paused'}));
+  ({goal:g}=await write<{goal:typeof g}>('switchboard_manage_goal',{goal_id:g.id,expected_version:g.version,plan_state:'paused'}));
   await wait(async()=>(await service.project(lead,p.id)).reliability.stop_controls.some(s=>s.version===g.version&&s.outcome==='stopped'));
   await wait(async()=>!(await service.project(lead,p.id)).changes[0]!.claim);
   board=await service.project(lead,p.id);assert.equal(board.changes[0]!.status,'probable');
@@ -69,7 +69,7 @@ try {
   const recovered=JSON.parse(await readFile(config.journal,'utf8'));assert.equal(recovered.thread_id,previous.thread_id);
   console.log('✓ Plan pause interrupts the controlled transport turn, records separate stop feedback, releases responsibility and preserves unfinished work');
   console.log('✓ Duplicate local owner rejected; restart resumes same thread/session with new server epoch and kernel lock recovery');
-  ({goal:g}=await write<{goal:typeof g}>('preflight_manage_goal',{goal_id:g.id,expected_version:g.version,plan_state:'ready'}));
+  ({goal:g}=await write<{goal:typeof g}>('switchboard_manage_goal',{goal_id:g.id,expected_version:g.version,plan_state:'ready'}));
   const lossConfig={...config,journal:resolve(root,'loss-journal.json')};
   adapter=new AgentRuntime(lossConfig);running=adapter.run();void running.catch(()=>{});
   await wait(async()=>{try{return Boolean(JSON.parse(await readFile(lossConfig.journal,'utf8')).lease);}catch{return false;}});
@@ -113,7 +113,7 @@ try {
   await writeFile(resolve(root,'empty-mode'),'enabled');
   const emptyConfig={...config,journal:resolve(root,'empty-journal.json')};
   adapter=new AgentRuntime(emptyConfig);running=adapter.run();
-  await assert.rejects(running,/No Preflight tool calls in two consecutive turns/);
+  await assert.rejects(running,/No Switchboard tool calls in two consecutive turns/);
   const empty=JSON.parse(await readFile(emptyConfig.journal,'utf8'));
   assert.equal(empty.turns,2);assert.equal(empty.runtime.state,'error');
   console.log('✓ Eligible work with two tool-free turns stops instead of silently exhausting the full budget');

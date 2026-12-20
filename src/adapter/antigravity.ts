@@ -168,7 +168,7 @@ export class AntigravityACPAdapter implements AgentAdapter {
     const initRes = await this.rpc('initialize', {
       protocolVersion: 1,
       clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
-      clientInfo: { name: 'preflight', version: '0.1.0' },
+      clientInfo: { name: 'switchboard', version: '0.1.0' },
     }, 15000);
     const caps = (initRes.agentCapabilities ?? {}) as { loadSession?: boolean };
     this.supportsLoadSession = Boolean(caps.loadSession);
@@ -315,7 +315,7 @@ export class AntigravityACPAdapter implements AgentAdapter {
           cwd: state.options.cwd,
           accessMode: state.options.access_mode,
           allowedWritePaths: state.options.allowed_write_paths ?? [],
-          denyWritePaths: state.options.deny_write_paths ?? ['.env', '.preflight', '.git'],
+          denyWritePaths: state.options.deny_write_paths ?? ['.env', '.switchboard', '.preflight', '.git'],
         })
         : { decision: 'deny' as const, reason: 'Unknown session' };
 
@@ -413,7 +413,7 @@ export class AntigravityACPAdapter implements AgentAdapter {
     await this.ensureProcess(options.env_strip_keys);
     const res = await this.rpc('session/new', {
       cwd: options.cwd,
-      mcpServers: [], // Subagents never inherit Preflight orchestration MCP servers
+      mcpServers: [], // Subagents never inherit Switchboard orchestration MCP servers
     }, 20000);
     const sessionId = String(res.sessionId ?? '');
     if (!sessionId) throw new AdapterError('protocol_error', 'ACP session/new did not return a sessionId');

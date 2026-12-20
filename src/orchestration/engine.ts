@@ -280,7 +280,7 @@ export class OrchestrationEngine {
     timers.push(ctrlTimer);
 
     // 2. Continuous server heartbeat & lease renewal loop (F3)
-    const disableHb = process.env.PREFLIGHT_ORCH_DISABLE_HEARTBEAT === '1';
+    const disableHb = process.env.SWITCHBOARD_ORCH_DISABLE_HEARTBEAT === '1';
     if (this.reporter && !disableHb) {
       let tickBusy = false;
       const hbTimer = setInterval(() => {
@@ -819,7 +819,7 @@ export class OrchestrationEngine {
     }
     const unsyncedMem = journal.pending_memory_writes.filter(m => !m.synced).length;
     if (unsyncedMem > 0) {
-      remainingRisks.push(`${unsyncedMem} pending memory write(s) awaiting retry sync to Preflight server`);
+      remainingRisks.push(`${unsyncedMem} pending memory write(s) awaiting retry sync to Switchboard server`);
     }
     const feedbackOutcomes = impls.flatMap(impl => impl.used_feedback.map(u => ({
       finding_id: u.finding_id,
@@ -887,12 +887,12 @@ export class OrchestrationEngine {
   private async executeLifecycle(
     entry: { mode: 'start'; startParams: RunStartParams } | { mode: 'resume'; resumeParams: RunResumeParams },
   ): Promise<{ journal: OrchestrationRunJournal; delivery: DeliveryReportArtifact }> {
-    if (process.env.PREFLIGHT_ORCHESTRATION_SUBAGENT === '1') {
+    if (process.env.SWITCHBOARD_ORCHESTRATION_SUBAGENT === '1') {
       throw new AdapterError('policy_blocked', 'Recursive orchestration is forbidden inside a subagent process', false);
     }
     const allowDisabled = entry.mode === 'start' ? entry.startParams.allowDisabledConfig : entry.resumeParams.allowDisabledConfig;
     if (!this.config.enabled && !allowDisabled) {
-      throw new AdapterError('policy_blocked', 'Orchestration is disabled in configuration; enable it explicitly in .preflight/orchestration.json', false);
+      throw new AdapterError('policy_blocked', 'Orchestration is disabled in configuration; enable it explicitly in .switchboard/orchestration.json', false);
     }
 
     const repoRoot = entry.mode === 'start' ? entry.startParams.repoRoot : entry.resumeParams.repoRoot;
@@ -952,7 +952,7 @@ export class OrchestrationEngine {
       const makeCapacityWaitCallback = (
         getJournal: () => OrchestrationRunJournal,
         getReq: () => RequirementSnapshot | undefined,
-        maxWaitMs = Number(process.env.PREFLIGHT_ORCH_CAPACITY_WAIT_MS ?? 120_000),
+        maxWaitMs = Number(process.env.SWITCHBOARD_ORCH_CAPACITY_WAIT_MS ?? 120_000),
       ): CapacityWaitCallback => {
         const waitStartedMs = Date.now();
         let syncedQueuedNotice = false;
@@ -1757,7 +1757,7 @@ export class OrchestrationEngine {
         // ---- STAGE 2: IMPLEMENTATION (SERIAL OR PARALLEL WITH WAVE DEPENDENCIES & LEASES) ----
         if (needsImplementation) {
           if (this.transientUnreachable) {
-            return pauseForUser('Preflight server is temporarily unreachable; pausing before dispatching write work.', 'waiting_input');
+            return pauseForUser('Switchboard server is temporarily unreachable; pausing before dispatching write work.', 'waiting_input');
           }
 
           const hasPendingParallelSubtasks =

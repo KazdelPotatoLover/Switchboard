@@ -6,6 +6,7 @@ import { promisify } from 'node:util';
 import { readConnection, CONNECTION_RELATIVE_PATH } from '../client/connection.js';
 import { loadOrchestrationConfig, ORCHESTRATION_CONFIG_RELATIVE_PATH, type OrchestrationConfig } from './config.js';
 import type { DiscoveredModel } from './types.js';
+import { resolveStateRelative, statePath } from '../legacy.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -124,40 +125,40 @@ export async function runOfflineDiagnostics(opts: {
     ...(flockPath ? {} : { remediation: 'Install util-linux (flock) so local execution journals can enforce single-owner locks.' }),
   });
 
-  // 3. Private .preflight dir & connection.json
-  const preflightDir = resolve(cwd, '.preflight');
-  if (existsSync(preflightDir)) {
-    const mode = statSync(preflightDir).mode & 0o777;
+  // 3. Private .switchboard dir & connection.json
+  const switchboardDir = statePath(cwd);
+  if (existsSync(switchboardDir)) {
+    const mode = statSync(switchboardDir).mode & 0o777;
     checks.push({
       id: 'private_dir',
-      label: 'Private .preflight directory',
+      label: 'Private .switchboard directory',
       status: (mode & 0o077) === 0 ? 'ok' : 'warn',
       summary: `Permissions ${mode.toString(8).padStart(4, '0')}`,
-      ...((mode & 0o077) === 0 ? {} : { remediation: 'Run chmod 700 .preflight to restrict access to the current user.' }),
+      ...((mode & 0o077) === 0 ? {} : { remediation: 'Run chmod 700 .switchboard to restrict access to the current user.' }),
     });
   } else {
     checks.push({
       id: 'private_dir',
-      label: 'Private .preflight directory',
+      label: 'Private .switchboard directory',
       status: 'warn',
       summary: 'Directory not yet created (will be created with mode 0700 on setup)',
     });
   }
 
-  const connPath = resolve(cwd, CONNECTION_RELATIVE_PATH);
+  const connPath = resolve(cwd, resolveStateRelative(cwd, CONNECTION_RELATIVE_PATH));
   if (existsSync(connPath)) {
     try {
       const conn = readConnection(cwd);
       checks.push({
         id: 'connection',
-        label: 'Preflight Connection',
+        label: 'Switchboard Connection',
         status: 'ok',
         summary: `Connected to project ${conn.project_id} (repo: ${conn.repo}, member: ${conn.member})`,
       });
     } catch (err) {
       checks.push({
         id: 'connection',
-        label: 'Preflight Connection',
+        label: 'Switchboard Connection',
         status: 'fail',
         summary: `Invalid connection.json: ${err instanceof Error ? err.message : String(err)}`,
         remediation: 'Re-run npm run client:setup -- --cwd <repo> --server <url> --force',
@@ -166,10 +167,10 @@ export async function runOfflineDiagnostics(opts: {
   } else {
     checks.push({
       id: 'connection',
-      label: 'Preflight Connection',
+      label: 'Switchboard Connection',
       status: 'warn',
-      summary: 'No .preflight/connection.json found (offline local-only simulation still possible)',
-      remediation: 'Run npm run client:setup -- --cwd <repo> --server <url> to bind this repository to a Preflight project.',
+      summary: 'No .switchboard/connection.json found (offline local-only simulation still possible)',
+      remediation: 'Run npm run client:setup -- --cwd <repo> --server <url> to bind this repository to a Switchboard project.',
     });
   }
 
@@ -177,7 +178,7 @@ export async function runOfflineDiagnostics(opts: {
   let config: OrchestrationConfig;
   try {
     config = opts.configOverride ?? loadOrchestrationConfig(cwd, opts.configPath);
-    const hasCustomFile = Boolean(opts.configPath) || existsSync(resolve(cwd, ORCHESTRATION_CONFIG_RELATIVE_PATH));
+    const hasCustomFile = Boolean(opts.configPath) || existsSync(resolve(cwd, resolveStateRelative(cwd, ORCHESTRATION_CONFIG_RELATIVE_PATH)));
     checks.push({
       id: 'orchestration_config',
       label: 'Orchestration Config',
@@ -258,7 +259,7 @@ export async function runOfflineDiagnostics(opts: {
           : [`${binary} CLI not found in PATH.`],
         status: 'missing_cli',
         remediation: winBinaryPath
-          ? `Install Linux ${binary} inside WSL, or run Preflight executor on Windows so CLI and repository share the same OS environment.`
+          ? `Install Linux ${binary} inside WSL, or run Switchboard executor on Windows so CLI and repository share the same OS environment.`
           : `Install official ${binary} CLI and sign in using its official login flow.`,
       });
       continue;

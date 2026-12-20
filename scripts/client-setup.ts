@@ -1,5 +1,8 @@
 import { resolve } from 'node:path';
 import { runClientCheck, runClientRevoke, runClientSetup } from '../src/client/setup.js';
+import { applyLegacyEnv } from '../src/legacy.js';
+
+applyLegacyEnv();
 
 function parseArgs(argv: string[]) {
   const args = [...argv];
@@ -25,7 +28,7 @@ function parseArgs(argv: string[]) {
 
 function usage() {
   console.log(`Usage:
-  npm run client:setup -- --server <http://.../mcp> [--project <uuid>] [--member <name>] [--repo <owner/repo>] [--token-env PREFLIGHT_AGENT_TOKEN] [--cwd <dir>] [--force] [--no-agents]
+  npm run client:setup -- --server <http://.../mcp> [--project <uuid>] [--member <name>] [--repo <owner/repo>] [--token-env SWITCHBOARD_AGENT_TOKEN] [--cwd <dir>] [--force] [--no-agents]
   npm run client:setup -- check [--cwd <dir>]
   npm run client:setup -- revoke [--cwd <dir>]`);
 }
@@ -40,13 +43,13 @@ async function main() {
 
   if (subcommand === 'revoke') {
     const res = runClientRevoke(cwd);
-    console.log(`Preflight client revoked: connection=${res.connectionRemoved ? 'removed' : 'none'}, agents_block=${res.agentsBlockRemoved ? 'removed' : 'none'}`);
+    console.log(`Switchboard client revoked: connection=${res.connectionRemoved ? 'removed' : 'none'}, agents_block=${res.agentsBlockRemoved ? 'removed' : 'none'}`);
     return;
   }
 
   if (subcommand === 'check') {
     const res = await runClientCheck(cwd);
-    console.log(`Preflight connection OK: ${res.connection.member}@${res.connection.repo} -> project ${res.connection.project_id}`);
+    console.log(`Switchboard connection OK: ${res.connection.member}@${res.connection.repo} -> project ${res.connection.project_id}`);
     console.log(`Tools: ${res.probe.tools.length} (structured_feedback=${res.probe.capabilities.structured_feedback}), agents_block=${res.agentsBlockPresent}, git_ignored=${res.gitIgnored}`);
     return;
   }
@@ -56,7 +59,7 @@ async function main() {
     usage();
     throw new Error('--server <http://.../mcp> is required');
   }
-  const tokenEnvVar = typeof flags['token-env'] === 'string' ? flags['token-env'] : 'PREFLIGHT_AGENT_TOKEN';
+  const tokenEnvVar = typeof flags['token-env'] === 'string' ? flags['token-env'] : 'SWITCHBOARD_AGENT_TOKEN';
   const token = process.env[tokenEnvVar] ?? '';
   if (!token) {
     throw new Error(`Set your agent token in environment variable ${tokenEnvVar} before running client:setup (never pass tokens as CLI flags)`);
@@ -77,8 +80,8 @@ async function main() {
   console.log(`Connected as ${res.connection.member} (${res.connection.repo}), project ${res.connection.project_id}`);
   console.log(`Wrote ${res.connectionFile} (mode 0600, no token stored)`);
   console.log(`Wrote Codex MCP snippet to ${res.codexSnippetFile}`);
-  if (res.agentsUpdated) console.log('Updated managed Preflight block in AGENTS.md');
-  if (!res.gitIgnored) console.log('Warning: ensure .preflight/ is in your repository .gitignore');
+  if (res.agentsUpdated) console.log('Updated managed Switchboard block in AGENTS.md');
+  if (!res.gitIgnored) console.log('Warning: ensure .switchboard/ is in your repository .gitignore');
   console.log(`\nRegister with Codex CLI (one-time):\n  ${res.codexAddCommand}`);
   console.log(`Capability note: direct HTTP mode relies on model adherence to AGENTS.md rules; server does not automatically read raw chat messages.`);
 }

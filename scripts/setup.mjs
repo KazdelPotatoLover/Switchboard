@@ -23,7 +23,7 @@ if (mode !== 'local' && mode !== 'accounts') {
   process.exit(1);
 }
 
-if (existsSync('.env') || (mode === 'local' && existsSync('.preflight/auth.json'))) {
+if (existsSync('.env') || (mode === 'local' && existsSync('.switchboard/auth.json'))) {
   console.error('Existing configuration found. Keep it or move it aside before initializing.');
   process.exit(1);
 }
@@ -38,17 +38,17 @@ if (mode === 'accounts') {
   writeFileSync(
     '.env',
     [
-      'PREFLIGHT_AUTH_MODE=accounts',
-      `DATABASE_URL=postgres://preflight:${password}@127.0.0.1:55432/preflight`,
+      'SWITCHBOARD_AUTH_MODE=accounts',
+      `DATABASE_URL=postgres://switchboard:${password}@127.0.0.1:55432/switchboard`,
       `POSTGRES_PASSWORD=${password}`,
       'POSTGRES_PORT=55432',
-      'PREFLIGHT_PORT=3000',
-      'PREFLIGHT_HOST=127.0.0.1',
-      `PREFLIGHT_PUBLIC_URL=${parsed.origin}`,
-      `PREFLIGHT_ALLOWED_HOSTS=${parsed.hostname}`,
-      `PREFLIGHT_INSTANCE_ID=${instanceId}`,
-      `PREFLIGHT_SECURE_COOKIES=${secureCookies}`,
-      'PREFLIGHT_TRUST_PROXY=false',
+      'SWITCHBOARD_PORT=3000',
+      'SWITCHBOARD_HOST=127.0.0.1',
+      `SWITCHBOARD_PUBLIC_URL=${parsed.origin}`,
+      `SWITCHBOARD_ALLOWED_HOSTS=${parsed.hostname}`,
+      `SWITCHBOARD_INSTANCE_ID=${instanceId}`,
+      `SWITCHBOARD_SECURE_COOKIES=${secureCookies}`,
+      'SWITCHBOARD_TRUST_PROXY=false',
       '',
     ].join('\n'),
     { mode: 0o600 },
@@ -58,18 +58,18 @@ if (mode === 'accounts') {
   process.exit(0);
 }
 
-const repo = positional[0] ?? 'KazdelPotatoLover/preflight';
+const repo = positional[0] ?? 'KazdelPotatoLover/switchboard';
 const clients = [
   { member: 'kazdelpotatolover', role: 'human', token: secret() },
   { member: 'alice', role: 'agent', token: secret() },
   { member: 'bob', role: 'agent', token: secret() },
 ];
-mkdirSync('.preflight', { recursive: true, mode: 0o700 });
-writeFileSync('.preflight/auth.json', JSON.stringify(clients.map(({ token, ...actor }) => ({
+mkdirSync('.switchboard', { recursive: true, mode: 0o700 });
+writeFileSync('.switchboard/auth.json', JSON.stringify(clients.map(({ token, ...actor }) => ({
   ...actor, repo, token_hash: createHash('sha256').update(token).digest('hex'),
   expires_at: new Date(Date.now() + 90 * 86400000).toISOString(),
 })), null, 2), { mode: 0o600 });
-writeFileSync('.preflight/client-tokens.json', JSON.stringify({ repo, clients }, null, 2), { mode: 0o600 });
-writeFileSync('.env', `PREFLIGHT_AUTH_MODE=local\nDATABASE_URL=postgres://preflight:${password}@127.0.0.1:55432/preflight\nPOSTGRES_PASSWORD=${password}\nPOSTGRES_PORT=55432\nPREFLIGHT_PORT=3000\nPREFLIGHT_HOST=127.0.0.1\nPREFLIGHT_AUTH_FILE=.preflight/auth.json\nPREFLIGHT_ALLOWED_HOSTS=127.0.0.1,localhost\n`, { mode: 0o600 });
-console.log('Created .env and .preflight/auth.json. Client tokens are in .preflight/client-tokens.json.');
+writeFileSync('.switchboard/client-tokens.json', JSON.stringify({ repo, clients }, null, 2), { mode: 0o600 });
+writeFileSync('.env', `SWITCHBOARD_AUTH_MODE=local\nDATABASE_URL=postgres://switchboard:${password}@127.0.0.1:55432/switchboard\nPOSTGRES_PASSWORD=${password}\nPOSTGRES_PORT=55432\nSWITCHBOARD_PORT=3000\nSWITCHBOARD_HOST=127.0.0.1\nSWITCHBOARD_AUTH_FILE=.switchboard/auth.json\nSWITCHBOARD_ALLOWED_HOSTS=127.0.0.1,localhost\n`, { mode: 0o600 });
+console.log('Created .env and .switchboard/auth.json. Client tokens are in .switchboard/client-tokens.json.');
 console.log('Next: docker compose up -d --wait, npm run db:migrate, npm run dev.');
