@@ -262,9 +262,13 @@ async function handlePrompt(id, params) {
 
   // Optional file edit when running inside an integration worktree
   if (process.env.MOCK_ACP_EDIT_FILE && process.env.MOCK_ACP_EDIT_CONTENT !== undefined) {
+    const isRepairPrompt = promptText.includes('Repair the verified issues');
+    const content = isRepairPrompt && process.env.MOCK_ACP_REPAIR_EDIT_CONTENT !== undefined
+      ? process.env.MOCK_ACP_REPAIR_EDIT_CONTENT
+      : process.env.MOCK_ACP_EDIT_CONTENT;
     const target = resolve(session.cwd, process.env.MOCK_ACP_EDIT_FILE);
     mkdirSync(dirname(target), { recursive: true });
-    writeFileSync(target, process.env.MOCK_ACP_EDIT_CONTENT, 'utf8');
+    writeFileSync(target, content, 'utf8');
   }
 
   if (scenario === 'hang_until_cancel') {
