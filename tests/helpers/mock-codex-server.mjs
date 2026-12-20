@@ -6,7 +6,8 @@
 import process from 'node:process';
 import { setTimeout } from 'node:timers';
 import { createInterface } from 'node:readline';
-import { readFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname } from 'node:path';
 
 if (process.env.MOCK_CODEX_ASSERT_CLEAN_ENV === '1') {
   if (process.env.PREFLIGHT_AGENT_TOKEN || process.env.COMPANY_GPT_API_KEY) {
@@ -185,7 +186,43 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     turnCount++;
     const turnId = `codex-turn-${nextTurn++}`;
     const promptText = Array.isArray(params.input) ? params.input.map(i => i.text ?? '').join('\n') : '';
+    if (process.env.MOCK_CODEX_PROMPT_LOG) {
+      mkdirSync(dirname(process.env.MOCK_CODEX_PROMPT_LOG), { recursive: true });
+      appendFileSync(process.env.MOCK_CODEX_PROMPT_LOG, `${JSON.stringify({ model: thread.model, turnCount, prompt: promptText })}\n`, 'utf8');
+    }
     send({ id, result: { turn: { id: turnId, status: 'inProgress' } } });
+
+    if (
+      process.env.MOCK_CODEX_READY_FILE &&
+      process.env.MOCK_CODEX_RELEASE_FILE &&
+      (!process.env.MOCK_CODEX_WAIT_ON || promptText.includes(process.env.MOCK_CODEX_WAIT_ON)) &&
+      !existsSync(process.env.MOCK_CODEX_READY_FILE)
+    ) {
+      mkdirSync(dirname(process.env.MOCK_CODEX_READY_FILE), { recursive: true });
+      writeFileSync(process.env.MOCK_CODEX_READY_FILE, `${JSON.stringify({ pid: process.pid, threadId: thread.id, turnId })}\n`, 'utf8');
+      let interrupted = false;
+      activeTurns.set(turnId, () => {
+        interrupted = true;
+        const turn = { id: turnId, status: 'interrupted', items: [] };
+        thread.turns.push(turn);
+        send({ method: 'turn/completed', params: { turn } });
+      });
+      const poll = () => {
+        if (interrupted) return;
+        if (existsSync(process.env.MOCK_CODEX_RELEASE_FILE)) {
+          activeTurns.delete(turnId);
+          const text = pickResponseText(promptText);
+          send({ method: 'thread/tokenUsage/updated', params: { tokenUsage: { total: { inputTokens: 210, outputTokens: 80, totalTokens: 290 } } } });
+          const turn = { id: turnId, status: 'completed', items: text ? [{ type: 'agentMessage', text }] : [] };
+          thread.turns.push(turn);
+          send({ method: 'turn/completed', params: { turn } });
+          return;
+        }
+        setTimeout(poll, 25);
+      };
+      poll();
+      return;
+    }
 
     if (scenario === 'hang_until_interrupt') {
       activeTurns.set(turnId, () => {

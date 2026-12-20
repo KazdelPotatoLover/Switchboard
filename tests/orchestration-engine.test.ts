@@ -8,7 +8,7 @@ import { describe, expect, it } from 'vitest';
 import { AntigravityACPAdapter } from '../src/adapter/antigravity.js';
 import { CodexAppServerAdapter } from '../src/adapter/codex-orchestration.js';
 import { CompanyGPTAPIAdapter } from '../src/adapter/company-gpt.js';
-import { createDefaultOrchestrationConfig } from '../src/orchestration/config.js';
+import { createDefaultOrchestrationConfig, intersectWriteScopes } from '../src/orchestration/config.js';
 import { OrchestrationEngine } from '../src/orchestration/engine.js';
 import { enqueueRunControlCommand } from '../src/orchestration/journal.js';
 import { detectParallelScopeOverlaps, integrateParallelBranches } from '../src/orchestration/parallel.js';
@@ -477,6 +477,152 @@ describe('OrchestrationEngine serial, audit/repair, SHA invalidation, parallel, 
     } finally {
       delete process.env.TEST_COMPANY_KEY;
       await new Promise<void>(r => srv.close(() => r()));
+    }
+  });
+
+  it('F6: delivers verified patch in waiting_input without auto-commit or infinite loop when allow_checkpoint_commits=false', async () => {
+    const repo = makeTempRepo();
+    try {
+      const cfg = makeTestConfig();
+      cfg.workspace.allow_checkpoint_commits = false;
+      let testCalls = 0;
+
+      const agy = new ScriptedAdapter('antigravity', 'antigravity_acp', (opts) => {
+        if (opts.role === 'planner') {
+          return {
+            status: 'completed',
+            final_text: JSON.stringify({
+              summary: 'Plan no-commit', steps: [{ id: 's1', title: 'Edit', description: 'Fix', expected_files: ['src/app.ts'], depends_on: [] }],
+              expected_files: ['src/app.ts'], risks: [], verification_plan: [{ criterion_index: 0, method: 'unit', test_command_id: 'unit' }], referenced_feedback_ids: [], open_questions: [],
+            }),
+            actual_model: opts.requested_model, model_verified: true, usage: null, duration_ms: 5, events_count: 1,
+          };
+        }
+        writeFileSync(join(opts.cwd, 'src', 'app.ts'), 'export const fixed = true;\n', 'utf8');
+        return {
+          status: 'completed',
+          final_text: JSON.stringify({ summary: 'Uncommitted patch ready', changed_files_claimed: ['src/app.ts'], unresolved_items: [], used_feedback: [], recommended_test_ids: ['unit'], addressed_issue_ids: [] }),
+          actual_model: opts.requested_model, model_verified: true, usage: null, duration_ms: 5, events_count: 1,
+        };
+      });
+      const codex = new ScriptedAdapter('codex', 'codex_app_server', (opts, input) => {
+        if (opts.role === 'plan_reviewer') {
+          return { status: 'completed', final_text: JSON.stringify({ verdict: 'approve', summary: 'OK', issues: [], questions_for_user: [] }), actual_model: opts.requested_model, model_verified: true, usage: null, duration_ms: 5, events_count: 1 };
+        }
+        const sha = input.prompt.match(/CANDIDATE_SHA:\s*([0-9a-f]+)/i)?.[1] ?? '0000000';
+        return { status: 'completed', final_text: JSON.stringify({ verdict: 'pass', reviewed_sha: sha, summary: 'Patch looks good', issues: [], resolved_previous_issue_ids: [], questions_for_user: [] }), actual_model: opts.requested_model, model_verified: true, usage: null, duration_ms: 5, events_count: 1 };
+      });
+
+      const engine = new OrchestrationEngine(cfg, { antigravity: agy, codex });
+      const base = await inspectRepoBaseline(repo);
+      const { journal, delivery } = await engine.run({
+        repoRoot: repo,
+        requirement: makeRequirement(),
+        afterStepHook: (phase) => { if (phase === 'testing') testCalls++; },
+      });
+      // Must pause in waiting_input, run tests exactly ONCE, create ZERO commits, and keep main repo clean
+      expect(journal.state).toBe('waiting_input');
+      expect(journal.waiting_reason).toContain('allow_checkpoint_commits=false');
+      expect(testCalls).toBe(1);
+      expect(journal.candidate_sha).toBe(base.head_sha);
+      expect(delivery.tests_passed).toBe(true);
+      expect(delivery.audit_verdict).toBe('pass');
+      expect(readFileSync(join(repo, 'src', 'app.ts'), 'utf8')).toBe('export const fixed = false;\n');
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it('F5 & F7: resumes paused run preserving budget/epoch, and Wave 2 dependent subtask reads Wave 1 real integrated files', async () => {
+    // Scope intersection never widens local authorization
+    expect(intersectWriteScopes(['src', '../etc', '.env', 'other'], ['src', 'public'], ['.env'])).toEqual(['src']);
+    expect(intersectWriteScopes(['src/auth'], ['src'], ['.env'])).toEqual(['src/auth']);
+
+    const repo = makeTempRepo();
+    try {
+      const cfg = makeTestConfig();
+      let wave2SawWave1File = false;
+
+      const agy = new ScriptedAdapter('antigravity', 'antigravity_acp', (opts, input) => {
+        if (input.prompt.includes('PARALLEL_SPLIT_ARTIFACT')) {
+          return {
+            status: 'completed',
+            final_text: JSON.stringify({
+              summary: 'Wave 1 producer then Wave 2 consumer',
+              subtasks: [
+                { subtask_id: 'w1', role: 'implementer_backend', title: 'Create contract', objective: 'Write src/app.ts', allowed_write_paths: ['src'], interface_contracts: ['export fixed=true'], depends_on: [], criteria_indices: [0] },
+                { subtask_id: 'w2', role: 'implementer_frontend', title: 'Consume contract', objective: 'Read src/app.ts and write public/ui.js', allowed_write_paths: ['public'], interface_contracts: ['reads src/app.ts'], depends_on: ['w1'], criteria_indices: [0] },
+              ],
+              integration_notes: 'w2 depends on w1',
+            }),
+            actual_model: opts.requested_model, model_verified: true, usage: null, duration_ms: 5, events_count: 1,
+          };
+        }
+        if (opts.role === 'planner') {
+          return {
+            status: 'completed',
+            final_text: JSON.stringify({
+              summary: 'Plan', steps: [{ id: 's1', title: 'W1+W2', description: 'Seq waves', expected_files: ['src/app.ts', 'public/ui.js'], depends_on: [] }],
+              expected_files: ['src/app.ts', 'public/ui.js'], risks: [], verification_plan: [{ criterion_index: 0, method: 'unit', test_command_id: 'unit' }], referenced_feedback_ids: [], open_questions: [],
+            }),
+            actual_model: opts.requested_model, model_verified: true, usage: null, duration_ms: 5, events_count: 1,
+          };
+        }
+        if (opts.role === 'implementer_backend') {
+          writeFileSync(join(opts.cwd, 'src', 'app.ts'), 'export const fixed = true;\nexport const contractToken = "WAVE1_READY";\n', 'utf8');
+        } else {
+          const upstream = readFileSync(join(opts.cwd, 'src', 'app.ts'), 'utf8');
+          wave2SawWave1File = upstream.includes('WAVE1_READY');
+          writeFileSync(join(opts.cwd, 'public', 'ui.js'), `export const saw = ${JSON.stringify(wave2SawWave1File)};\n`, 'utf8');
+        }
+        return {
+          status: 'completed',
+          final_text: JSON.stringify({ summary: `Done ${opts.role}`, changed_files_claimed: [], unresolved_items: [], used_feedback: [], recommended_test_ids: ['unit'], addressed_issue_ids: [] }),
+          actual_model: opts.requested_model, model_verified: true, usage: null, duration_ms: 5, events_count: 1,
+        };
+      });
+      const codex = new ScriptedAdapter('codex', 'codex_app_server', (opts, input) => {
+        if (opts.role === 'plan_reviewer') {
+          return { status: 'completed', final_text: JSON.stringify({ verdict: 'approve', summary: 'OK', issues: [], questions_for_user: [] }), actual_model: opts.requested_model, model_verified: true, usage: null, duration_ms: 5, events_count: 1 };
+        }
+        const sha = input.prompt.match(/CANDIDATE_SHA:\s*([0-9a-f]+)/i)?.[1] ?? '0000000';
+        return { status: 'completed', final_text: JSON.stringify({ verdict: 'pass', reviewed_sha: sha, summary: 'Pass', issues: [], resolved_previous_issue_ids: [], questions_for_user: [] }), actual_model: opts.requested_model, model_verified: true, usage: null, duration_ms: 5, events_count: 1 };
+      });
+
+      const req = makeRequirement();
+      const engine = new OrchestrationEngine(cfg, { antigravity: agy, codex });
+      let pausedOnce = false;
+
+      // Pause right after plan_review, then resume with F5 engine.resume()!
+      const pausedRes = await engine.run({
+        repoRoot: repo,
+        requirement: req,
+        template: 'parallel_split',
+        afterStepHook: (phase, j) => {
+          if (phase === 'plan_review' && !pausedOnce) {
+            pausedOnce = true;
+            enqueueRunControlCommand(repo, j.run_id, {
+              id: randomUUID(),
+              action: 'pause',
+              expected_control_version: j.control_version,
+              reason: 'Pause before parallel waves',
+              created_at: new Date().toISOString(),
+              applied: false,
+            });
+          }
+        },
+      });
+      expect(pausedRes.journal.state).toBe('paused');
+      const tasksBeforeResume = pausedRes.journal.budget_usage.model_tasks;
+      expect(tasksBeforeResume).toBe(2); // planner + plan_reviewer
+
+      const resumed = await engine.resume({ runId: pausedRes.journal.run_id, repoRoot: repo, requirement: req });
+      expect(resumed.journal.state).toBe('completed');
+      expect(resumed.journal.run_epoch).toBe(2); // Incremented epoch on resume!
+      expect(resumed.journal.budget_usage.model_tasks).toBeGreaterThan(tasksBeforeResume); // Preserved consumed budget!
+      expect(wave2SawWave1File).toBe(true); // Wave 2 genuinely read Wave 1's integrated commit!
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
     }
   });
 });

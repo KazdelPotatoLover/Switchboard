@@ -4,9 +4,9 @@
  * Driven via env vars (MOCK_ACP_SCENARIO, MOCK_ACP_RESPONSE_FILE, MOCK_ACP_NO_RESUME, etc.).
  */
 import process from 'node:process';
-import { setTimeout } from 'node:timers';
+import { clearTimeout, setTimeout } from 'node:timers';
 import { createInterface } from 'node:readline';
-import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 
 if (process.env.MOCK_ACP_ASSERT_CLEAN_ENV === '1') {
@@ -136,6 +136,49 @@ async function handlePrompt(id, params) {
   const promptText = Array.isArray(params.prompt)
     ? params.prompt.map(b => b.text ?? '').join('\n')
     : String(params.prompt ?? '');
+
+  if (process.env.MOCK_ACP_PROMPT_LOG) {
+    mkdirSync(dirname(process.env.MOCK_ACP_PROMPT_LOG), { recursive: true });
+    appendFileSync(process.env.MOCK_ACP_PROMPT_LOG, `${JSON.stringify({ model: session.model, promptCount, prompt: promptText })}\n`, 'utf8');
+  }
+
+  // Deterministic barrier synchronization for E2E race/cancel tests
+  if (
+    process.env.MOCK_ACP_READY_FILE &&
+    process.env.MOCK_ACP_RELEASE_FILE &&
+    (!process.env.MOCK_ACP_WAIT_ON || promptText.includes(process.env.MOCK_ACP_WAIT_ON)) &&
+    !existsSync(process.env.MOCK_ACP_READY_FILE)
+  ) {
+    mkdirSync(dirname(process.env.MOCK_ACP_READY_FILE), { recursive: true });
+    writeFileSync(process.env.MOCK_ACP_READY_FILE, `${JSON.stringify({ pid: process.pid, sessionId: session.id, model: session.model })}\n`, 'utf8');
+    let cancelled = false;
+    await new Promise(resolveWait => {
+      let timer;
+      const done = () => {
+        if (timer) clearTimeout(timer);
+        activePrompts.delete(session.id);
+        resolveWait();
+      };
+      activePrompts.set(session.id, {
+        cancel: () => {
+          cancelled = true;
+          done();
+        },
+      });
+      const poll = () => {
+        if (cancelled || existsSync(process.env.MOCK_ACP_RELEASE_FILE)) {
+          done();
+          return;
+        }
+        timer = setTimeout(poll, 25);
+      };
+      poll();
+    });
+    if (cancelled) {
+      send({ jsonrpc: '2.0', id, result: { stopReason: 'cancelled' } });
+      return;
+    }
+  }
 
   // Optional permission check scenario
   if (scenario === 'request_write_permission' || scenario === 'request_shell_permission') {
