@@ -6,6 +6,7 @@ import {
   isCapacityError,
   SubtaskCapacityError,
   type OrchestrationServerReporter,
+  type ServerLeaseHandle,
   type SubtaskLeaseHandle,
 } from './server-reporter.js';
 import {
@@ -54,10 +55,13 @@ export async function executeParallelWaves(params: {
   split: ParallelSplitArtifact;
   implementerRole: string;
   reporter?: OrchestrationServerReporter;
+  coordinatorLease?: ServerLeaseHandle;
   activeSubtaskLeases: Map<string, SubtaskLeaseHandle>;
   existingWorktree?: ManagedWorktree;
   runSubtaskModel: ParallelModelStepRunner;
   checkControl: () => Promise<'continue' | 'replan' | 'stop'>;
+  hasLiveControl: () => boolean;
+  isStopUnconfirmed: () => boolean;
   interruptAllActive: () => Promise<boolean>;
   checkBudgetExceeded: () => string | null;
   capacityWaitTimeoutMs?: number;
@@ -72,12 +76,45 @@ export async function executeParallelWaves(params: {
     split,
     implementerRole,
     reporter,
+    coordinatorLease,
     activeSubtaskLeases,
     runSubtaskModel,
     checkControl,
+    hasLiveControl,
+    isStopUnconfirmed,
     interruptAllActive,
     checkBudgetExceeded,
   } = params;
+
+  const cleanupSubtaskLease = async (
+    subtaskId: string,
+    subLease: SubtaskLeaseHandle | null,
+    mode: 'released' | 'abandoned' = 'released',
+  ): Promise<void> => {
+    if (!subLease || !reporter) return;
+    activeSubtaskLeases.delete(subtaskId);
+    // Section 7.5: Never release a subtask lease if writer process stop could not be confirmed!
+    if (isStopUnconfirmed()) return;
+    await reporter.releaseAndCloseSubtask(subLease, mode).catch(() => {});
+  };
+
+  const syncSubtaskBinding = async (
+    st: ParallelSubtaskState,
+    status: 'bound' | 'verifying' | 'integrated' | 'abandoned',
+    subtaskSha?: string | null,
+    integratedSha?: string | null,
+  ): Promise<void> => {
+    if (!reporter || !coordinatorLease || !st.change_id) return;
+    await reporter.bindSubtaskToRun({
+      journal,
+      lease: coordinatorLease,
+      subtaskId: st.subtask_id,
+      changeId: st.change_id,
+      status,
+      subtaskSha,
+      integratedSha,
+    });
+  };
 
   const waves = scheduleSubtaskWaves(split, 2);
   if (waves.length === 0) {
@@ -145,20 +182,42 @@ export async function executeParallelWaves(params: {
     type WorkerOutcome =
       | { ok: true; subtaskId: string; branchName: string; sha: string; summary: string }
       | { ok: false; kind: 'capacity'; subtask: ParallelSplitArtifact['subtasks'][number] }
+      | { ok: false; kind: 'interrupted'; subtaskId: string; reason: string }
       | { ok: false; kind: 'fatal'; subtaskId: string; reason: string; state?: 'waiting_input' | 'recovery_required' };
 
     const queue = [...remainingInWave];
     const inFlight = new Map<string, Promise<WorkerOutcome>>();
     const completedWave: { subtaskId: string; branchName: string; sha: string; summary: string }[] = [];
     let abortingWaveReason: { reason: string; state?: 'waiting_input' | 'recovery_required' } | null = null;
+    let interruptedBySignal = false;
     let controlStopped = false;
     let replanRequested = false;
     let capacityWaitStartedMs: number | null = null;
 
     const launchSubtask = (subtask: ParallelSplitArtifact['subtasks'][number]): Promise<WorkerOutcome> => (async (): Promise<WorkerOutcome> => {
       const st = byId.get(subtask.subtask_id)!;
-      // Section 5.4: If subtask already finished implementation & committed before pause/crash, do NOT re-run the model!
+      // R10 + Section 5.4: If subtask already finished implementation & committed before pause/crash,
+      // re-verify its worktree against CURRENT effective narrowed scope before reusing (NEVER re-run model unnecessarily!).
       if (st.status === 'verifying' && st.branch_name && st.subtask_sha) {
+        const subWt = await createRunWorktree({
+          repoRoot: baseRepoRoot,
+          worktreesDir: config.workspace.worktrees_dir,
+          branchPrefix: config.workspace.branch_prefix,
+          runId,
+          subtaskId: subtask.subtask_id,
+          baseSha: cumulativeSha,
+        });
+        const resumeSubScope = await verifyCandidateWorktreeScope({
+          worktreePath: subWt.worktree_path,
+          baseSha: cumulativeSha,
+          allowedWritePaths: st.allowed_write_paths,
+          denyWritePaths: config.workspace.deny_write_paths,
+          stageLabel: `resumed parallel subtask "${subtask.subtask_id}"`,
+        });
+        if (!resumeSubScope.ok) {
+          return { ok: false, kind: 'fatal', subtaskId: subtask.subtask_id, reason: resumeSubScope.reason, state: 'waiting_input' };
+        }
+        await syncSubtaskBinding(st, 'verifying', st.subtask_sha, null);
         return {
           ok: true,
           subtaskId: subtask.subtask_id,
@@ -178,7 +237,7 @@ export async function executeParallelWaves(params: {
               title: st.title,
               taskAcceptance: subtask.criteria_indices.map(i => requirement.acceptance[i]?.text ?? subtask.objective),
               goalCriteriaIndices: subtask.criteria_indices,
-              allowedWritePaths: subtask.allowed_write_paths,
+              allowedWritePaths: st.allowed_write_paths,
               existingChangeId: st.change_id,
               existingChangeVersion: st.change_version,
             });
@@ -188,6 +247,7 @@ export async function executeParallelWaves(params: {
             st.goal_definition_version = subLease.goal_definition_version;
             st.status = 'running';
             activeSubtaskLeases.set(subtask.subtask_id, subLease);
+            await syncSubtaskBinding(st, 'bound', null, null);
             saveRunJournal(repoRoot, journal);
           } catch (err) {
             if (err instanceof SubtaskCapacityError && err.proposedChange) {
@@ -195,6 +255,7 @@ export async function executeParallelWaves(params: {
               st.change_version = err.proposedChange.change_version;
               st.definition_version = err.proposedChange.definition_version;
               st.goal_definition_version = err.proposedChange.goal_definition_version;
+              await syncSubtaskBinding(st, 'bound', null, null).catch(() => {});
               saveRunJournal(repoRoot, journal);
             }
             if (isCapacityError(err)) {
@@ -222,7 +283,7 @@ export async function executeParallelWaves(params: {
           'TASK: Implement assigned parallel subtask and return IMPLEMENTATION_ARTIFACT in strict JSON.',
           `Upstream Base SHA (includes completed dependencies): ${cumulativeSha}`,
           `Requirement:\n${JSON.stringify(requirement)}`,
-          `Subtask:\n${JSON.stringify(subtask)}`,
+          `Subtask:\n${JSON.stringify({ ...subtask, allowed_write_paths: st.allowed_write_paths })}`,
           'Return ONLY JSON matching: { summary, changed_files_claimed, unresolved_items, used_feedback, recommended_test_ids, addressed_issue_ids }.',
         ].join('\n\n');
 
@@ -231,14 +292,17 @@ export async function executeParallelWaves(params: {
           roleId: st.role,
           cwd: subWt.worktree_path,
           prompt: subPrompt,
-          allowedWritePaths: subtask.allowed_write_paths,
+          allowedWritePaths: st.allowed_write_paths,
         });
 
+        // R13 + R16: User control interruptions MUST NOT be misclassified as fatal subtask failures!
         if (!subRes.ok) {
-          if (subLease && reporter) {
-            activeSubtaskLeases.delete(subtask.subtask_id);
-            await reporter.releaseAndCloseSubtask(subLease, 'released').catch(() => {});
-            subLease = null;
+          await cleanupSubtaskLease(subtask.subtask_id, subLease, 'released');
+          subLease = null;
+          if (subRes.errorCode === 'interrupted' || hasLiveControl()) {
+            st.status = 'pending';
+            saveRunJournal(repoRoot, journal);
+            return { ok: false, kind: 'interrupted', subtaskId: subtask.subtask_id, reason: subRes.reason };
           }
           st.status = 'failed';
           saveRunJournal(repoRoot, journal);
@@ -250,23 +314,29 @@ export async function executeParallelWaves(params: {
           };
         }
 
+        // Discard late model completion if user cancel/pause/correct arrived concurrently!
+        if (hasLiveControl()) {
+          await cleanupSubtaskLease(subtask.subtask_id, subLease, 'released');
+          subLease = null;
+          st.status = 'pending';
+          saveRunJournal(repoRoot, journal);
+          return { ok: false, kind: 'interrupted', subtaskId: subtask.subtask_id, reason: 'Interrupted by user control' };
+        }
+
         const parsedImpl = implementationArtifactSchema.parse(subRes.data);
         implArtifacts.push(parsedImpl);
 
-        // R06: Verify subtask stayed strictly within its own authorized scope!
+        // R06 + R10: Verify subtask stayed strictly within its CURRENT authorized scope!
         const scopeCheck = await verifyCandidateWorktreeScope({
           worktreePath: subWt.worktree_path,
           baseSha: cumulativeSha,
-          allowedWritePaths: subtask.allowed_write_paths,
+          allowedWritePaths: st.allowed_write_paths,
           denyWritePaths: config.workspace.deny_write_paths,
           stageLabel: `parallel subtask "${subtask.subtask_id}"`,
         });
         if (!scopeCheck.ok) {
-          if (subLease && reporter) {
-            activeSubtaskLeases.delete(subtask.subtask_id);
-            await reporter.releaseAndCloseSubtask(subLease, 'released').catch(() => {});
-            subLease = null;
-          }
+          await cleanupSubtaskLease(subtask.subtask_id, subLease, 'released');
+          subLease = null;
           st.status = 'failed';
           saveRunJournal(repoRoot, journal);
           return { ok: false, kind: 'fatal', subtaskId: subtask.subtask_id, reason: scopeCheck.reason, state: 'waiting_input' };
@@ -274,11 +344,8 @@ export async function executeParallelWaves(params: {
 
         // Respect allow_checkpoint_commits (F6/R06)!
         if (!config.workspace.allow_checkpoint_commits && scopeCheck.inspection.dirty) {
-          if (subLease && reporter) {
-            activeSubtaskLeases.delete(subtask.subtask_id);
-            await reporter.releaseAndCloseSubtask(subLease, 'released').catch(() => {});
-            subLease = null;
-          }
+          await cleanupSubtaskLease(subtask.subtask_id, subLease, 'released');
+          subLease = null;
           st.status = 'verifying';
           saveRunJournal(repoRoot, journal);
           return {
@@ -293,7 +360,7 @@ export async function executeParallelWaves(params: {
         const commitRes = await createCheckpointCommit({
           worktreePath: subWt.worktree_path,
           baseSha: cumulativeSha,
-          allowedWritePaths: subtask.allowed_write_paths,
+          allowedWritePaths: st.allowed_write_paths,
           denyWritePaths: config.workspace.deny_write_paths,
           message: `feat(orch): ${subtask.subtask_id} - ${subtask.title}`,
         });
@@ -312,14 +379,17 @@ export async function executeParallelWaves(params: {
           st.change_version = changeVersion;
           subLease = null;
         }
+        await syncSubtaskBinding(st, 'verifying', commitRes.sha, null);
         saveRunJournal(repoRoot, journal);
 
         return { ok: true, subtaskId: subtask.subtask_id, branchName: subWt.branch_name, sha: commitRes.sha, summary: parsedImpl.summary };
       } catch (err) {
-        if (subLease && reporter) {
-          activeSubtaskLeases.delete(subtask.subtask_id);
-          await reporter.releaseAndCloseSubtask(subLease, 'released').catch(() => {});
-          subLease = null;
+        await cleanupSubtaskLease(subtask.subtask_id, subLease, 'released');
+        subLease = null;
+        if (hasLiveControl()) {
+          st.status = 'pending';
+          saveRunJournal(repoRoot, journal);
+          return { ok: false, kind: 'interrupted', subtaskId: subtask.subtask_id, reason: 'Interrupted by user control' };
         }
         st.status = 'failed';
         saveRunJournal(repoRoot, journal);
@@ -333,7 +403,7 @@ export async function executeParallelWaves(params: {
     })();
 
     // Bounded worker-pool scheduling loop with graceful capacity waiting & full settle on abort/failure
-    while ((queue.length > 0 || inFlight.size > 0) && !abortingWaveReason && !controlStopped && !replanRequested) {
+    while ((queue.length > 0 || inFlight.size > 0) && !abortingWaveReason && !interruptedBySignal && !controlStopped && !replanRequested) {
       const ctrl = await checkControl();
       if (ctrl === 'stop') {
         controlStopped = true;
@@ -391,30 +461,43 @@ export async function executeParallelWaves(params: {
           }
           await new Promise(r => setTimeout(r, 200));
         }
+      } else if (outcome.kind === 'interrupted') {
+        interruptedBySignal = true;
+        break;
       } else {
         abortingWaveReason = { reason: outcome.reason, state: outcome.state };
         break;
       }
     }
 
-    // R08 #8 & #9: If aborting/cancelling/failing with remaining active workers, interrupt them and ALWAYS wait for all to settle!
+    // R08 #8 & #9 + R13/R16: If aborting/cancelling/pausing/failing with remaining active workers,
+    // interrupt them and ALWAYS wait for all to settle BEFORE consuming control commands or returning!
     if (inFlight.size > 0) {
       const confirmed = await interruptAllActive();
       await Promise.allSettled([...inFlight.values()]);
-      if (!confirmed) {
+      if (!confirmed || isStopUnconfirmed()) {
         return { kind: 'pause', reason: 'Unable to confirm parallel worker process stopped', state: 'recovery_required' };
       }
     }
 
+    // R13 + R16: ALWAYS drain pending user control commands after workers settle so pause/cancel/correct
+    // are consumed cleanly on the FIRST try instead of being left in `accepted` behind `waiting_input`!
     if (controlStopped) return { kind: 'control_stop' };
     if (replanRequested) return { kind: 'replan' };
+    const settleCtrl = await checkControl();
+    if (settleCtrl === 'stop') return { kind: 'control_stop' };
+    if (settleCtrl === 'replan') return { kind: 'replan' };
+
+    if (interruptedBySignal) {
+      return {
+        kind: 'pause',
+        reason: 'Parallel subtask execution interrupted',
+        state: isStopUnconfirmed() ? 'recovery_required' : 'waiting_input',
+      };
+    }
     if (abortingWaveReason) {
       return { kind: 'pause', reason: abortingWaveReason.reason, state: abortingWaveReason.state };
     }
-
-    const postWave = await checkControl();
-    if (postWave === 'stop') return { kind: 'control_stop' };
-    if (postWave === 'replan') return { kind: 'replan' };
 
     // Integrate completed wave branches cumulatively so subsequent waves read real upstream commits!
     const integrated = await integrateParallelBranches({
@@ -431,7 +514,7 @@ export async function executeParallelWaves(params: {
       return { kind: 'pause', reason: integrated.reason, state: 'waiting_input' };
     }
 
-    // R06: Verify integrated worktree stays within overall allowed scope!
+    // R06 + R10: Verify integrated worktree stays within overall allowed scope!
     const intScope = await verifyCandidateWorktreeScope({
       worktreePath: integrated.worktree.worktree_path,
       baseSha: journal.base_sha,
@@ -452,7 +535,13 @@ export async function executeParallelWaves(params: {
       const st = byId.get(c.subtaskId);
       if (st) {
         st.status = 'integrated';
+      }
+    }
+    // Keep ALL integrated subtasks (including earlier waves) bound to the latest cumulative integrated SHA!
+    for (const st of journal.parallel_subtasks) {
+      if (st.status === 'integrated') {
         st.integrated_sha = cumulativeSha;
+        await syncSubtaskBinding(st, 'integrated', st.subtask_sha, cumulativeSha);
       }
     }
     saveRunJournal(repoRoot, journal);
