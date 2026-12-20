@@ -17,9 +17,9 @@
 1. 读懂 `CollaborationService.execute` 的认证上下文、repo advisory lock、脱敏、事务、幂等表与 runtime guard。读 `Management` 的任务、版本和租约规则。新入口必须复用这些机制，不能另外做不受保护的数据库写入。
 2. 给 Goal 增加可空的对话来源与稳定身份字段或独立关联表。记录 member、project、conversation_key、intent_key 和 `source: agent_report`；本人身份来自凭据。现有 Goal 不反填成对话来源。
 3. 新迁移使用唯一约束防止同一意图换 request_id 重复登记。唯一范围包含 repo、project、member、conversation_key、intent_key。相同请求重试返回原结果；相同意图换 request_id 但内容一致返回原 Goal/Change；内容改变返回 `INTENT_CONFLICT`，不得默默创建第二份。
-4. 实现 `00-common.md` 定义的 `preflight_begin_work`。原子创建本人 Goal（ready）、managed Change（probable、未认领）、本人 Session/参与关系。初始任务的验收与条件映射覆盖登记的验收条目。指定 session_id 时检查所有者、仓库和项目；受控 runtime 时执行原 guard，不能绕过 epoch。
+4. 实现 `00-common.md` 定义的 `switchboard_begin_work`。原子创建本人 Goal（ready）、managed Change（probable、未认领）、本人 Session/参与关系。初始任务的验收与条件映射覆盖登记的验收条目。指定 session_id 时检查所有者、仓库和项目；受控 runtime 时执行原 guard，不能绕过 epoch。
 5. 返回固定字段 `goal/change/session_id/claim/related_work/knowledge/next_action`，claim 为 null。同伴候选限本项目；知识不能只查新 Goal，因为它尚无历史。新入口能看到已完成工作的可复用证据；不要为兼容旧行为把既有查询全盘改掉。
-6. 实现 `preflight_update_intent`。仅允许本人对话来源 Goal 的标题、目标、验收和 ready/paused/cancelled；不允许改他人目标或旧人工目标，不支持优先级、日期、里程碑或项目边界。维护 version/definition_version，验收变化使旧验证失效，暂停/取消沿用可靠控制事件与认领门槛。
+6. 实现 `switchboard_update_intent`。仅允许本人对话来源 Goal 的标题、目标、验收和 ready/paused/cancelled；不允许改他人目标或旧人工目标，不支持优先级、日期、里程碑或项目边界。维护 version/definition_version，验收变化使旧验证失效，暂停/取消沿用可靠控制事件与认领门槛。
 7. MCP 注册两个真实工具，并修改服务器工作约定：本次用户请求是主线，先登记与读同伴/知识，再认领必要工作。不要继续让普通入口去扫全项目高优先级任务；旧自动推进适配器暂时不改。
 8. 只新增对话入口，不改变旧 register_goal 的默认规则和已有角色权限。将最终契约、完整输入/输出样例、错误码、身份规则和验证结果写入你的交付文档，供其他 Agent 读取。
 

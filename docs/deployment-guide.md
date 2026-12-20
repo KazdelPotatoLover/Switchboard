@@ -1,14 +1,14 @@
-# Preflight 生产部署与运维指南
+# Switchboard 生产部署与运维指南
 
-> 适用模式：`PREFLIGHT_AUTH_MODE=accounts`（单服务器自托管多用户部署）。
+> 适用模式：`SWITCHBOARD_AUTH_MODE=accounts`（单服务器自托管多用户部署）。
 > 本地单团队开发请参考 [README](../README.md) 的本地开发章节，本指南不修改你的本机开发配置。
 
 ## 1. 部署架构
 
 生产环境使用 Docker Compose 在单台 Linux 服务器上运行：
 
-- **Reverse Proxy（Caddy 或 Nginx）**：监听公网 `80/443`，负责 TLS 终止，向内转发至仅绑定回环地址的 Preflight 应用（默认 `127.0.0.1:3000`）。
-- **Preflight App (`app`)**：Node.js 24 LTS 非 root 容器，以 `PREFLIGHT_AUTH_MODE=accounts` 启动，负责网页工作台、REST API、Streamable HTTP MCP (`/mcp`) 和后台维护循环。
+- **Reverse Proxy（Caddy 或 Nginx）**：监听公网 `80/443`，负责 TLS 终止，向内转发至仅绑定回环地址的 Switchboard 应用（默认 `127.0.0.1:3000`）。
+- **Switchboard App (`app`)**：Node.js 24 LTS 非 root 容器，以 `SWITCHBOARD_AUTH_MODE=accounts` 启动，负责网页工作台、REST API、Streamable HTTP MCP (`/mcp`) 和后台维护循环。
 - **PostgreSQL 16 (`db`)**：仅在 Docker 内部网络可见，不暴露公网或宿主机端口，数据保存在持久化卷 `pgdata`。
 - **一次性运维容器（`migrate` / `admin`）**：使用 Compose `tools` profile 按需运行，负责数据库迁移、签发注册/重置票据、禁用用户和紧急移交所有权。
 
@@ -18,7 +18,7 @@
 
 - Linux 服务器（推荐 2 vCPU / 2–4 GiB RAM 起步，可支撑 10+ 账号、20+ 项目小团队试用）
 - Docker Engine 24+ 与 Docker Compose v2
-- 指向本机公网 IP 的域名（例如 `preflight.example.com`）与放行 `80/443` 的防火墙
+- 指向本机公网 IP 的域名（例如 `switchboard.example.com`）与放行 `80/443` 的防火墙
 - 可在宿主机运行 Caddy / Nginx 作为 HTTPS 反向代理（或将该服务接入你已有的 TLS 代理）
 
 ## 3. 准备环境变量
@@ -35,15 +35,15 @@ chmod 600 .env.prod
 | 变量 | 说明 | 示例 |
 | --- | --- | --- |
 | `POSTGRES_PASSWORD` | 强随机数据库密码（建议 `openssl rand -hex 24`） | `<random-48-hex>` |
-| `PREFLIGHT_AUTH_MODE` | 生产必须固定为 `accounts` | `accounts` |
-| `PREFLIGHT_PUBLIC_ORIGIN` | 公开 HTTPS Origin（含协议，无尾部斜杠） | `https://preflight.example.com` |
-| `PREFLIGHT_ALLOWED_HOSTS` | 允许访问的 Hostname 列表（不含协议和端口） | `preflight.example.com` |
-| `PREFLIGHT_TRUST_PROXY` | 反向代理部署必须为 `true` | `true` |
-| `PREFLIGHT_SECURE_COOKIES` | HTTPS 部署必须为 `true` | `true` |
-| `PREFLIGHT_BIND_IP` / `PREFLIGHT_PORT` | 宿主机监听地址，保持仅回环 | `127.0.0.1` / `3000` |
-| `PREFLIGHT_LOG_LEVEL` | 日志级别 | `info` |
+| `SWITCHBOARD_AUTH_MODE` | 生产必须固定为 `accounts` | `accounts` |
+| `SWITCHBOARD_PUBLIC_ORIGIN` | 公开 HTTPS Origin（含协议，无尾部斜杠） | `https://switchboard.example.com` |
+| `SWITCHBOARD_ALLOWED_HOSTS` | 允许访问的 Hostname 列表（不含协议和端口） | `switchboard.example.com` |
+| `SWITCHBOARD_TRUST_PROXY` | 反向代理部署必须为 `true` | `true` |
+| `SWITCHBOARD_SECURE_COOKIES` | HTTPS 部署必须为 `true` | `true` |
+| `SWITCHBOARD_BIND_IP` / `SWITCHBOARD_PORT` | 宿主机监听地址，保持仅回环 | `127.0.0.1` / `3000` |
+| `SWITCHBOARD_LOG_LEVEL` | 日志级别 | `info` |
 
-> **安全边界**：`accounts` 模式下不要挂载或配置 `PREFLIGHT_AUTH_FILE`；服务端会显式拒绝在账号模式下回退到文件令牌，也不会在缺失必要配置时静默降级。
+> **安全边界**：`accounts` 模式下不要挂载或配置 `SWITCHBOARD_AUTH_FILE`；服务端会显式拒绝在账号模式下回退到文件令牌，也不会在缺失必要配置时静默降级。
 
 ## 4. 构建、迁移并启动服务
 
@@ -54,7 +54,7 @@ docker compose -f docker-compose.prod.yml --env-file .env.prod up -d --wait db
 # 2. 构建镜像并执行数据库迁移（按 001..010 顺序幂等执行）
 docker compose -f docker-compose.prod.yml --env-file .env.prod --profile tools run --rm --build migrate
 
-# 3. 启动 Preflight 应用服务
+# 3. 启动 Switchboard 应用服务
 docker compose -f docker-compose.prod.yml --env-file .env.prod up -d --wait app
 ```
 
@@ -72,7 +72,7 @@ curl -fsS http://127.0.0.1:3000/ready
 
 ### 方案 A：Caddy（推荐，自动签发 Let's Encrypt 证书）
 
-参考 [deploy/Caddyfile](../deploy/Caddyfile)，将 `preflight.example.com` 替换为你的域名后加载到 Caddy。示例已配置：
+参考 [deploy/Caddyfile](../deploy/Caddyfile)，将 `switchboard.example.com` 替换为你的域名后加载到 Caddy。示例已配置：
 
 - 强制 HTTPS 并透传 `Host`、`X-Forwarded-Proto`、`X-Forwarded-Host`、`X-Forwarded-For`
 - 安全响应头（`Strict-Transport-Security`、`X-Content-Type-Options`、`Referrer-Policy`）
@@ -91,11 +91,11 @@ curl -fsS http://127.0.0.1:3000/ready
 代理上线后验证公开地址：
 
 ```bash
-curl -fsS https://preflight.example.com/ready
-curl -fsS https://preflight.example.com/auth/mode
+curl -fsS https://switchboard.example.com/ready
+curl -fsS https://switchboard.example.com/auth/mode
 ```
 
-> 请勿通过放宽 `PREFLIGHT_ALLOWED_HOSTS` 或关闭 `PREFLIGHT_SECURE_COOKIES` 绕过代理配置问题。浏览器写操作会严格校验 `Host`、`Origin` 与 `X-CSRF-Token`；MCP 端点 `/mcp` 允许无 `Origin` 的 CLI/Agent 请求，但会校验 `Host` 和项目级 Agent Bearer Token。
+> 请勿通过放宽 `SWITCHBOARD_ALLOWED_HOSTS` 或关闭 `SWITCHBOARD_SECURE_COOKIES` 绕过代理配置问题。浏览器写操作会严格校验 `Host`、`Origin` 与 `X-CSRF-Token`；MCP 端点 `/mcp` 允许无 `Origin` 的 CLI/Agent 请求，但会校验 `Host` 和项目级 Agent Bearer Token。
 
 ## 6. 运维 CLI：签发注册票据与账号管理
 
@@ -129,7 +129,7 @@ docker compose -f docker-compose.prod.yml --env-file .env.prod --profile tools r
 使用 [deploy/backup.sh](../deploy/backup.sh)（输出包含 SHA-256 校验文件的压缩逻辑备份，权限自动设为 `0600`）：
 
 ```bash
-./deploy/backup.sh --env-file .env.prod --out-dir /var/backups/preflight
+./deploy/backup.sh --env-file .env.prod --out-dir /var/backups/switchboard
 ```
 
 建议通过宿主机 `cron` 或 `systemd timer` 每日定时备份，并将备份文件加密同步至异地存储。备份包含用户密码哈希、凭据哈希和协作记录，请按敏感数据权限妥善保管。
@@ -143,7 +143,7 @@ docker compose -f docker-compose.prod.yml --env-file .env.prod --profile tools r
 docker compose -f docker-compose.prod.yml --env-file .env.prod stop app
 
 # 2. 校验备份 SHA-256、恢复数据库，并自动撤销所有旧 web 会话、活跃 runtime、未释放 lease 与待消费重置票据
-./deploy/restore.sh --env-file .env.prod --file /var/backups/preflight/preflight-YYYYMMDDTHHMMSSZ.sql.gz
+./deploy/restore.sh --env-file .env.prod --file /var/backups/switchboard/switchboard-YYYYMMDDTHHMMSSZ.sql.gz
 
 # 3. 确保迁移与当前代码版本一致，重新启动应用
 docker compose -f docker-compose.prod.yml --env-file .env.prod --profile tools run --rm migrate
@@ -153,6 +153,9 @@ docker compose -f docker-compose.prod.yml --env-file .env.prod up -d --wait app
 > 恢复脚本默认执行**恢复后安全失效**：强制所有浏览器重新登录、清空恢复前的陈旧运行时和租约锁，避免旧客户端重放陈旧状态。如怀疑备份时间点后存在凭据泄露，请同步通知项目所有者在网页轮换/撤销 Agent 凭据。
 
 ## 8. 升级与回滚流程
+
+> [!IMPORTANT]
+> 从改名前的 Preflight 版本升级时，Docker 卷名和环境变量前缀都已变化，必须先按 [从 Preflight 升级到 Switchboard](migration-from-preflight.md) 迁移数据卷，再执行下面的常规升级。
 
 ### 常规升级
 
@@ -172,7 +175,7 @@ PostgreSQL 迁移文件按版本单调递增，不提供自动向下迁移：
 
 ## 9. 从旧版单仓库数据迁移（可选）
 
-如果此前运行过单团队文件令牌版 Preflight（001–008 schema），可以使用显式映射工具将选定项目迁移到全新的 `accounts` 实例，**禁止直接对线上旧库就地切换后静默混合数据**：
+如果此前运行过单团队文件令牌版 Switchboard（001–008 schema），可以使用显式映射工具将选定项目迁移到全新的 `accounts` 实例，**禁止直接对线上旧库就地切换后静默混合数据**：
 
 1. 在目标 `accounts` 实例启动并完成迁移后，先通过 `admin invite create` 为原团队成员注册好账号。
 2. 编写 JSON 映射文件（如 `legacy-map.json`），明确每个要迁入的 `project_id` 归属的 `owner_username`、协作 `member_usernames`，以及项目内旧成员名到新用户名的映射：
@@ -212,8 +215,8 @@ npm run import:legacy -- \
 ## 10. 上线前安全检查清单
 
 - [ ] `.env.prod` 权限为 `0600` 且未提交到 Git
-- [ ] `PREFLIGHT_AUTH_MODE=accounts`、`PREFLIGHT_TRUST_PROXY=true`、`PREFLIGHT_SECURE_COOKIES=true`
-- [ ] `PREFLIGHT_ALLOWED_HOSTS` 仅包含正式域名，不含 `*` 或多余内网别名
+- [ ] `SWITCHBOARD_AUTH_MODE=accounts`、`SWITCHBOARD_TRUST_PROXY=true`、`SWITCHBOARD_SECURE_COOKIES=true`
+- [ ] `SWITCHBOARD_ALLOWED_HOSTS` 仅包含正式域名，不含 `*` 或多余内网别名
 - [ ] PostgreSQL 未映射宿主机公网端口，密码为高熵随机值
 - [ ] HTTPS 证书有效，HTTP 自动跳转到 HTTPS
 - [ ] 已演练一次备份与恢复流程（`deploy/backup.sh` + `deploy/restore.sh`）

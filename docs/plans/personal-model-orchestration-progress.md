@@ -1,4 +1,4 @@
-# Preflight 单人多模型协同开发进度记录
+# Switchboard 单人多模型协同开发进度记录
 
 基线提交：`f99eb74`
 实施计划：[personal-model-orchestration.md](personal-model-orchestration.md)
@@ -64,15 +64,15 @@
 ## 关键技术决策与现状调整
 
 1. **ACP 模型选择采用稳定规范 `session/set_config_option`**：按当前 ACP 规范，`session/new` 返回 `configOptions`（`category: "model"` / `"thought_level"`），通过 `session/set_config_option` 切换并严格比对返回值，避免依赖已弃用的 `session/set_model`。
-2. **受控执行器运行时围栏统一透传**：`McpOrchestrationReporter` 开启受控会话后在所有 `preflight_report_run`、`preflight_record_feedback_use`、`preflight_publish_findings` 调用中自动携带 `runtime_id` 与 `runtime_epoch`，确保与既有 `CollaborationService` 运行时围栏机制完全一致。
-3. **未提交修改检测排除 `.preflight/` 私有运行目录**：`inspectRepoBaseline` 忽略 Preflight 自身的 `.preflight/` 目录，防止尚未提交 `.gitignore` 时被自身锁文件误报脏工作区，同时严格拦截任何真实用户未提交业务文件。
+2. **受控执行器运行时围栏统一透传**：`McpOrchestrationReporter` 开启受控会话后在所有 `switchboard_report_run`、`switchboard_record_feedback_use`、`switchboard_publish_findings` 调用中自动携带 `runtime_id` 与 `runtime_epoch`，确保与既有 `CollaborationService` 运行时围栏机制完全一致。
+3. **未提交修改检测排除 `.switchboard/` 私有运行目录**：`inspectRepoBaseline` 忽略 Switchboard 自身的 `.switchboard/` 目录，防止尚未提交 `.gitignore` 时被自身锁文件误报脏工作区，同时严格拦截任何真实用户未提交业务文件。
 4. **共享项目运行报告隐私隔离**：REST 详情接口 `GET /api/v1/projects/:id/runs/:runId` 对非发起人返回 403，网页前端展示明确隐私提示；列表接口仅展示脱敏进度摘要，不泄露本地路径与个人配置。
 
 ## 尚未真实验证 / 需用户介入事项
 
 1. **在同操作系统环境补齐 `agy` CLI**：在 WSL2 内安装 Linux 版 `agy` 并完成官方登录（或在 Windows 侧运行执行器），随后执行 `npm run orch -- doctor --online` 验证 Neon / Hydrogen / Helium 实际公布模型名。
 2. **授权后执行首轮真实模型串行试跑**：使用隔离测试仓库，按计划第 6 节“第一轮真实试用”执行一次消耗真实额度的 Neon → GPT → Hydrogen/Helium → 本地测试 → GPT 盲审全流程，并记录真实模型命中率与耗时。
-3. **公司 GPT API 接入前提**：待确认公司授权项目 UUID、网关地址、模型白名单与合规数据范围后，再在 `.preflight/orchestration.json` 中显式启用 `company_gpt`。
+3. **公司 GPT API 接入前提**：待确认公司授权项目 UUID、网关地址、模型白名单与合规数据范围后，再在 `.switchboard/orchestration.json` 中显式启用 `company_gpt`。
 4. **Git 推送确认**：全部变更仅按原子提交保存在本地 `main`，待用户审阅确认后再推送到远端 GitHub。
 
 ---
@@ -81,7 +81,7 @@
 
 > 说明：以下修订保留上方原始记录不变，按真实入口独立审计结果实事求是补充基线 `4a5c5a0` 暴露的覆盖盲区以及 F1–F8 修复后的最新结论。详见 [多模型协同故障修复进度报告](orchestration-repair-progress.md)。
 
-- **原 T02 修订**：基线 `4a5c5a0` 的 `scripts/orchestration-db-integration.ts` 直接向 `OrchestrationEngine` 注入完整 `requirement`，绕过了 `CLI exec` 与桥接入口，导致 `R01`（占位需求 `"Loaded from Preflight server"` 与单条证据误标 2 条验收完成）未被捕获。经 **F1 + F2** 修复后，已通过真实 CLI + 真实 PG/MCP + 模拟模型回归测试（`scripts/orchestration-repair-e2e.ts`）验证：各阶段均收到权威需求与逐项验收，证据不足时阻断完成，补齐后方允许原子交付。
+- **原 T02 修订**：基线 `4a5c5a0` 的 `scripts/orchestration-db-integration.ts` 直接向 `OrchestrationEngine` 注入完整 `requirement`，绕过了 `CLI exec` 与桥接入口，导致 `R01`（占位需求 `"Loaded from Switchboard server"` 与单条证据误标 2 条验收完成）未被捕获。经 **F1 + F2** 修复后，已通过真实 CLI + 真实 PG/MCP + 模拟模型回归测试（`scripts/orchestration-repair-e2e.ts`）验证：各阶段均收到权威需求与逐项验收，证据不足时阻断完成，补齐后方允许原子交付。
 - **原 T05 修订**：基线未覆盖 `allow_checkpoint_commits: false` 场景下的指纹一致性与真实服务端需求版本同步。经 **F4 + F6** 修复后，已补充无自动提交补丁交付（`worktree_fingerprint` 绑定、0 重复测试循环）与服务端同步纠正测试。
 - **原 T07 修订**：基线未在真实 CLI 进程中模拟长时间模型运行跨越 120s/600s TTL（`R02`）及运行中控制指令覆盖（`R03`），且 `resume` 未真正拉起恢复进程。经 **F3 + F4 + F5** 修复后，已补齐持续心跳与服务端相对时钟主动续租（+700s 验证）、`finalizing` 先落盘后对账、独立 `<runId>.controls.json` 队列与 50ms 实时中断、以及真实后台 `resume` 递增 `run_epoch` 封堵旧进程（`RUN_STALE_EPOCH`）。
 - **原 T09 修订**：基线 `src/app.ts` 存在直接查库权限校验且并行依赖波次未验证真实前置提交读取。经 **F7 + F8** 修复后，运行读取与统计归属校验统一收回领域层，新增迁移 `012_orchestration_step_epoch.sql`（空库与 011→012 增量升级均通过），并补齐 Wave 2 读取 Wave 1 集成文件验证；全量 28 步 `npm run verify`（已纳入 `npm run test:orchestration-repair`）退出码 `0`。

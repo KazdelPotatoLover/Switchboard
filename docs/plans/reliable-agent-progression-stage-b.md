@@ -6,7 +6,7 @@
 
 ## 1. 交付目标与范围
 
-Preflight 继续用于替代传统 devboard。阶段 B 要让项目计划驱动 Agent 持续工作：人登记方向、优先级、边界与验收，Agent 自己拆任务、选择和认领、维护进展；依赖完成、计划变化或责任者失联时，工作可以继续推进，管理者无需逐步分派、提醒或维护另一块板。
+Switchboard 继续用于替代传统 devboard。阶段 B 要让项目计划驱动 Agent 持续工作：人登记方向、优先级、边界与验收，Agent 自己拆任务、选择和认领、维护进展；依赖完成、计划变化或责任者失联时，工作可以继续推进，管理者无需逐步分派、提醒或维护另一块板。
 
 第一版限定一个仓库、一个项目、两个独立 Agent、两个不同优先级目标、一个里程碑和至少一条跨目标依赖。两个 Agent 使用相同客户端实现、不同成员凭据和独立工作目录，没有固定前端/后端角色。服务器仍是共享 MCP 服务，客户端适配器负责启动/恢复所属 Agent、心跳与停止；不增加一个向其他 Agent 分派任务的主 Agent。
 
@@ -63,9 +63,9 @@ B0 先做小探针，不先开发通用模型编排。不用当前对话中的�
 
 | 入口 | 主要输入与输出 |
 | --- | --- |
-| `preflight_manage_session` | `operation=open/recover/heartbeat/close`；open 指定 project 和客户端能力，返回 Session、运行实例标识/epoch；recover 通过版本与过期条件原子接手；heartbeat/close 校验当前实例；写入带 request_id |
-| `preflight_get_updates` | session_id、当前运行实例、limit、可选分页 cursor；返回未确认 delivery、事件引用和处理优先级；读取不确认处理成功 |
-| `preflight_ack_updates` | session_id、当前实例、delivery IDs、request_id；记录处理结果和所依据实体版本；同身份重复确认返回原结果 |
+| `switchboard_manage_session` | `operation=open/recover/heartbeat/close`；open 指定 project 和客户端能力，返回 Session、运行实例标识/epoch；recover 通过版本与过期条件原子接手；heartbeat/close 校验当前实例；写入带 request_id |
+| `switchboard_get_updates` | session_id、当前运行实例、limit、可选分页 cursor；返回未确认 delivery、事件引用和处理优先级；读取不确认处理成功 |
+| `switchboard_ack_updates` | session_id、当前实例、delivery IDs、request_id；记录处理结果和所依据实体版本；同身份重复确认返回原结果 |
 | 现有 Claim/Progress/Review | 对接入适配器的 Session 校验当前运行实例；保留已有 lease/epoch、expected_version 和参与者约束 |
 | Project/Context/Atlas | 增加运行状态、相关未处理更新、协商期限、停止确认和计划风险投影；限制数量，展示来源/时间与截断 |
 
@@ -118,7 +118,7 @@ manage_session 各 operation 使用明确的字段组合，open 不接受他人�
 - 本地去重只是辅助。外部操作结果无法确认时标为结果未知，重新读取并处理；不得承诺严格一次执行。阶段 B 不新增自动 Git 集成功能。
 - 同一 Session 最多一个执行 turn；第二适配器仅在原实例过期或明确退出后恢复，增加 runtime epoch。版本/运行实例 fencing 与任务 lease fencing 同时校验。
 
-运行实例 fencing 限制 Preflight 共享状态写入，不是本地文件锁。旧进程是否停止须由客户端能力与进程观察确认；原进程状态未知时不能在同一工作目录重复启动。无法安全续接则保留未知状态，使用隔离目录进行明确的接管流程，旧成果仅作为候选记录，不冒充已被清除或已完成。
+运行实例 fencing 限制 Switchboard 共享状态写入，不是本地文件锁。旧进程是否停止须由客户端能力与进程观察确认；原进程状态未知时不能在同一工作目录重复启动。无法安全续接则保留未知状态，使用隔离目录进行明确的接管流程，旧成果仅作为候选记录，不冒充已被清除或已完成。
 
 ### 5.3 暂停和预算
 

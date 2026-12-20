@@ -1,16 +1,16 @@
-# Preflight 用户与协作使用指南
+# Switchboard 用户与协作使用指南
 
 > 适用模式：多用户自托管服务（`accounts` 模式）。
 > 运维部署与邀请票据签发见[部署指南](deployment-guide.md)。
 
-Preflight 保持**对话驱动协作**的定位：你在自己常用的编程 Agent（如 Codex 等支持 MCP 的客户端）里直接提出开发需求，Agent 自动登记工作、查重、协调分工并同步进展与用户反馈；网页主要用于账号管理、项目管理、成员协作、签发 Agent 凭据以及观察协作画板。
+Switchboard 保持**对话驱动协作**的定位：你在自己常用的编程 Agent（如 Codex 等支持 MCP 的客户端）里直接提出开发需求，Agent 自动登记工作、查重、协调分工并同步进展与用户反馈；网页主要用于账号管理、项目管理、成员协作、签发 Agent 凭据以及观察协作画板。
 
 ## 1. 注册、登录与账号安全
 
 ### 首次注册（邀请制）
 
 1. 向服务器管理员获取一次性**邀请票据**（Invite Ticket）。
-2. 在浏览器打开团队的 Preflight 地址，切换到**注册**标签页。
+2. 在浏览器打开团队的 Switchboard 地址，切换到**注册**标签页。
 3. 填写：
    - **邀请票据**：管理员提供的一次性票据（注册成功后立即失效）
    - **用户名**：3–32 位小写字母、数字、下划线或连字符（创建后作为邀请他人加入项目时的唯一标识）
@@ -64,30 +64,30 @@ Preflight 保持**对话驱动协作**的定位：你在自己常用的编程 Ag
 
 ## 5. 在开发机接入编程客户端
 
-在开发机上克隆并安装本仓库依赖（或使用团队分发的 Preflight 客户端目录），在 Preflight 根目录执行以下 Bash 命令（`TARGET` 为你的实际业务仓库路径，请先将 `.preflight/` 加入业务仓库的 `.gitignore`）：
+在开发机上克隆并安装本仓库依赖（或使用团队分发的 Switchboard 客户端目录），在 Switchboard 根目录执行以下 Bash 命令（`TARGET` 为你的实际业务仓库路径，请先将 `.switchboard/` 加入业务仓库的 `.gitignore`）：
 
 ```bash
 TARGET=/absolute/path/to/your-repo
-read -rsp 'Agent token: ' PREFLIGHT_AGENT_TOKEN && echo
-export PREFLIGHT_AGENT_TOKEN
+read -rsp 'Agent token: ' SWITCHBOARD_AGENT_TOKEN && echo
+export SWITCHBOARD_AGENT_TOKEN
 
-npm run client:setup -- --cwd "$TARGET" --server https://preflight.example.com/mcp
+npm run client:setup -- --cwd "$TARGET" --server https://switchboard.example.com/mcp
 npm run client:setup -- check --cwd "$TARGET"
 ```
 
 向导会自动完成以下校验与写入：
 
-- 向服务器校验凭据有效性与对应项目，并将 `instance_id`、`user_id`、`membership_id`、`credential_id`、`project_id` 和 `repo_binding_version` 写入本地私有文件 `$TARGET/.preflight/connection.json`（权限 `0600`）。
+- 向服务器校验凭据有效性与对应项目，并将 `instance_id`、`user_id`、`membership_id`、`credential_id`、`project_id` 和 `repo_binding_version` 写入本地私有文件 `$TARGET/.switchboard/connection.json`（权限 `0600`）。
 - 校验本地 Git 远端与项目绑定的仓库是否匹配（自动规范化 SSH/HTTPS URL）。
 - 在 `$TARGET/AGENTS.md` 中写入通用的协作规则受管块（**不写入任何个人用户名或私有项目 UUID**，可安全提交到团队仓库，不同成员共用同一份规则）。
 
 随后按向导提示，在你的编程客户端中注册 HTTP MCP 或本地 stdio 桥接：
 
-- **HTTP MCP 直连**：适合标准对话协作，确保客户端进程能读取 `PREFLIGHT_AGENT_TOKEN`。
-- **本地 stdio 桥接（`npm run client:bridge`）**：支持断网摘要补传、在工具响应中附带未读更新以及自动维护心跳/租约；需要 Linux 或 WSL 环境（依赖 `flock`）。可通过 `--model <model-name>` 或 `PREFLIGHT_MODEL_NAME` 指定默认上报的模型名。
+- **HTTP MCP 直连**：适合标准对话协作，确保客户端进程能读取 `SWITCHBOARD_AGENT_TOKEN`。
+- **本地 stdio 桥接（`npm run client:bridge`）**：支持断网摘要补传、在工具响应中附带未读更新以及自动维护心跳/租约；需要 Linux 或 WSL 环境（依赖 `flock`）。可通过 `--model <model-name>` 或 `SWITCHBOARD_MODEL_NAME` 指定默认上报的模型名。
 
 ### 账号切换、凭据轮换与断网安全保护
 
 - **切换项目或切换账号时**：在网页退出或切换项目会立即清空前端缓存并中止进行中的请求；在开发机切换凭据或成员时，请重新运行 `npm run client:setup -- --cwd "$TARGET" --server ... --force`。
 - **本地桥接防跨账号重放**：本地桥接日志强绑定 `server + instance_id + user_id + membership_id + credential_id + project_id + repo_binding_version`。一旦检测到账号、项目、凭据或仓库绑定发生变化，桥接会**拒绝自动重放**旧的未同步操作，并明确提示待处理的条目数量，避免将上一个账号或旧项目的操作误投递到新项目。
-- **撤销本地接入**：运行 `npm run client:setup -- revoke --cwd "$TARGET"` 清理本地 `.preflight/connection.json` 和受管规则块；服务端凭据请在网页的凭据列表中单独撤销。
+- **撤销本地接入**：运行 `npm run client:setup -- revoke --cwd "$TARGET"` 清理本地 `.switchboard/connection.json` 和受管规则块；服务端凭据请在网页的凭据列表中单独撤销。

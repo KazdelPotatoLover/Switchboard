@@ -1,4 +1,4 @@
-# Preflight 开发说明
+# Switchboard 开发说明
 
 > 当前实现：多用户自托管协作服务（支持 `accounts` 持久化账号模式与 `local` 文件令牌模式），包含对话驱动协作、知识排序、可靠推进与 Docker Compose 生产部署。
 > 产品范围见[产品说明](product-spec.md)，生产部署见[部署指南](deployment-guide.md)，用户流程见[使用指南](user-guide.md)，安装命令见[README](../README.md)。
@@ -41,13 +41,13 @@ REST 和 MCP 调用同一个 `CollaborationService`，不能在 transport 层重
 
 所有私有接口需要 `Authorization: Bearer <token>`，人类登录也可换取 HttpOnly、SameSite=Strict 的会话 Cookie。认证从服务端凭据派生 `{ member, role, repo }`，请求体不接受任意仓库身份。
 
-`.preflight/auth.json` 的一条记录：
+`.switchboard/auth.json` 的一条记录：
 
 ```json
 {
   "member": "alice",
   "role": "agent",
-  "repo": "KazdelPotatoLover/preflight",
+  "repo": "KazdelPotatoLover/switchboard",
   "token_hash": "<64-character-lowercase-sha256>",
   "expires_at": "2027-01-01T00:00:00.000Z"
 }
@@ -57,7 +57,7 @@ REST 和 MCP 调用同一个 `CollaborationService`，不能在 transport 层重
 
 `human` 管理项目和规划授权，维护目标/里程碑；项目授权的 Agent 也可维护规划，执行 Agent 可自行提出/认领任务。普通协商由参与 Agent 答复，只有 `needs_input` 可使用 human 补充接口。human 令牌不能交给 Agent；使用项目的 `planning_agents` 为 Agent 授权。MCP 不暴露人类裁决工具。
 
-允许的 Host 来自 `PREFLIGHT_ALLOWED_HOSTS`。存在 Origin 时必须与请求 URL 同源；没有跨域开放访问。远程代理需正确保留公开 Host/协议，使服务器看到的 URL 与浏览器 Origin 一致；部署后必须验证登录和协商读取，不能通过放宽为任意 Origin 解决代理配置问题。
+允许的 Host 来自 `SWITCHBOARD_ALLOWED_HOSTS`。存在 Origin 时必须与请求 URL 同源；没有跨域开放访问。远程代理需正确保留公开 Host/协议，使服务器看到的 URL 与浏览器 Origin 一致；部署后必须验证登录和协商读取，不能通过放宽为任意 Origin 解决代理配置问题。
 
 ## 3. 传输与工具契约
 
@@ -67,14 +67,14 @@ REST 和 MCP 调用同一个 `CollaborationService`，不能在 transport 层重
 
 | 工具 | 必填业务输入 | 关键可选输入 |
 | --- | --- | --- |
-| `preflight_get_project` | 空对象 | `project_id` |
-| `preflight_register_goal` | `title`、`objective`、`acceptance[]` | `project_id`、`milestone_id`、`plan_state`、`priority`、`owner`、`due_date`、`kind` |
-| `preflight_start_work` | `goal_id`、`title`、`agent_type` | `mode`、`task_acceptance[]`、`goal_criteria_indices[]`、`depends_on_change_ids[]`，以及 `session_id`、`existing_change_id`、`likely_scope[]`、`branch`、`error_fingerprints[]` |
-| `preflight_get_context` | `goal_id` 或 `change_id` + `session_id` | 开工前也可读目标上下文 |
-| `preflight_report_progress` | `change_id`、`session_id`、`expected_version`、`status`、`summary` | 受管理任务还需 `lease_id,lease_epoch`；另有 `likely_scope[]`、`verification`、`feedback`、`pr_url` |
-| `preflight_publish_findings` | `change_id`、`session_id`、`findings[]` | 无 |
-| `preflight_propose_decision` | `change_id`、`session_id`、`question`、`context`、`category`、`urgency`、`options[]` | `recommendation`、`affected_change_ids[]`、`authority` |
-| `preflight_review_decision` | `change_id`、`session_id`、`decision_id`、`expected_version`、`stance`、`rationale`、`evidence` | `option_id`（接受时必填） |
+| `switchboard_get_project` | 空对象 | `project_id` |
+| `switchboard_register_goal` | `title`、`objective`、`acceptance[]` | `project_id`、`milestone_id`、`plan_state`、`priority`、`owner`、`due_date`、`kind` |
+| `switchboard_start_work` | `goal_id`、`title`、`agent_type` | `mode`、`task_acceptance[]`、`goal_criteria_indices[]`、`depends_on_change_ids[]`，以及 `session_id`、`existing_change_id`、`likely_scope[]`、`branch`、`error_fingerprints[]` |
+| `switchboard_get_context` | `goal_id` 或 `change_id` + `session_id` | 开工前也可读目标上下文 |
+| `switchboard_report_progress` | `change_id`、`session_id`、`expected_version`、`status`、`summary` | 受管理任务还需 `lease_id,lease_epoch`；另有 `likely_scope[]`、`verification`、`feedback`、`pr_url` |
+| `switchboard_publish_findings` | `change_id`、`session_id`、`findings[]` | 无 |
+| `switchboard_propose_decision` | `change_id`、`session_id`、`question`、`context`、`category`、`urgency`、`options[]` | `recommendation`、`affected_change_ids[]`、`authority` |
+| `switchboard_review_decision` | `change_id`、`session_id`、`decision_id`、`expected_version`、`stance`、`rationale`、`evidence` | `option_id`（接受时必填） |
 
 `likely_scope` 是仓库相对路径，不是已验证变更范围；拒绝绝对路径、`..`、`.env` 和 PEM 路径。`pr_url` 仅接受 HTTPS，服务器不抓取或验证 PR。Findings 类型为 `observation | hypothesis | root_cause | constraint | test_result | failed_attempt | patch_summary`，含 content、置信度与第 13 节的条件/证据/纠正字段。
 
@@ -85,7 +85,7 @@ MCP 成功响应同时带文本内容和 `structuredContent`：
 ```json
 {
   "data": { "...": "tool-specific result" },
-  "meta": { "source": "preflight", "repo": "KazdelPotatoLover/preflight" }
+  "meta": { "source": "switchboard", "repo": "KazdelPotatoLover/switchboard" }
 }
 ```
 
@@ -95,11 +95,11 @@ MCP 成功响应同时带文本内容和 `structuredContent`：
 
 以下示例保留默认项目中的旧调用方式，不需要租约。新项目必须使用受管理任务模式，见第 13 节；新客户端即使使用默认项目也应传 `mode`。
 
-1. `preflight_get_project {}`，查找已有 Goal。没有适当目标时，调用 `preflight_register_goal`，保存 `goal.id`。
-2. `preflight_start_work` 带该 Goal，保存 `session_id`、`change.id`、`change.version`。默认创建独立工作；只有确实要共同参与同一工作时才传 `existing_change_id`。
-3. 调用 `preflight_get_context`，检查相关工作、Findings、协商事项与已达成结果和 `recommended_action`。
+1. `switchboard_get_project {}`，查找已有 Goal。没有适当目标时，调用 `switchboard_register_goal`，保存 `goal.id`。
+2. `switchboard_start_work` 带该 Goal，保存 `session_id`、`change.id`、`change.version`。默认创建独立工作；只有确实要共同参与同一工作时才传 `existing_change_id`。
+3. 调用 `switchboard_get_context`，检查相关工作、Findings、协商事项与已达成结果和 `recommended_action`。
 4. 报告 `implementing`，发布有用 Findings；重要进展后更新状态并再次读取上下文。
-5. 共同取舍调用 `preflight_propose_decision`，每项受影响工作通过 `preflight_review_decision` 提交意见与目标/约束/验证证据。读取其他工作意见后进行下一轮或取得一致；结果进入共享上下文。三轮仍分歧则隔离争议范围，完成时提交隔离证据。只有真正目标信息/边界缺口才需要用户补充。普通 MCP 调用本身不唤醒模型；可选适配器通过可靠更新触发下一轮。
+5. 共同取舍调用 `switchboard_propose_decision`，每项受影响工作通过 `switchboard_review_decision` 提交意见与目标/约束/验证证据。读取其他工作意见后进行下一轮或取得一致；结果进入共享上下文。三轮仍分歧则隔离争议范围，完成时提交隔离证据。只有真正目标信息/边界缺口才需要用户补充。普通 MCP 调用本身不唤醒模型；可选适配器通过可靠更新触发下一轮。
 6. 报告 `verifying`，本地自行执行验证；用最新版本报告 `completed`，提交当前 SHA 和完整验收证据。
 
 目标示例，所有 UUID 示例需要由客户端实际生成：
@@ -113,7 +113,7 @@ MCP 成功响应同时带文本内容和 `structuredContent`：
 }
 ```
 
-`preflight_report_progress` 的完成输入示例：
+`switchboard_report_progress` 的完成输入示例：
 
 ```json
 {
@@ -181,7 +181,7 @@ MCP 成功响应同时带文本内容和 `structuredContent`：
 
 反馈可取 `same_work | related_but_distinct | not_related | intentional_parallel`。`not_related` 在该 Change 后续上下文中隐藏对应候选；其他反馈附带展示，不自动重写 Change 归属或身份。
 
-Context 在 repeatable-read 只读事务中读取：当前 Goal/Change、相关活跃工作、最近 30 条相关 Findings、明确关联的待定决策、最近 20 个已达成结果、能力标记与报告来源提醒。阶段 A 还提供任务的依赖/租约视图与最近 20 条目标历史知识，包含完成工作；完整历史检索用 `preflight_search_findings`。未实现 token 预算或语义编译。
+Context 在 repeatable-read 只读事务中读取：当前 Goal/Change、相关活跃工作、最近 30 条相关 Findings、明确关联的待定决策、最近 20 个已达成结果、能力标记与报告来源提醒。阶段 A 还提供任务的依赖/租约视图与最近 20 条目标历史知识，包含完成工作；完整历史检索用 `switchboard_search_findings`。未实现 token 预算或语义编译。
 
 完全相同的待定决策提案只有在 question、context、category、options、recommendation、authority 一致，且影响范围有交集时才复用。选项、背景或建议不同则独立保存。不会根据语义相似度自动共享阻塞。
 
@@ -216,13 +216,13 @@ REST 返回 `{ data, meta: { request_id } }`，领域失败返回 `{ error, meta
 | --- | --- |
 | `DATABASE_URL` | 必填，PostgreSQL 连接 |
 | `POSTGRES_PASSWORD` / `POSTGRES_PORT` | Compose 数据库密码和本机映射端口，默认 55432 |
-| `PREFLIGHT_HOST` / `PREFLIGHT_PORT` | 默认 `127.0.0.1:3000` |
-| `PREFLIGHT_AUTH_FILE` | 必填，初始化为 `.preflight/auth.json` |
-| `PREFLIGHT_ALLOWED_HOSTS` | 默认 `127.0.0.1,localhost`，仅 hostname，不含协议/端口 |
-| `PREFLIGHT_SECURE_COOKIES` | HTTPS 部署设置 `true` |
-| `PREFLIGHT_CHROMIUM_PATH` | 仅浏览器测试，可选现有 Chromium 路径 |
+| `SWITCHBOARD_HOST` / `SWITCHBOARD_PORT` | 默认 `127.0.0.1:3000` |
+| `SWITCHBOARD_AUTH_FILE` | 必填，初始化为 `.switchboard/auth.json` |
+| `SWITCHBOARD_ALLOWED_HOSTS` | 默认 `127.0.0.1,localhost`，仅 hostname，不含协议/端口 |
+| `SWITCHBOARD_SECURE_COOKIES` | HTTPS 部署设置 `true` |
+| `SWITCHBOARD_CHROMIUM_PATH` | 仅浏览器测试，可选现有 Chromium 路径 |
 
-所有命令从仓库根目录运行。`npm run setup` 生成随机数据库密码和成员令牌，私有文件权限 0600、目录 0700；已有配置不会覆盖。不要提交 `.env`、`.preflight` 或把令牌放入命令示例/日志。Docker 数据保留在命名卷中，备份数据库时同时按私有凭据处理。
+所有命令从仓库根目录运行。`npm run setup` 生成随机数据库密码和成员令牌，私有文件权限 0600、目录 0700；已有配置不会覆盖。不要提交 `.env`、`.switchboard` 或把令牌放入命令示例/日志。Docker 数据保留在命名卷中，备份数据库时同时按私有凭据处理。
 
 输入在领域写入前递归过滤常见 GitHub/OpenAI token、JWT、Bearer、AWS key、凭据赋值和私钥片段。脱敏是尽力过滤，并非完整 DLP；避免上传源码、完整 diff、Prompt 和任何敏感信息。最大请求体 256 KiB。数据库连接采用短连接超时；当前没有外部 API/LLM 请求和异步任务队列。
 
@@ -242,7 +242,7 @@ npm run build
 
 集成测试必须使用真实 PostgreSQL：两客户端初始化和发现工具、并发重试、共享发现脱敏、成员越权、显式共同参与、保留既有阻塞、不同背景/选项不合并、过期版本、逐工作共识、三轮上限与隔离证据、目标信息例外、独立阻塞、逐项验收、跨仓库隔离、跨域拒绝、令牌撤销、持久化重建。
 
-Chromium 测试跑真实工作台：登录、协商结果、项目/里程碑/目标/任务管理、列表/看板、依赖、认领、暂停/恢复、表单冲突、HTML 转义、浏览器不存令牌、手机布局和退出。集成与浏览器测试使用随机数据库 schema，并在 finally 清理。截图仅写入被忽略的 `.preflight/screenshots/`。
+Chromium 测试跑真实工作台：登录、协商结果、项目/里程碑/目标/任务管理、列表/看板、依赖、认领、暂停/恢复、表单冲突、HTML 转义、浏览器不存令牌、手机布局和退出。集成与浏览器测试使用随机数据库 schema，并在 finally 清理。截图仅写入被忽略的 `.switchboard/screenshots/`。
 
 修改业务规则时优先在领域层实现，增加覆盖真实失败场景的验证。不要为静态文案创建镜像测试。不要声称已有 Git/CI 事实、后台 Agent 调度或完整项目管理，除非对应接口、证据和集成验证已经实现。
 
@@ -250,7 +250,7 @@ Chromium 测试跑真实工作台：登录、协商结果、项目/里程碑/目
 
 `authority` 为 `within_goal`（默认）、`goal_boundary` 或 `missing_information`。默认议题从 `negotiating` 开始，后两种直接 `needs_input`。旧 pending 数据迁移为 negotiating，旧 human_resolved 保留历史来源，不能改写为 Agent 共识。
 
-`preflight_review_decision` 的 `stance` 为 `accept | object`；accept 必须选择该议题的 option UUID。`evidence` 为 `{ goal_alignment, constraints_check, verification }`，三项均为非空摘要。服务器校验参与者、范围、版本、选项和证据完整性，不证明文本陈述本身真实。
+`switchboard_review_decision` 的 `stance` 为 `accept | object`；accept 必须选择该议题的 option UUID。`evidence` 为 `{ goal_alignment, constraints_check, verification }`，三项均为非空摘要。服务器校验参与者、范围、版本、选项和证据完整性，不证明文本陈述本身真实。
 
 Decision 视图附 `review_round`、`review_epoch`、`round_limit=3`、`current_reviews[]`、`review_history[]`、`required_change_ids[]`、`missing_change_ids[]`。所有当前轮工作接受同选项自动 `agent_resolved`；不同选择或异议在当前轮全部答复后推进，第三轮仍不同则 `deferred`。普通协商失败不自动升级为用户待办。Context 建议行动为 coordinate/isolate_disputed_scope/clarify_goal/continue 等；兼容字段 pending_decisions 表示未完结的协商，不表示人工裁决队列。
 
@@ -286,20 +286,20 @@ Decision 视图附 `review_round`、`review_epoch`、`round_limit=3`、`current_
 
 | 新工具 | 输入与行为 |
 | --- | --- |
-| `preflight_manage_project` | `operation=create/update`；create 必须 `title`，update 必须 `project_id, expected_version`；可设 `description,state,planning_agents[]` |
-| `preflight_manage_milestone` | `operation,project_id`；create 必须 `title`，update 必须 `milestone_id,expected_version`；可设 `title,due_date,state` |
-| `preflight_manage_goal` | `goal_id,expected_version`；可编辑 `title,objective,acceptance[],plan_state,priority,rank,milestone_id,owner,due_date` |
-| `preflight_manage_work` | `change_id,expected_version`；可编辑 `title,task_acceptance[],goal_criteria_indices[],depends_on_change_ids[]`；当前持有人还必须带 `session_id,lease_id,lease_epoch` |
-| `preflight_manage_claim` | `operation=claim/renew/release,change_id`；claim 必须 `expected_version`，可复用自己的 `session_id`；renew/release 必须 `session_id,lease_id,lease_epoch` |
-| `preflight_search_findings` | 可筛 `project_id,goal_id,change_id,finding_id,kind,query`；`limit` 默认 20、最大 50，响应 `next_cursor` 用于下一页 |
+| `switchboard_manage_project` | `operation=create/update`；create 必须 `title`，update 必须 `project_id, expected_version`；可设 `description,state,planning_agents[]` |
+| `switchboard_manage_milestone` | `operation,project_id`；create 必须 `title`，update 必须 `milestone_id,expected_version`；可设 `title,due_date,state` |
+| `switchboard_manage_goal` | `goal_id,expected_version`；可编辑 `title,objective,acceptance[],plan_state,priority,rank,milestone_id,owner,due_date` |
+| `switchboard_manage_work` | `change_id,expected_version`；可编辑 `title,task_acceptance[],goal_criteria_indices[],depends_on_change_ids[]`；当前持有人还必须带 `session_id,lease_id,lease_epoch` |
+| `switchboard_manage_claim` | `operation=claim/renew/release,change_id`；claim 必须 `expected_version`，可复用自己的 `session_id`；renew/release 必须 `session_id,lease_id,lease_epoch` |
+| `switchboard_search_findings` | 可筛 `project_id,goal_id,change_id,finding_id,kind,query`；`limit` 默认 20、最大 50，响应 `next_cursor` 用于下一页 |
 
 以上写入均要求 UUID `request_id`。日期采用 `YYYY-MM-DD`，可用 null 清除管理接口的日期/责任人/里程碑。优先级 1 最高、4 最低；相同优先级按 `rank`、创建时间和 ID 稳定排序。Goal 计划状态为 `backlog/ready/paused/cancelled/archived`，Project 状态为 `active/archived`，Milestone 状态为 `planned/archived`。新 Goal 指定项目时默认 backlog，未授权 Agent 可以捕获待办，但不能擅自修改业务优先级或将其设为 ready。
 
 ### 13.2 当前 Agent 闭环
 
-1. `preflight_get_project {project_id}` 查询计划与 `available_work[]`。也可在无 Session 时调用 `preflight_get_context {goal_id}`，获取目标、任务、历史知识。
-2. 优先认领适当的已有任务：`preflight_manage_claim {operation:"claim",change_id,expected_version,request_id}`，保存返回的 `session_id`、`change.version` 及 `claim.id/epoch/expires_at`。
-3. 尚无适当任务时调用 `preflight_start_work`，传 `mode:"propose"`（仅提出）或 `mode:"claim"`（提出并认领）、独立 `task_acceptance[]`、`goal_criteria_indices[]` 和可选 `depends_on_change_ids[]`。保留原必填字段 `goal_id,title,agent_type,request_id`。新项目不接受无 mode 的新工作。
+1. `switchboard_get_project {project_id}` 查询计划与 `available_work[]`。也可在无 Session 时调用 `switchboard_get_context {goal_id}`，获取目标、任务、历史知识。
+2. 优先认领适当的已有任务：`switchboard_manage_claim {operation:"claim",change_id,expected_version,request_id}`，保存返回的 `session_id`、`change.version` 及 `claim.id/epoch/expires_at`。
+3. 尚无适当任务时调用 `switchboard_start_work`，传 `mode:"propose"`（仅提出）或 `mode:"claim"`（提出并认领）、独立 `task_acceptance[]`、`goal_criteria_indices[]` 和可选 `depends_on_change_ids[]`。保留原必填字段 `goal_id,title,agent_type,request_id`。新项目不接受无 mode 的新工作。
 4. 读取上下文，执行并发布发现；持有人按当前版本上报阶段，必须额外传 `lease_id:claim.id,lease_epoch:claim.epoch`。同伴可以通过原 `existing_change_id` 机制参加同一任务，但不能凭参与身份代替当前责任租约更新阶段。
 5. 定期 `renew`，不用等待模型完成整段工作才续租。手动客户端必须实现续租或主动调用；阶段 B 本地适配器已独立维护续租；默认有效期 10 分钟，暂不可配置。完成前报告 verifying，在本地执行测试，再报告 completed。
 6. 不继续执行时 release。过期任务在下次读取时显示 expired，可被重新 claim；接管增加 epoch。旧租约上报被 `LEASE_REQUIRED` 拒绝。返回的幂等历史响应不证明租约仍有效，重试后应读取当前状态。
@@ -347,7 +347,7 @@ Findings 增加 `failed_attempt/patch_summary`，可附 `detail,conditions,evide
 
 ### Session 和实例
 
-`preflight_manage_session` 的 open 需要 `project_id/instance_id`，不需要先创建任务，返回 Session 和绑定该项目的 runtime。heartbeat/close 使用 `session_id/runtime_id/runtime_epoch`。heartbeat 状态仅 waiting/running；close 可 stopped/error/budget_exhausted，并释放本 Session 租约。
+`switchboard_manage_session` 的 open 需要 `project_id/instance_id`，不需要先创建任务，返回 Session 和绑定该项目的 runtime。heartbeat/close 使用 `session_id/runtime_id/runtime_epoch`。heartbeat 状态仅 waiting/running；close 可 stopped/error/budget_exhausted，并释放本 Session 租约。
 
 实例 120 秒过期，心跳每 30 秒。recover 需要自己的 Session、新 instance_id 和当前 runtime `expected_version`，原实例必须过期或已关闭；接管递增 epoch。所有受控 Session 的业务写在幂等缓存查找前校验实例；旧实例连已完成请求的重放也被拒绝。幂等业务 hash 排除 runtime 身份字段，合法恢复后使用同一业务请求 ID 可以取回原结果。手动旧 Session 不强制实例字段。
 
@@ -355,9 +355,9 @@ Findings 增加 `failed_attempt/patch_summary`，可附 `detail,conditions,evide
 
 ### 更新消费
 
-`preflight_get_updates` 需要当前 Session/实例，默认 20 条、最多 50 条，先计划变化再按时间/UUID 排序。只返回未确认 delivery，`has_more` 表示需继续消费；没有序号高水位或 cursor，晚提交事务不会被跳过。持续返回同一项直到 ack。
+`switchboard_get_updates` 需要当前 Session/实例，默认 20 条、最多 50 条，先计划变化再按时间/UUID 排序。只返回未确认 delivery，`has_more` 表示需继续消费；没有序号高水位或 cursor，晚提交事务不会被跳过。持续返回同一项直到 ack。
 
-`preflight_ack_updates` 的 `updates[]` 包含 delivery_id、outcome（handled/waiting/stopped/superseded）和可选 observed_version。所有 delivery 必须属于本 Session；重复请求幂等。stopped 必须处于 waiting 且引用该计划事件的 entity_version，来源仍是 adapter_report，不能当作独立外部进程证明。ack 不表示任务完成；waiting 的处理结果保留在投递记录中。
+`switchboard_ack_updates` 的 `updates[]` 包含 delivery_id、outcome（handled/waiting/stopped/superseded）和可选 observed_version。所有 delivery 必须属于本 Session；重复请求幂等。stopped 必须处于 waiting 且引用该计划事件的 entity_version，来源仍是 adapter_report，不能当作独立外部进程证明。ack 不表示任务完成；waiting 的处理结果保留在投递记录中。
 
 通知只保存项目、实体、版本与状态引用；完整 Findings、提示、源码和 before/after 快照不进入通知 payload。计划/任务变化仅在项目内路由；Findings 路由给同目标及直接下游目标的参与 Session。空闲订阅者靠任务/依赖变化通知与最新快照发现工作。首次订阅和恢复必须读取完整项目快照。心跳与续租不产生模型唤醒广播。
 
@@ -369,7 +369,7 @@ within_goal 每轮期限 10 分钟；全体有分歧才推进下一轮并设新�
 
 ### Codex 适配器
 
-`adapter/codex.ts` 使用本机 CLI app-server JSONL 接口；`adapter/runtime.ts` 通过官方 MCP SDK 连接 Preflight，把服务端工具作为实验性 dynamic tools 提供给所属会话。默认不改变用户模型配置。CLI 入口为 `npm run agent:start`；参数见 README。Linux/WSL 的 `flock` 保证 journal 本地互斥，PostgreSQL runtime epoch 才是共享状态的身份约束。
+`adapter/codex.ts` 使用本机 CLI app-server JSONL 接口；`adapter/runtime.ts` 通过官方 MCP SDK 连接 Switchboard，把服务端工具作为实验性 dynamic tools 提供给所属会话。默认不改变用户模型配置。CLI 入口为 `npm run agent:start`；参数见 README。Linux/WSL 的 `flock` 保证 journal 本地互斥，PostgreSQL runtime epoch 才是共享状态的身份约束。
 
 journal 用 0600 文件与原子替换/fsync 保存 Session、实例、thread/turn、进程 PID+Linux start time、业务 call 请求 ID、已累计轮次和客户端提供的 token 计数；不保存凭据或原始模型内容。处理动态工具时注入自己的 Session/实例和持久 request ID，不让模型自行改变所属实例。启动最多重试三次；服务或租约失效会中断所属执行并记录 error，不静默伪装正常。
 
@@ -385,11 +385,11 @@ Project/Atlas 增加 `reliability`：每实例心跳、失联标记、未确认�
 
 验证入口：`test:reliability`（实际 PG+SDK）、`test:runtime-faults`（真实本地进程与明确模拟的模型 transport）、`test:management-ui`（真实 Chromium）、`test:client`、`test:agents`、`test:runtime-real`（真实 Codex 模型，使用账号额度）。后两者的结果、异常和限制见[验收记录](testing/reliable-progression-stage-b-2026-10-08.md)。
 
-## 15. 多用户自托管架构（`PREFLIGHT_AUTH_MODE=accounts`）
+## 15. 多用户自托管架构（`SWITCHBOARD_AUTH_MODE=accounts`）
 
 ### 15.1 模式隔离与权限策略
 
-- `src/config.ts` 的 `resolveServerConfig()` 严格区分 `accounts` 与 `local` 模式，并在 `instance_settings` 单行表持久化实例 `instance_id` 与 `auth_mode`，防止旧库或错误模式静默混跑。`accounts` 模式拒绝回退读取 `PREFLIGHT_AUTH_FILE`。
+- `src/config.ts` 的 `resolveServerConfig()` 严格区分 `accounts` 与 `local` 模式，并在 `instance_settings` 单行表持久化实例 `instance_id` 与 `auth_mode`，防止旧库或错误模式静默混跑。`accounts` 模式拒绝回退读取 `SWITCHBOARD_AUTH_FILE`。
 - `src/domain/permissions.ts` 集中定义全部 23 个领域 action、22 个 MCP 工具、REST 路由与后台/客户端组件的权限与作用域策略，由 `tests/permissions.test.ts` 自动强制校验，新增 action 未登记策略会直接导致单测失败。
 
 ### 15.2 账号、会话、成员与 Agent 凭据
@@ -421,6 +421,6 @@ Project/Atlas 增加 `reliability`：每实例心跳、失联标记、未确认�
   - `src/adapter/antigravity.ts`（`AntigravityACPAdapter`）：基于官方 `agy acp` JSON-RPC 2.0，校验 `configOptions` 模型匹配与 `session/request_permission` 权限围栏。
   - `src/adapter/codex-orchestration.ts` + `src/adapter/codex.ts`（`CodexAppServerAdapter`）：基于官方 `codex app-server`，对只读审查/审计线程显式下发 `sandbox: "read-only"` 且零 `writable_roots`。
   - `src/adapter/company-gpt.ts`（`CompanyGPTAPIAdapter`）：默认关闭，严格仅允许白名单项目与只读审查，发送前自动脱敏，绝不作为个人额度自动回退。
-  - `src/adapter/env.ts`：子进程环境变量清洗（剥离 `PREFLIGHT_AGENT_TOKEN`、密钥与控制变量，注入 `PREFLIGHT_ORCHESTRATION_SUBAGENT=1` 防递归）。
-- **桥接与 REST/UI**：启用本地 `.preflight/orchestration.json` 时，`src/client/bridge.ts` 额外在本地暴露 `preflight_run_start`、`preflight_run_status`、`preflight_run_control`（不透传上游，子 Agent 中禁止调用）；服务端提供只读脱敏接口 `GET /api/v1/projects/:id/runs`、`GET /api/v1/projects/:id/runs/:runId`（含 ETag 304 与发起人隐私边界）与 `GET /api/v1/projects/:id/orchestration/stats`，由工作台「协同」抽屉展示。
+  - `src/adapter/env.ts`：子进程环境变量清洗（剥离 `SWITCHBOARD_AGENT_TOKEN`、密钥与控制变量，注入 `SWITCHBOARD_ORCHESTRATION_SUBAGENT=1` 防递归）。
+- **桥接与 REST/UI**：启用本地 `.switchboard/orchestration.json` 时，`src/client/bridge.ts` 额外在本地暴露 `switchboard_run_start`、`switchboard_run_status`、`switchboard_run_control`（不透传上游，子 Agent 中禁止调用）；服务端提供只读脱敏接口 `GET /api/v1/projects/:id/runs`、`GET /api/v1/projects/:id/runs/:runId`（含 ETag 304 与发起人隐私边界）与 `GET /api/v1/projects/:id/orchestration/stats`，由工作台「协同」抽屉展示。
 - **自动化验收**：模拟协议与状态机单测（`tests/orchestration-config.test.ts`、`tests/adapters-orchestration.test.ts`、`tests/workspace-isolation.test.ts`、`tests/orchestration-engine.test.ts`、`tests/orchestration-bridge.test.ts`）与真实 PostgreSQL/Chromium 集成测试（`test:orchestration-db`、`test:orchestration-ui`）已纳入 `npm run verify`。

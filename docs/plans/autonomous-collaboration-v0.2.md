@@ -1,4 +1,4 @@
-# Preflight 项目管理与自主协作改造方案 v0.2
+# Switchboard 项目管理与自主协作改造方案 v0.2
 
 > 历史方案：2026-10-09 的产品方向纠正已取代本文中“人在工作台维护计划，再由 Agent 执行”的主线。保留本文以解释已交付的阶段 A/B 技术机制；后续优先级与体验以[产品说明](../product-spec.md)和[对话驱动协作改造计划](conversation-first-collaboration.md)为准，不继续按本文的阶段 C 排期推进。
 
@@ -8,15 +8,15 @@
 
 ## 1. 目标与判断
 
-Preflight 为替代传统 devboard 而生，产品主线是项目管理：管理需求、目标、任务、优先级、依赖、里程碑、进展与交付。建议借鉴 Agensh 的自主协作循环、共享知识和可靠事件机制作为执行内核，在现有 MCP 服务上增量实现。
+Switchboard 为替代传统 devboard 而生，产品主线是项目管理：管理需求、目标、任务、优先级、依赖、里程碑、进展与交付。建议借鉴 Agensh 的自主协作循环、共享知识和可靠事件机制作为执行内核，在现有 MCP 服务上增量实现。
 
-下一版的产品目标：团队在 Preflight 中维护项目方向和交付计划，用户给出目标、优先级、边界和验收条件，至少两个平等的 Agent 自己发现并认领工作，通过共享记录协调，完成验证与集成，再判断下一步。管理者能回答“要做什么、先做什么、谁负责、做到哪里、为什么卡住、影响哪个里程碑、什么已交付”。Agent 自动维护执行信息，不要求用户持续分派、催办或确认普通技术取舍。
+下一版的产品目标：团队在 Switchboard 中维护项目方向和交付计划，用户给出目标、优先级、边界和验收条件，至少两个平等的 Agent 自己发现并认领工作，通过共享记录协调，完成验证与集成，再判断下一步。管理者能回答“要做什么、先做什么、谁负责、做到哪里、为什么卡住、影响哪个里程碑、什么已交付”。Agent 自动维护执行信息，不要求用户持续分派、催办或确认普通技术取舍。
 
 项目管理功能与自主协作内核共同构成 v0.2 的 MVP。管理界面和管理 MCP 入口从阶段 A 开始交付，不能等内核完成后再补一层展示。人可管理业务目标与计划，Agent 可在授权边界内拆解、排序和维护工作；保留可选的人工编辑和纠正能力，不把它变成每一步的审批门槛。
 
-论文描述了读取上下文、认领子任务、执行、验证、集成的异步循环，以及共享工作区、消息、共享上下文三个基础设施组件；这是本方案的机制参考。[论文正文](https://arxiv.org/html/2609.26781v1)。本方案中的租约、超时、验收门槛和阶段划分是针对 Preflight 的设计，不声称来自论文，也不以其千级规模实验证明本产品收益。
+论文描述了读取上下文、认领子任务、执行、验证、集成的异步循环，以及共享工作区、消息、共享上下文三个基础设施组件；这是本方案的机制参考。[论文正文](https://arxiv.org/html/2609.26781v1)。本方案中的租约、超时、验收门槛和阶段划分是针对 Switchboard 的设计，不声称来自论文，也不以其千级规模实验证明本产品收益。
 
-Preflight 继续作为共享 MCP 服务器。外部 Agent 负责推理、发现工作和执行；客户端适配器负责会话接入、更新消费、心跳和恢复；Git/CI 提供版本、合并与验证事实。服务端负责身份、共享状态、认领、事件、约束和溯源。
+Switchboard 继续作为共享 MCP 服务器。外部 Agent 负责推理、发现工作和执行；客户端适配器负责会话接入、更新消费、心跳和恢复；Git/CI 提供版本、合并与验证事实。服务端负责身份、共享状态、认领、事件、约束和溯源。
 
 ## 2. 对现有实现的取舍
 
@@ -196,15 +196,15 @@ Git/CI 事实包含 source event ID、提供方、提交 SHA、检查名称、�
 | 入口 | 建议变更 |
 | --- | --- |
 | 项目/目标/里程碑管理 MCP 与 REST | 项目、待办与计划维护，编辑版本、优先级、日期、暂停/取消/归档和里程碑范围；统一规划授权和审计规则 |
-| `preflight_start_work` | 可提出未认领工作，或提出并原子认领；带子任务验收与 Goal 条件映射 |
-| `preflight_get_project` | 项目筛选与默认项目兼容；展示待办/就绪目标、里程碑、计划排序、可认领工作、覆盖缺口、依赖、风险和交付汇总 |
-| `preflight_get_context` | 支持开工前的 Goal 上下文，以及开工后的 Change 上下文；后者继续校验参与 Session |
-| 新 `preflight_manage_claim` | 以严格区分的 claim/renew/release 输入管理租约，写操作要求 request_id/版本/epoch |
-| `preflight_publish_findings` | 扩展失败、摘要、证据、条件与修正链接；原输入继续接受 |
-| 新 `preflight_search_findings` | 结构化历史搜索、分页及指定记录详情读取 |
-| 新 `preflight_get_updates` / `preflight_ack_updates` | 当前成员 Session 的可靠更新读取与确认 |
-| `preflight_report_progress` | 新工作以子任务条件验证，提供贡献记录；校验有效租约与定义版本 |
-| `preflight_propose_decision` / `preflight_review_decision` | 保留共识规则，补齐时间上限、失联和隔离原因 |
+| `switchboard_start_work` | 可提出未认领工作，或提出并原子认领；带子任务验收与 Goal 条件映射 |
+| `switchboard_get_project` | 项目筛选与默认项目兼容；展示待办/就绪目标、里程碑、计划排序、可认领工作、覆盖缺口、依赖、风险和交付汇总 |
+| `switchboard_get_context` | 支持开工前的 Goal 上下文，以及开工后的 Change 上下文；后者继续校验参与 Session |
+| 新 `switchboard_manage_claim` | 以严格区分的 claim/renew/release 输入管理租约，写操作要求 request_id/版本/epoch |
+| `switchboard_publish_findings` | 扩展失败、摘要、证据、条件与修正链接；原输入继续接受 |
+| 新 `switchboard_search_findings` | 结构化历史搜索、分页及指定记录详情读取 |
+| 新 `switchboard_get_updates` / `switchboard_ack_updates` | 当前成员 Session 的可靠更新读取与确认 |
+| `switchboard_report_progress` | 新工作以子任务条件验证，提供贡献记录；校验有效租约与定义版本 |
+| `switchboard_propose_decision` / `switchboard_review_decision` | 保留共识规则，补齐时间上限、失联和隔离原因 |
 | 受限事实 REST 接口 | Observer/运行器/Provider 上报 Git 与验证事实；与 Agent 权限分离 |
 
 协作内核草案新增四个日常 MCP 工具，贡献元数据复用进度入口。项目管理入口另按明确的规划操作设计严格契约，不能为保持工具数量上限而遗漏管理能力。根据真实使用情况再拆分，不为每类内部表创建一个工具。

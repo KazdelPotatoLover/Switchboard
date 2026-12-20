@@ -1,7 +1,7 @@
-# Preflight 单人多模型协同开发与官方客户端接入指南
+# Switchboard 单人多模型协同开发与官方客户端接入指南
 
 > 适用定位：个人开发者多模型 AI 编程协同平台（保留已有多用户账号、项目隔离与团队协作能力）。
-> 架构原则：**本地执行器是唯一实际调度者**；个人模型账号的登录凭据始终由官方本地客户端管理，Preflight 服务端只保存脱敏运行记录、记忆与时间线。
+> 架构原则：**本地执行器是唯一实际调度者**；个人模型账号的登录凭据始终由官方本地客户端管理，Switchboard 服务端只保存脱敏运行记录、记忆与时间线。
 
 ## 1. 协同工作流概览
 
@@ -33,13 +33,13 @@
 
 ## 2. 官方账号保护与合规边界
 
-Preflight 严格遵守官方客户端接入边界：
+Switchboard 严格遵守官方客户端接入边界：
 
 - **不提取** Antigravity 或 Codex 的 OAuth Token、Cookie 或本地密钥缓存。
 - **不逆向**官方私有接口，**不修改**官方客户端运行时，**不将个人官号包装成通用 API 代理**。
-- 子进程环境通过 `buildSanitizedChildEnv` 自动剥离 `PREFLIGHT_AGENT_TOKEN`、`DATABASE_URL`、公司 API 密钥及控制通道变量，并注入 `PREFLIGHT_ORCHESTRATION_SUBAGENT=1` 阻止子 Agent 递归发起编排。
+- 子进程环境通过 `buildSanitizedChildEnv` 自动剥离 `SWITCHBOARD_AGENT_TOKEN`、`DATABASE_URL`、公司 API 密钥及控制通道变量，并注入 `SWITCHBOARD_ORCHESTRATION_SUBAGENT=1` 阻止子 Agent 递归发起编排。
 - **额度不足或认证失效时立即暂停**，绝不静默切换其他模型、其他账号或公司付费 API。
-- 审计与规划角色默认严格只读；实现角色受工作树目录白名单、符号链接逃逸检查与敏感路径（`.env`、`.git`、`.preflight`、`.pem`）约束；**不会自动批准所有工具或终端命令**。
+- 审计与规划角色默认严格只读；实现角色受工作树目录白名单、符号链接逃逸检查与敏感路径（`.env`、`.git`、`.switchboard`、`.pem`）约束；**不会自动批准所有工具或终端命令**。
 
 ---
 
@@ -47,15 +47,15 @@ Preflight 严格遵守官方客户端接入边界：
 
 ### 3.1 Google Antigravity (`agy acp`)
 
-1. 在与 Preflight 执行器**相同的操作系统环境**（Linux / WSL 或 Windows）安装官方 Antigravity CLI，并通过官方登录流程完成认证。
-   - 若你在 WSL2 中运行 Preflight，但仅在 Windows 侧安装了 `agy.exe`，不要跨系统复制登录缓存；请在 WSL 内安装 Linux 版 `agy`，或将执行器与两个官方客户端统一放在同一受支持的操作系统环境中运行。
+1. 在与 Switchboard 执行器**相同的操作系统环境**（Linux / WSL 或 Windows）安装官方 Antigravity CLI，并通过官方登录流程完成认证。
+   - 若你在 WSL2 中运行 Switchboard，但仅在 Windows 侧安装了 `agy.exe`，不要跨系统复制登录缓存；请在 WSL 内安装 Linux 版 `agy`，或将执行器与两个官方客户端统一放在同一受支持的操作系统环境中运行。
 2. 确认终端可直接执行 `agy --version` 与 `agy acp`。
 3. 参考官方文档：
    - ACP 命令：https://antigravity.google/docs/cli/acp/
    - ACP 会话配置：https://antigravity.google/docs/ide/extensions/acp/
    - 模型说明：https://antigravity.google/docs/models/
    - 服务条款：https://antigravity.google/terms/
-4. Preflight 的 `AntigravityACPAdapter`（[src/adapter/antigravity.ts](../src/adapter/antigravity.ts)）通过官方 `agy acp` 标准 stdio JSON-RPC 2.0 协议调用 `initialize` → `session/new` → `session/set_config_option`（选择并核验实际返回的模型名）→ `session/prompt` / `session/request_permission` / `session/cancel`。若返回的实际模型与请求不一致，会直接报 `model_mismatch` 而非静默替代。
+4. Switchboard 的 `AntigravityACPAdapter`（[src/adapter/antigravity.ts](../src/adapter/antigravity.ts)）通过官方 `agy acp` 标准 stdio JSON-RPC 2.0 协议调用 `initialize` → `session/new` → `session/set_config_option`（选择并核验实际返回的模型名）→ `session/prompt` / `session/request_permission` / `session/cancel`。若返回的实际模型与请求不一致，会直接报 `model_mismatch` 而非静默替代。
 
 ### 3.2 OpenAI Codex (`codex app-server`)
 
@@ -64,7 +64,7 @@ Preflight 严格遵守官方客户端接入边界：
 3. 参考官方文档：
    - Codex App Server：https://developers.openai.com/codex/app-server/
    - 非交互模式：https://developers.openai.com/codex/noninteractive/
-4. Preflight 的 `CodexAppServerAdapter`（[src/adapter/codex-orchestration.ts](../src/adapter/codex-orchestration.ts)）复用 [src/adapter/codex.ts](../src/adapter/codex.ts) 的 stdio 通道，对只读审查/审计角色显式下发 `sandbox: "read-only"` 且不授予任何 `writable_roots` 或共享 `.git` 写权限；遇到仅包含上下文压缩检查点或空回复时直接判定为 `invalid_output`，绝不误判为审计通过。
+4. Switchboard 的 `CodexAppServerAdapter`（[src/adapter/codex-orchestration.ts](../src/adapter/codex-orchestration.ts)）复用 [src/adapter/codex.ts](../src/adapter/codex.ts) 的 stdio 通道，对只读审查/审计角色显式下发 `sandbox: "read-only"` 且不授予任何 `writable_roots` 或共享 `.git` 写权限；遇到仅包含上下文压缩检查点或空回复时直接判定为 `invalid_output`，绝不误判为审计通过。
 
 ### 3.3 公司 GPT API（可选，默认严格关闭）
 
@@ -76,7 +76,7 @@ Preflight 严格遵守官方客户端接入边界：
 
 ## 4. 初始化配置与本机诊断
 
-所有命令在 Preflight 仓库根目录执行，`$TARGET` 为你要协同开发的业务仓库目录（先将 `.preflight/` 加入 `$TARGET/.gitignore`）：
+所有命令在 Switchboard 仓库根目录执行，`$TARGET` 为你要协同开发的业务仓库目录（先将 `.switchboard/` 加入 `$TARGET/.gitignore`）：
 
 ```bash
 TARGET=/absolute/path/to/your-repo
@@ -106,15 +106,15 @@ npm run orch -- models --cwd "$TARGET"
 
 ### 在普通编程对话中使用（需本地 stdio 桥接）
 
-1. 完成常规客户端接入并启用 `.preflight/orchestration.json`（`"enabled": true`）。
-2. 当桥接检测到协同已启用且当前进程不是子 Agent 时，会额外暴露三个**仅在本地处理**的桥接工具：`preflight_run_start`、`preflight_run_status`、`preflight_run_control`（关闭配置时自动隐藏，不影响既有单 Agent 体验）。
+1. 完成常规客户端接入并启用 `.switchboard/orchestration.json`（`"enabled": true`）。
+2. 当桥接检测到协同已启用且当前进程不是子 Agent 时，会额外暴露三个**仅在本地处理**的桥接工具：`switchboard_run_start`、`switchboard_run_status`、`switchboard_run_control`（关闭配置时自动隐藏，不影响既有单 Agent 体验）。
 3. 常见自然语言指令映射：
-   - 「用协同模式开发这个功能」→ `preflight_begin_work` → `preflight_run_start`（立即返回 `run_id`，入口 Agent 停止自行改代码）
-   - 「查看当前进度 / 审计结果」→ `preflight_run_status`
-   - 「暂停 / 继续 / 取消」→ `preflight_run_control(pause | resume | cancel)`
-   - 「换 Helium 实现 / 换 Hydrogen 实现」→ `preflight_run_control(switch_role_model)`
-   - 「这个方向不对，只改前端，不要动后端」→ 先 `preflight_update_intent` / `preflight_record_feedback`，再 `preflight_run_control(correct)` 使旧方案/测试/审计失效并重算
-   - 「让 GPT 审计当前代码」→ `preflight_run_start(template="audit_only")`
+   - 「用协同模式开发这个功能」→ `switchboard_begin_work` → `switchboard_run_start`（立即返回 `run_id`，入口 Agent 停止自行改代码）
+   - 「查看当前进度 / 审计结果」→ `switchboard_run_status`
+   - 「暂停 / 继续 / 取消」→ `switchboard_run_control(pause | resume | cancel)`
+   - 「换 Helium 实现 / 换 Hydrogen 实现」→ `switchboard_run_control(switch_role_model)`
+   - 「这个方向不对，只改前端，不要动后端」→ 先 `switchboard_update_intent` / `switchboard_record_feedback`，再 `switchboard_run_control(correct)` 使旧方案/测试/审计失效并重算
+   - 「让 GPT 审计当前代码」→ `switchboard_run_start(template="audit_only")`
 
 > **能力边界说明**：直接 HTTP MCP 模式下服务端无法启动或监听你电脑上的本地进程；若未使用本地 stdio 桥接，请直接通过下方本机 CLI 操作。
 
@@ -141,17 +141,17 @@ npm run orch -- export --cwd "$TARGET" --run-id <run-uuid>
 > - 执行器在后台持续维护主任务与并行子任务的会话心跳与租约续期；若因网络中断或会话过期无法向服务端确认完成，本机日志会持久化完整 `pending_completion` 并停留在 `finalizing` 或 `recovery_required`，退出时仅断本地连接不提前关闭服务端会话释放租约，绝不会提前伪造 `completed`。
 > - 恢复请求会持久化 `pending_resume` 与已确认的 `confirmed_server_epoch`；若恢复请求丢包或响应丢失，再次 `resume` 先与服务端对账再幂等重试，并自动补传前代未同步事件，绝不会跳过代次或重复派发。若上次执行进程异常崩溃导致模型步骤滞留于 `running`，首次恢复会先核对服务端与工作树并暂停于 `waiting_input`（0 次模型调用），避免静默重复计费。
 > - 测试命令与模型子进程运行在独立 POSIX 进程组内；用户取消或暂停时会终止整个子进程树并确认退出后才释放租约（无法确认停止时转入 `recovery_required` 防止双写）；并行编码中断后优先消费用户控制命令，首次暂停/取消即可生效。
-> - 在 `paused` / `waiting_input` / `recovery_required` 状态下离线取消时，本地依据持久化服务端登记标记（而非猜测配置文件）决定是否需要服务端确认；若网络或 `.preflight/connection.json` 暂时异常则保持 `cancelling` 待幂等重试，且不会用旧代次取消误杀已恢复的新运行。
+> - 在 `paused` / `waiting_input` / `recovery_required` 状态下离线取消时，本地依据持久化服务端登记标记（而非猜测配置文件）决定是否需要服务端确认；若网络或 `.switchboard/connection.json` 暂时异常则保持 `cancelling` 待幂等重试，且不会用旧代次取消误杀已恢复的新运行。
 > - 恢复执行、实现后、测试前、审计前与最终交付前均会基于“原授权 ∩ 本机最新允许目录 ∖ 禁止目录”执行统一工作树范围校验（同步收窄主任务与并行子任务授权，覆盖已提交、暂存、未暂存、未跟踪、重命名与符号链接）；发现越界文件时保留用户现场并阻断自动完成。
 > - 任意阶段（规划、方案审查、编码、测试、审计、修复）收到 `correct` 需求纠正均会统一停止旧写者、同步服务端版本并立即失效旧计划/实现/测试/审计，以最新目标重新规划。
 > - 初次启动、断点恢复与并行子任务共享项目容量排队机制（不修改项目既有并发上限）：即便 0 余量也会在 `queued` 退避等待并响应暂停/取消，名额释放后自动推进；并行子任务在服务端登记于 `workflow_run_subtasks` 权威归属表，最终交付事务仅核验并完成属于本运行的已集成子任务。
-> - 进程退出后可通过 `npm run orch -- resume` 或对话中的 `preflight_run_control(resume)` 拉起独立恢复进程：若服务端已提交完成或存在已持久化的有效 `pending_completion`，零重复模型调用直接对账/重放；否则通过显式 `resume` 递增 `run_epoch`、保留跨代历史与已消耗预算继续推进（暂停恢复不消耗修复预算）。
+> - 进程退出后可通过 `npm run orch -- resume` 或对话中的 `switchboard_run_control(resume)` 拉起独立恢复进程：若服务端已提交完成或存在已持久化的有效 `pending_completion`，零重复模型调用直接对账/重放；否则通过显式 `resume` 递增 `run_epoch`、保留跨代历史与已消耗预算继续推进（暂停恢复不消耗修复预算）。
 
 ---
 
 ## 6. 网页工作台查看与隐私边界
 
-打开 Preflight 工作台并点击顶栏的 **「协同」** 标签，可随时观察（无需在网页手动建单或维护任务）：
+打开 Switchboard 工作台并点击顶栏的 **「协同」** 标签，可随时观察（无需在网页手动建单或维护任务）：
 
 - **运行与时间线**：查看每个阶段的实际模型（未核验时显示「模型未确认」）、耗时、预算使用、测试命令退出码、审计问题与定位、候选分支/SHA 与最终交付摘要。
 - **模型与角色**：展示最近一次运行上报的脱敏提供商、角色与权限配置（不含本机路径与密钥）。

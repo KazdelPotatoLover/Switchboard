@@ -7,12 +7,12 @@
 新增 [migrations/005_conversation_entry.sql](../../migrations/005_conversation_entry.sql)：
 
 - `goals` 新增 4 个可空列：`origin_source`（仅 `'agent_report'`）、`origin_member`、`conversation_key`（UUID）、`intent_key`（UUID）。
-- `CHECK` 约束保证要么全部为空（旧人工或 `preflight_register_goal` 创建的目标，不反填），要么完整记录对话来源。
+- `CHECK` 约束保证要么全部为空（旧人工或 `switchboard_register_goal` 创建的目标，不反填），要么完整记录对话来源。
 - 部分唯一索引 `goals_conversation_intent_idx` 覆盖 `(repo, project_id, origin_member, conversation_key, intent_key) WHERE conversation_key IS NOT NULL AND intent_key IS NOT NULL`，防止换 `request_id` 重复登记同一意图，同时不同成员或不同 `(conversation_key, intent_key)` 彼此隔离。
 
 ## 2. 新增 MCP 工具契约
 
-### `preflight_begin_work`
+### `switchboard_begin_work`
 
 输入（strict）：
 - 必填：`request_id`（UUID）、`project_id`（UUID）、`conversation_key`（UUID）、`intent_key`（UUID）、`title`（≤200）、`objective`（≤2000）、`acceptance`（1..30 条，每条 ≤500）
@@ -41,7 +41,7 @@
   ```
 - `related_work` 限定当前项目（含同项目已完成工作及其验证证据，排除 `abandoned`）；`knowledge` 查询当前项目历史 Findings（不局限于新 Goal）。
 
-### `preflight_update_intent`
+### `switchboard_update_intent`
 
 输入（strict）：
 - 必填：`request_id`（UUID）、`goal_id`（UUID）、`expected_version`（正整数）
@@ -57,4 +57,4 @@
 - `INTENT_CONFLICT`（409）：相同 `(conversation_key, intent_key)` 换 `request_id` 但内容改变。
 - `FORBIDDEN`（403）：非 `agent` 凭据调用、修改他人目标或非对话来源旧目标。
 - `PROJECT_ARCHIVED`（409）、`STALE_VERSION`（409）、`SESSION_NOT_FOUND`（404）、`RUNTIME_STALE` / `RUNTIME_EXPIRED` / `RUNTIME_PROJECT_MISMATCH`。
-- 边界说明：本阶段提供事务内登记、同项目相关候选与历史知识返回，尚不等价于完整语义去重或客户端自动消息监听；原有 `preflight_register_goal` 默认规则与角色权限保持兼容。
+- 边界说明：本阶段提供事务内登记、同项目相关候选与历史知识返回，尚不等价于完整语义去重或客户端自动消息监听；原有 `switchboard_register_goal` 默认规则与角色权限保持兼容。

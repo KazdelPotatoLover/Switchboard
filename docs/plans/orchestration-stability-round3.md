@@ -1,4 +1,4 @@
-# Preflight 多模型协同第三轮稳定性修复报告（Round 3）
+# Switchboard 多模型协同第三轮稳定性修复报告（Round 3）
 
 - **审查基线**：`56bd790`
 - **关联文档**：[orchestration-stability-round2.md](orchestration-stability-round2.md)、[orchestration-repair-progress.md](orchestration-repair-progress.md)、[orchestration-guide.md](../orchestration-guide.md)
@@ -35,7 +35,7 @@
 | **R15** | `audit` | P1 | 与 R12 共用根因：审计阶段消费 `correct` 后未立即触发统一产物失效，且异步服务端纠正期间 `liveControlSignal` 被后台轮询重锁存 |
 | **R16** | `parallel-pause` | P1 | 与 R13 共用根因：并行编码中 `pause` 中断子任务后被当成 `fatal` 停在 `waiting_input`，`pause` 滞留在 `accepted`，直到下一次 `resume` 才被消费 |
 | **R17** | `zero` | P1 | `registerAndClaim` 与 `reclaimOnResume` 在项目 2 个主任务槽位全满（真 0 余量）时直接被 `PROJECT_CAPACITY` 抛错并在 `catch` 中将服务端运行标为 `failed`，未接入容量退避排队 |
-| **R18** | `config` | P1 | `controller.ts` 与 `control-sync.ts` 通过 `try { readConnection() } catch { false }` 猜测运行是否已在服务端登记；当 `.preflight/connection.json` 临时损坏时误判为纯本地运行直接标本地 `cancelled`，而服务端仍为 `paused` |
+| **R18** | `config` | P1 | `controller.ts` 与 `control-sync.ts` 通过 `try { readConnection() } catch { false }` 猜测运行是否已在服务端登记；当 `.switchboard/connection.json` 临时损坏时误判为纯本地运行直接标本地 `cancelled`，而服务端仍为 `paused` |
 
 ---
 
@@ -58,7 +58,7 @@
    - 抽取共享 `makeCapacityWaitCallback` 与 `claimPrimaryWithCapacityWait`（指数退避 + 期间心跳保活 + 实时响应 `cancel`/`pause` + 预算检查 + 零重复注册/零模型调用），统一覆盖初次启动、恢复认领、并行子任务与并行后主租约重领。
 5. **服务端缺乏权威子任务归属与非活跃更新会话隔离（7.1–7.5）**：
    - 新增 Migration `014` 创建 `workflow_run_subtasks`，在 `parallel_split` 提案/验证/集成阶段向服务端绑定子任务，完成事务严格核验归属、集成 SHA、无外部活跃租约及逐项非回退证据。
-   - 收紧 `preflight_report_run(update)` 禁止替换已绑定 `executor_session_id`，所有带会话或非离线取消更新必须匹配当前会话；`finally` 在 `stopUnconfirmed` / `recovery_required` / `finalizing` 时仅断开本地传输（`disconnectTransportOnly()`）而不调用 `closeSession` 提前释放租约。
+   - 收紧 `switchboard_report_run(update)` 禁止替换已绑定 `executor_session_id`，所有带会话或非离线取消更新必须匹配当前会话；`finally` 在 `stopUnconfirmed` / `recovery_required` / `finalizing` 时仅断开本地传输（`disconnectTransportOnly()`）而不调用 `closeSession` 提前释放租约。
 
 ---
 

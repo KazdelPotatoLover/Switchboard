@@ -41,26 +41,26 @@ worktree 建议放在仓库外的相邻目录；依赖安装与运行文件只�
 
 ### 服务端入口，Agent 1 负责
 
-- 新工具 `preflight_begin_work`：输入 `request_id`、`project_id`、`conversation_key`、`intent_key`、`title`、`objective`、`acceptance`，以及可选 `task_title`、`likely_scope`、`error_fingerprints`、`agent_type`、`session_id` 和已有 runtime 字段。两个 key 是客户端维护的 UUID，不是原始聊天或用户个人信息。
+- 新工具 `switchboard_begin_work`：输入 `request_id`、`project_id`、`conversation_key`、`intent_key`、`title`、`objective`、`acceptance`，以及可选 `task_title`、`likely_scope`、`error_fingerprints`、`agent_type`、`session_id` 和已有 runtime 字段。两个 key 是客户端维护的 UUID，不是原始聊天或用户个人信息。
 - 首次调用原子形成本人对话来源的 Goal、managed Change 和参与 Session，Goal 直接可执行；不授予全局规划权限。初始任务承接全部当前验收条件，需要拆分时沿用既有任务工具。
-- 返回 `goal`、`change`、`session_id`、`claim: null`、`related_work`、`knowledge`、`next_action: "review_context"`。登记本身不认领、不开始实现；读同伴与知识后使用现有 `preflight_manage_claim`。没有有效租约不能进入实现。
+- 返回 `goal`、`change`、`session_id`、`claim: null`、`related_work`、`knowledge`、`next_action: "review_context"`。登记本身不认领、不开始实现；读同伴与知识后使用现有 `switchboard_manage_claim`。没有有效租约不能进入实现。
 - 用户来源用身份凭据确定并持久化关联；来源只能表述为 Agent 报告。意图身份由 repo、project、member、conversation_key、intent_key 组成，数据库唯一约束或等效持久约束防止换 request_id 重复登记。相同 key 改内容返回冲突，提示使用更新工具。
-- 新工具 `preflight_update_intent`：输入 `request_id`、`goal_id`、`expected_version`，以及可选 `title`、`objective`、`acceptance`、`plan_state`（仅 ready/paused/cancelled）和 runtime 字段。只允许维护本人对话来源 Goal；不得借此编辑旧人工计划、他人请求、项目边界、优先级、日期和里程碑。改验收会使旧任务验证失效，沿用现有定义版本规则。
+- 新工具 `switchboard_update_intent`：输入 `request_id`、`goal_id`、`expected_version`，以及可选 `title`、`objective`、`acceptance`、`plan_state`（仅 ready/paused/cancelled）和 runtime 字段。只允许维护本人对话来源 Goal；不得借此编辑旧人工计划、他人请求、项目边界、优先级、日期和里程碑。改验收会使旧任务验证失效，沿用现有定义版本规则。
 - 原有工具和旧数据保持兼容。不要直接把所有旧 register_goal 改为 ready。
 
 ### 知识与联系，Agent 2 负责
 
-- 新工具 `preflight_record_feedback`：输入 `request_id`、`change_id`、`session_id`、`content`、`reason`（可为 null）、`conditions`、`basis`（user_feedback/test_failure/agent_hypothesis）、`disposition`（rejected/failed/retracted/superseded）、可选 `head_sha`、`evidence`、`refutes_id`、`supersedes_id` 与 runtime 字段。返回 `{ finding }`。复用 Findings 的查询与引用机制；`basis` 表示据称来源，服务端报告来源仍为 `agent_report`。
-- 新工具 `preflight_record_relation`：输入 `request_id`、`change_id`、`session_id`、`other_change_id`、`relation`（same_work/related_but_distinct/not_related/intentional_parallel/depends_on/collaborates/reuses）、`rationale`、可选 `evidence` 与 runtime 字段。返回 `{ relation }`，包含提出者、确认状态与来源。第一次提出不代表对方已经同意。
-- 知识的使用反馈复用新的 `preflight_record_feedback_use`：输入 `request_id`、`change_id`、`session_id`、`finding_id`、`outcome`（adopted/not_applicable/retest/refuted）、`rationale`、可选 `evidence` 与 runtime 字段。返回 `{ feedback_use }`。记录一次真实采用，不凭调用次数声称收益。
+- 新工具 `switchboard_record_feedback`：输入 `request_id`、`change_id`、`session_id`、`content`、`reason`（可为 null）、`conditions`、`basis`（user_feedback/test_failure/agent_hypothesis）、`disposition`（rejected/failed/retracted/superseded）、可选 `head_sha`、`evidence`、`refutes_id`、`supersedes_id` 与 runtime 字段。返回 `{ finding }`。复用 Findings 的查询与引用机制；`basis` 表示据称来源，服务端报告来源仍为 `agent_report`。
+- 新工具 `switchboard_record_relation`：输入 `request_id`、`change_id`、`session_id`、`other_change_id`、`relation`（same_work/related_but_distinct/not_related/intentional_parallel/depends_on/collaborates/reuses）、`rationale`、可选 `evidence` 与 runtime 字段。返回 `{ relation }`，包含提出者、确认状态与来源。第一次提出不代表对方已经同意。
+- 知识的使用反馈复用新的 `switchboard_record_feedback_use`：输入 `request_id`、`change_id`、`session_id`、`finding_id`、`outcome`（adopted/not_applicable/retest/refuted）、`rationale`、可选 `evidence` 与 runtime 字段。返回 `{ feedback_use }`。记录一次真实采用，不凭调用次数声称收益。
 - 三个接口都要验证本人参与 Session 与项目/仓库隔离；证据不能伪造。反馈允许在已完成、取消或放弃的本人参与工作上追加，不要求仍持有执行租约；旧 runtime 的写入仍受 fencing 限制。
-- `preflight_get_project` / `/api/v1/atlas` 增加 `collaboration: { relations: [], feedback_uses: [] }`。Knowledge/Findings 查询返回新反馈字段；保留旧字段。Agent 5 对缺失扩展字段降级为空，不能显示“确认合作”或“已自动同步”作为默认值。
+- `switchboard_get_project` / `/api/v1/atlas` 增加 `collaboration: { relations: [], feedback_uses: [] }`。Knowledge/Findings 查询返回新反馈字段；保留旧字段。Agent 5 对缺失扩展字段降级为空，不能显示“确认合作”或“已自动同步”作为默认值。
 - 新反馈返回在 `finding.feedback`：`basis`、`disposition`、`reason`、`conditions`、`head_sha`（可空）、`report_source: "agent_report"`、`reported_by`（服务端凭据成员）。沿用顶层 content/evidence/created_at/纠正引用；旧 finding 无 feedback 时正常展示。反馈 kind 按据称来源分别用 user_feedback/failed_attempt/hypothesis，不混淆测试与判断。
 - 新关系最少返回 `id/from_change_id/to_change_id/member/relation/rationale/evidence/status/created_at`，status 为 proposed/confirmed/declared。collaborates 等双方承诺未回应时 proposed；本人声明的无关、复用或依赖可 declared，不能冒充双方承诺。采用记录最少返回 `id/change_id/finding_id/member/outcome/rationale/evidence/created_at`。Agent 2 可追加字段，不改这些字段含义。
 
 ### 本地连接文件，Agent 3 定义，Agent 4 消费
 
-版本 1 的 `.preflight/connection.json` 使用固定字段：`version: 1`、`server_url`（完整 HTTP MCP URL）、`project_id`、`repo`（服务器授权的仓库标识）、`member`、`token_env_var`（默认 PREFLIGHT_AGENT_TOKEN）。不存 token、聊天和源码。文件在使用方工作目录，权限尽可能 0600，必须忽略提交。
+版本 1 的 `.switchboard/connection.json` 使用固定字段：`version: 1`、`server_url`（完整 HTTP MCP URL）、`project_id`、`repo`（服务器授权的仓库标识）、`member`、`token_env_var`（默认 SWITCHBOARD_AGENT_TOKEN）。不存 token、聊天和源码。文件在使用方工作目录，权限尽可能 0600，必须忽略提交。
 
 一次接入产生可持久加载的工作约定，不要求每次复制提示词或项目 ID。Agent 3 交付直接 HTTP 模式；Agent 4 增加使用同一连接文件的 stdio MCP 桥接模式。Agent 6 统一添加 npm scripts 与用户入口。不能把桥接进程伪装成掌握了 Codex 所有消息的监听器。
 

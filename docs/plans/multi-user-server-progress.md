@@ -1,4 +1,4 @@
-# Preflight 多用户服务器改造进度记录
+# Switchboard 多用户服务器改造进度记录
 
 基线提交：`233909f`（`feat(board): display reported model names across work and feedback`）
 实施计划：[multi-user-server.md](multi-user-server.md)
@@ -22,7 +22,7 @@
 | C | C5 对照 A1 清单全量开放工具并补齐双模式回归测试 | 已完成 | `test:isolation-full`（T03–T06）与 12 项传统后端回归测试全部通过 |
 | D | D1 完整前端多用户工作台 | 已完成 | `public/index.html`、`public/style.css`、`public/app.js` 完整支持注册/登录/重置、我的项目/加入的项目、待处理邀请、成员管理、Agent 一次性凭据签发与撤销、账号安全、深链拦截、切号清屏与移动端布局，`test:accounts-ui` 通过 |
 | D | D2 客户端接入向导与模板改造 | 已完成 | `src/client/connection.ts`、`src/client/setup.ts` 绑定 `instance_id` / `user_id` / `membership_id` / `credential_id` / `repo_binding_version`，`accounts` 模式 `AGENTS.md` 去个人化 |
-| D | D3 本地桥接日志与受控执行器多上下文隔离 | 已完成 | `src/client/journal.ts`、`src/client/bridge.ts` 检测账号/项目/凭据/绑定变化立即停止自动重放并抛出 `JournalContextMismatchError`；`scripts/agent-runtime.ts` 支持 `PREFLIGHT_AGENT_TOKEN`；顺带修复 `src/adapter/runtime.ts` `heartbeat()` 竞态；`tests/client-multi-user.test.ts` 通过 |
+| D | D3 本地桥接日志与受控执行器多上下文隔离 | 已完成 | `src/client/journal.ts`、`src/client/bridge.ts` 检测账号/项目/凭据/绑定变化立即停止自动重放并抛出 `JournalContextMismatchError`；`scripts/agent-runtime.ts` 支持 `SWITCHBOARD_AGENT_TOKEN`；顺带修复 `src/adapter/runtime.ts` `heartbeat()` 竞态；`tests/client-multi-user.test.ts` 通过 |
 | D | D4 README、开发文档、部署与使用教程更新 | 已完成 | 新增 `docs/deployment-guide.md`、`docs/user-guide.md`，更新 `README.md`、`docs/development-guide.md`、`docs/mcp-tools.md` |
 | E | E1 生产 Dockerfile、Compose、反代示例、env 模板与运维脚本 | 已完成 | `Dockerfile`、`.dockerignore`、`docker-compose.prod.yml`、`deploy/Caddyfile`、`deploy/nginx.conf.example`、`deploy/.env.prod.example`、`deploy/backup.sh`、`deploy/restore.sh`（Compose 与脚本语法已验证） |
 | E | E2 旧库导入工具、对账、孤儿/异常隔离与恢复演练 | 已完成 | `src/cli/import-legacy.ts`（`npm run import:legacy`）+ `scripts/legacy-import-drill.ts`（`test:import-drill`） |

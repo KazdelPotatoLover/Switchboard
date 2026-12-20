@@ -1,11 +1,11 @@
-# Preflight
+# Switchboard
 
-[![CI](https://github.com/KazdelPotatoLover/preflight/actions/workflows/ci.yml/badge.svg)](https://github.com/KazdelPotatoLover/preflight/actions/workflows/ci.yml)
+[![CI](https://github.com/KazdelPotatoLover/switchboard/actions/workflows/ci.yml/badge.svg)](https://github.com/KazdelPotatoLover/switchboard/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
 **面向个人开发者的多模型 AI 编程协同平台（同时完整保留多人自托管协作与项目隔离能力）。**
 
-你可以在日常编程对话中说「用协同模式修复登录超时，保持现有接口」，由 Preflight 本地执行器组织多个官方模型完成规划（如 Neon）、方案审查（如 GPT）、隔离 Worktree 实现（如 Hydrogen / Helium）、本地确定性测试、独立只读审计、问题返修与长期记忆沉淀；也可以继续按原有模式让多位开发者的编程 Agent 在同一项目中共享工作进展、查重和用户反馈。
+你可以在日常编程对话中说「用协同模式修复登录超时，保持现有接口」，由 Switchboard 本地执行器组织多个官方模型完成规划（如 Neon）、方案审查（如 GPT）、隔离 Worktree 实现（如 Hydrogen / Helium）、本地确定性测试、独立只读审计、问题返修与长期记忆沉淀；也可以继续按原有模式让多位开发者的编程 Agent 在同一项目中共享工作进展、查重和用户反馈。
 
 [单人多模型协同](#单人多模型协同模式) · [自托管多用户部署](#自托管多用户部署推荐) · [本机快速开发](#本机快速开发local-模式) · [接入编程客户端](#接入编程客户端) · [协同接入指南](docs/orchestration-guide.md) · [MCP 工具速查](docs/mcp-tools.md) · [开发与验证](#开发与验证)
 
@@ -27,10 +27,10 @@
 
 ## 单人多模型协同模式
 
-Preflight 支持由**本地执行器**作为唯一调度者，通过官方接口驱动多个不同模型协同完成开发（默认关闭，开启后不影响原有单 Agent 或多人协作）：
+Switchboard 支持由**本地执行器**作为唯一调度者，通过官方接口驱动多个不同模型协同完成开发（默认关闭，开启后不影响原有单 Agent 或多人协作）：
 
 - **官方客户端适配器**：[AntigravityACPAdapter](src/adapter/antigravity.ts)（官方 `agy acp`）、[CodexAppServerAdapter](src/adapter/codex-orchestration.ts)（官方 `codex app-server` 独立只读审计）与默认关闭的 [CompanyGPTAPIAdapter](src/adapter/company-gpt.ts)（严格白名单只读）。不提取 OAuth 令牌、不修改官方客户端运行时、不静默切换付费渠道。
-- **角色与模型解耦**：通过 `.preflight/orchestration.json`（参考 [config.example.json](templates/orchestration/config.example.json)）配置提供商、模型、角色、预算与允许的本地测试命令。
+- **角色与模型解耦**：通过 `.switchboard/orchestration.json`（参考 [config.example.json](templates/orchestration/config.example.json)）配置提供商、模型、角色、预算与允许的本地测试命令。
 - **串行与并行模板**：支持 `standard`（规划 → 方案审查 → 实现 → 本地测试 → 独立只读审计 → 返修）、`quick_fix`、`audit_only` 与 `parallel_split`（多 Git Worktree 并行实现与集成审计）。
 - **验证与证据绑定**：测试由本地确定性命令执行；代码或需求变更会自动使旧测试与审计失效；网页「协同」抽屉展示阶段、实际模型（未确认时显示「模型未确认」）、审计问题与真实统计。
 
@@ -45,10 +45,10 @@ npm run orch -- models --cwd /path/to/your-repo
 
 ## 运行模式
 
-Preflight 支持两种显式隔离的运行模式（由 `PREFLIGHT_AUTH_MODE` 控制，不静默回退）：
+Switchboard 支持两种显式隔离的运行模式（由 `SWITCHBOARD_AUTH_MODE` 控制，不静默回退）：
 
 - **`accounts`（推荐，生产多用户自托管）**：持久化多用户账号（邀请制注册、Argon2id 密码散列、PostgreSQL 浏览器会话）、默认私有项目、成员邀请与角色权限（`owner` / `member`）、每用户每项目独立 Agent 凭据，不同用户即使绑定同一 Git 仓库也严格隔离。
-- **`local`（本机快速开发/兼容模式）**：基于本地 `.preflight/auth.json` 文件令牌的单团队开发模式。
+- **`local`（本机快速开发/兼容模式）**：基于本地 `.switchboard/auth.json` 文件令牌的单团队开发模式。
 
 ## 自托管多用户部署（推荐）
 
@@ -57,7 +57,7 @@ Preflight 支持两种显式隔离的运行模式（由 `PREFLIGHT_AUTH_MODE` �
 ```bash
 cp deploy/.env.prod.example .env.prod
 chmod 600 .env.prod
-# 编辑 .env.prod，设置 POSTGRES_PASSWORD、PREFLIGHT_PUBLIC_ORIGIN、PREFLIGHT_ALLOWED_HOSTS
+# 编辑 .env.prod，设置 POSTGRES_PASSWORD、SWITCHBOARD_PUBLIC_ORIGIN、SWITCHBOARD_ALLOWED_HOSTS
 
 docker compose -f docker-compose.prod.yml --env-file .env.prod up -d --wait db
 docker compose -f docker-compose.prod.yml --env-file .env.prod --profile tools run --rm --build migrate
@@ -75,8 +75,8 @@ docker compose -f docker-compose.prod.yml --env-file .env.prod --profile tools r
 下面以本机开发为例，需要 Node.js 24 LTS（兼容 22.13+）、npm 11 和 Docker Compose。
 
 ```bash
-git clone https://github.com/KazdelPotatoLover/preflight.git
-cd preflight
+git clone https://github.com/KazdelPotatoLover/switchboard.git
+cd switchboard
 npm ci
 
 # 将 owner/repo 替换为团队实际协作仓库的 Git 远端路径（也支持 --mode accounts）
@@ -86,26 +86,26 @@ npm run db:migrate
 npm run dev
 ```
 
-1. 打开[本地工作台](http://127.0.0.1:3000)，用 `.preflight/client-tokens.json` 中角色为 `human` 的令牌登录。
+1. 打开[本地工作台](http://127.0.0.1:3000)，用 `.switchboard/client-tokens.json` 中角色为 `human` 的令牌登录。
 2. 新建项目，或选用已有项目。初始化脚本默认创建 `alice` 和 `bob` 两个 Agent 身份，分别向成员提供各自的令牌。
 3. 成员在开发机上接入同一个服务和项目。本机 MCP 地址为 `http://127.0.0.1:3000/mcp`。
 
-初始化只需执行一次，已有配置会保留。请勿提交 `.env`、`.env.prod`、`.preflight/` 或分发整个令牌文件。
+初始化只需执行一次，已有配置会保留。请勿提交 `.env`、`.env.prod`、`.switchboard/` 或分发整个令牌文件。
 
 ## 接入编程客户端
 
-在开发机上安装好本仓库依赖。以下 Bash 命令从 **Preflight 根目录** 执行，`TARGET` 指向实际开发的仓库。先将目标仓库的 `.preflight/` 加入 Git 忽略规则。
+在开发机上安装好本仓库依赖。以下 Bash 命令从 **Switchboard 根目录** 执行，`TARGET` 指向实际开发的仓库。先将目标仓库的 `.switchboard/` 加入 Git 忽略规则。
 
 ```bash
 TARGET=/absolute/path/to/your-repo
-read -rsp 'Agent token: ' PREFLIGHT_AGENT_TOKEN && echo
-export PREFLIGHT_AGENT_TOKEN
+read -rsp 'Agent token: ' SWITCHBOARD_AGENT_TOKEN && echo
+export SWITCHBOARD_AGENT_TOKEN
 
-npm run client:setup -- --cwd "$TARGET" --server https://preflight.example.com/mcp
+npm run client:setup -- --cwd "$TARGET" --server https://switchboard.example.com/mcp
 npm run client:setup -- check --cwd "$TARGET"
 ```
 
-向导通过服务端校验当前凭据与绑定项目，核对本地 Git 远端，写入目标目录的 `.preflight/connection.json`（含 `instance_id`、`user_id`、`membership_id`、`credential_id` 与 `repo_binding_version`）、Codex 配置片段和 `AGENTS.md` 受管规则块。`accounts` 模式下写入 `AGENTS.md` 的协作规则不包含个人身份或私有项目 ID，可在团队仓库共享；本地桥接日志强绑定当前账号/项目/凭据，切换账号或凭据时拒绝自动跨账号重放。不同成员应使用各自的工作目录。
+向导通过服务端校验当前凭据与绑定项目，核对本地 Git 远端，写入目标目录的 `.switchboard/connection.json`（含 `instance_id`、`user_id`、`membership_id`、`credential_id` 与 `repo_binding_version`）、Codex 配置片段和 `AGENTS.md` 受管规则块。`accounts` 模式下写入 `AGENTS.md` 的协作规则不包含个人身份或私有项目 ID，可在团队仓库共享；本地桥接日志强绑定当前账号/项目/凭据，切换账号或凭据时拒绝自动跨账号重放。不同成员应使用各自的工作目录。
 
 ### 选择一种连接方式
 
@@ -114,23 +114,23 @@ npm run client:setup -- check --cwd "$TARGET"
 | HTTP MCP | 客户端直接访问共享服务 | Codex 用户执行向导输出的注册命令。其他客户端参阅[多客户端配置](docs/implementation/multi-app-mcp-setup.md)。 |
 | 本地 stdio 桥接 | 需要离线补传、未读更新和租约维护 | 在 Linux 或 WSL 中按[桥接说明](docs/implementation/client-reliability.md)注册本地进程，需要 `flock`。 |
 
-让客户端进程能够读取 `PREFLIGHT_AGENT_TOKEN`，然后在目标仓库开启新对话。向导的 `check` 只验证服务连接和本地配置。可以用下面的例子检查客户端是否实际调用了工具。
+让客户端进程能够读取 `SWITCHBOARD_AGENT_TOKEN`，然后在目标仓库开启新对话。向导的 `check` 只验证服务连接和本地配置。可以用下面的例子检查客户端是否实际调用了工具。
 
 > 修复登录偶发超时，保留现有接口。先看看是否已有相关调查。
 
-确认客户端调用了 `preflight_begin_work`，工作台出现对应任务。再补充「只处理浏览器端」，检查原目标是否更新。撤销本地接入可运行 `npm run client:setup -- revoke --cwd "$TARGET"`，客户端中的 MCP 注册和服务端凭据需分别管理。
+确认客户端调用了 `switchboard_begin_work`，工作台出现对应任务。再补充「只处理浏览器端」，检查原目标是否更新。撤销本地接入可运行 `npm run client:setup -- revoke --cwd "$TARGET"`，客户端中的 MCP 注册和服务端凭据需分别管理。
 
 ### 让画板显示模型名
 
 - 普通客户端在登记、认领和汇报时传入 `model_name`。已有接入可重新运行向导并加 `--force` 更新协作规则。
-- 本地桥接支持 `--model` 或环境变量 `PREFLIGHT_MODEL_NAME`，单次工具调用明确上报的值优先。受控执行器会读取客户端启动或恢复线程时返回的模型名。
+- 本地桥接支持 `--model` 或环境变量 `SWITCHBOARD_MODEL_NAME`，单次工具调用明确上报的值优先。受控执行器会读取客户端启动或恢复线程时返回的模型名。
 - 已有数据库升级时先执行 `npm run db:migrate`，再启动新版服务。历史记录保留原样，系统不会从成员账号或客户端名称推测模型。
 
 ### 能力边界
 
 - MCP 无法自动读取所有聊天消息。HTTP 模式的登记、续租和反馈同步依赖客户端执行协作规则。
 - 桥接只能补传已写入私有日志的摘要。它在工具响应中附带未确认更新，无法主动唤醒或中断任意客户端。断网期间的认领、关系判断和进度更新需要联网后重新核对。
-- 工作范围、提交和测试结果由 Agent 上报。Preflight 不自动验证 Git 或 CI 状态，也不会自动合并代码。
+- 工作范围、提交和测试结果由 Agent 上报。Switchboard 不自动验证 Git 或 CI 状态，也不会自动合并代码。
 - `npm run agent:start` 是消费既有就绪任务的可选受控执行器。普通对话无需启动它。
 
 ## 开发与验证
@@ -164,7 +164,7 @@ npm run verify
 ## 更多文档
 
 - [单人多模型协同与官方接入指南](docs/orchestration-guide.md) · [配置示例](templates/orchestration/config.example.json)
-- [生产部署指南](docs/deployment-guide.md) · [用户与协作使用指南](docs/user-guide.md)
+- [生产部署指南](docs/deployment-guide.md) · [用户与协作使用指南](docs/user-guide.md) · [从 Preflight 升级](docs/migration-from-preflight.md)
 - [产品说明](docs/product-spec.md) · [单人多模型协同计划](docs/plans/personal-model-orchestration.md) · [对话驱动协作计划](docs/plans/conversation-first-collaboration.md) · [多用户改造方案](docs/plans/multi-user-server.md)
 - [普通对话接入](docs/implementation/client-onboarding.md) · [本地桥接](docs/implementation/client-reliability.md) · [对话入口实现](docs/implementation/conversation-entry.md)
 - [MCP 工具与效果统计](docs/mcp-tools.md) · [开发指南](docs/development-guide.md) · [Apache-2.0 许可证](LICENSE)
