@@ -1,4 +1,4 @@
-# Production single-server deployment for Preflight (accounts mode).
+# Production single-server deployment for Switchboard (accounts mode).
 # Copy deploy/.env.prod.example to .env.prod, fill secrets, then run:
 #   docker compose -f docker-compose.prod.yml --env-file .env.prod up -d postgres
 #   docker compose -f docker-compose.prod.yml --env-file .env.prod run --rm migrate
@@ -9,8 +9,8 @@ services:
     image: postgres:16.6-alpine
     restart: unless-stopped
     environment:
-      POSTGRES_DB: ${POSTGRES_DB:-preflight}
-      POSTGRES_USER: ${POSTGRES_USER:-preflight}
+      POSTGRES_DB: ${POSTGRES_DB:-switchboard}
+      POSTGRES_USER: ${POSTGRES_USER:-switchboard}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env.prod}
     command:
       - postgres
@@ -21,11 +21,11 @@ services:
       - -c
       - lock_timeout=5000
     volumes:
-      - preflight-prod-db:/var/lib/postgresql/data
+      - switchboard-prod-db:/var/lib/postgresql/data
     networks:
-      - preflight-internal
+      - switchboard-internal
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-preflight} -d ${POSTGRES_DB:-preflight}"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-switchboard} -d ${POSTGRES_DB:-switchboard}"]
       interval: 5s
       timeout: 3s
       retries: 20
@@ -43,7 +43,7 @@ services:
       DATABASE_URL: ${DATABASE_MIGRATE_URL:-${DATABASE_URL:?Set DATABASE_URL in .env.prod}}
     command: ["node", "dist/src/db/migrate.js"]
     networks:
-      - preflight-internal
+      - switchboard-internal
     read_only: true
     security_opt:
       - no-new-privileges:true
@@ -61,7 +61,7 @@ services:
       DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL in .env.prod}
     entrypoint: ["node", "dist/src/cli/admin.js"]
     networks:
-      - preflight-internal
+      - switchboard-internal
     read_only: true
     security_opt:
       - no-new-privileges:true
@@ -76,17 +76,17 @@ services:
         condition: service_healthy
     environment:
       NODE_ENV: production
-      PREFLIGHT_AUTH_MODE: accounts
+      SWITCHBOARD_AUTH_MODE: accounts
       DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL in .env.prod}
-      PREFLIGHT_HOST: 0.0.0.0
-      PREFLIGHT_PORT: 3000
-      PREFLIGHT_PUBLIC_URL: ${PREFLIGHT_PUBLIC_URL:?Set PREFLIGHT_PUBLIC_URL (https://...)}
-      PREFLIGHT_ALLOWED_HOSTS: ${PREFLIGHT_ALLOWED_HOSTS:?Set PREFLIGHT_ALLOWED_HOSTS}
-      PREFLIGHT_INSTANCE_ID: ${PREFLIGHT_INSTANCE_ID:?Set PREFLIGHT_INSTANCE_ID (UUID)}
-      PREFLIGHT_SECURE_COOKIES: "true"
-      PREFLIGHT_TRUST_PROXY: "true"
+      SWITCHBOARD_HOST: 0.0.0.0
+      SWITCHBOARD_PORT: 3000
+      SWITCHBOARD_PUBLIC_URL: ${SWITCHBOARD_PUBLIC_URL:?Set SWITCHBOARD_PUBLIC_URL (https://...)}
+      SWITCHBOARD_ALLOWED_HOSTS: ${SWITCHBOARD_ALLOWED_HOSTS:?Set SWITCHBOARD_ALLOWED_HOSTS}
+      SWITCHBOARD_INSTANCE_ID: ${SWITCHBOARD_INSTANCE_ID:?Set SWITCHBOARD_INSTANCE_ID (UUID)}
+      SWITCHBOARD_SECURE_COOKIES: "true"
+      SWITCHBOARD_TRUST_PROXY: "true"
     networks:
-      - preflight-internal
+      - switchboard-internal
     read_only: true
     tmpfs:
       - /tmp
@@ -100,22 +100,22 @@ services:
       app:
         condition: service_healthy
     environment:
-      PREFLIGHT_DOMAIN: ${PREFLIGHT_DOMAIN:?Set PREFLIGHT_DOMAIN}
+      SWITCHBOARD_DOMAIN: ${SWITCHBOARD_DOMAIN:?Set SWITCHBOARD_DOMAIN}
     ports:
       - "80:80"
       - "443:443"
     volumes:
       - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
-      - preflight-caddy-data:/data
-      - preflight-caddy-config:/config
+      - switchboard-caddy-data:/data
+      - switchboard-caddy-config:/config
     networks:
-      - preflight-internal
+      - switchboard-internal
 
 networks:
-  preflight-internal:
+  switchboard-internal:
     driver: bridge
 
 volumes:
-  preflight-prod-db:
-  preflight-caddy-data:
-  preflight-caddy-config:
+  switchboard-prod-db:
+  switchboard-caddy-data:
+  switchboard-caddy-config:

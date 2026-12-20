@@ -10,7 +10,7 @@
   }
 }
 
-{$PREFLIGHT_DOMAIN} {
+{$SWITCHBOARD_DOMAIN} {
   encode zstd gzip
 
   # Privacy-preserving access logging: redact sensitive headers and drop query strings.

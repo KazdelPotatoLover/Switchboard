@@ -1,12 +1,12 @@
 # Nginx HTTPS reverse proxy example for teams already operating Nginx.
-# Replace preflight.example.com and certificate paths with your real values.
+# Replace switchboard.example.com and certificate paths with your real values.
 
 server {
     listen 443 ssl http2;
-    server_name preflight.example.com;
+    server_name switchboard.example.com;
 
-    ssl_certificate     /etc/letsencrypt/live/preflight.example.com/fullchain.pem;
-    ssl_certificate_key /etc/letsencrypt/live/preflight.example.com/privkey.pem;
+    ssl_certificate     /etc/letsencrypt/live/switchboard.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/switchboard.example.com/privkey.pem;
     ssl_protocols       TLSv1.2 TLSv1.3;
 
     client_max_body_size 300k;

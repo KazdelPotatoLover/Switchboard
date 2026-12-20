@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Restore a Preflight PostgreSQL backup and invalidate active sessions/tickets per Section 6.2.
+# Restore a Switchboard PostgreSQL backup and invalidate active sessions/tickets per Section 6.2.
 # Usage:
-#   BACKUP_PASSPHRASE='...' ./deploy/restore.sh /path/to/preflight-YYYYMMDDTHHMMSSZ.dump.enc
+#   BACKUP_PASSPHRASE='...' ./deploy/restore.sh /path/to/switchboard-YYYYMMDDTHHMMSSZ.dump.enc
 set -euo pipefail
 
 if [[ $# -lt 1 ]]; then
@@ -12,8 +12,8 @@ fi
 BACKUP_FILE="$1"
 COMPOSE_FILE="${COMPOSE_FILE:-docker-compose.prod.yml}"
 ENV_FILE="${ENV_FILE:-.env.prod}"
-PG_USER="${POSTGRES_USER:-preflight}"
-PG_DB="${POSTGRES_DB:-preflight}"
+PG_USER="${POSTGRES_USER:-switchboard}"
+PG_DB="${POSTGRES_DB:-switchboard}"
 
 if [[ ! -f "$BACKUP_FILE" ]]; then
   echo "Backup file not found: $BACKUP_FILE" >&2
