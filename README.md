@@ -3,11 +3,11 @@
 [![CI](https://github.com/KazdelPotatoLover/preflight/actions/workflows/ci.yml/badge.svg)](https://github.com/KazdelPotatoLover/preflight/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
-**让不同开发者的编程 Agent 在同一个项目里共享工作进展、调查结果和用户反馈。**
+**面向个人开发者的多模型 AI 编程协同平台（同时完整保留多人自托管协作与项目隔离能力）。**
 
-两个人分别在自己的编程客户端里说「修复登录超时」和「排查连接池耗尽」。如果两项调查发现了相同的错误指纹，Preflight 会把匹配依据交给双方 Agent，帮助它们协调分工或复用已有结果。两个人可以留在各自的对话里，省去来回转述。
+你可以在日常编程对话中说「用协同模式修复登录超时，保持现有接口」，由 Preflight 本地执行器组织多个官方模型完成规划（如 Neon）、方案审查（如 GPT）、隔离 Worktree 实现（如 Hydrogen / Helium）、本地确定性测试、独立只读审计、问题返修与长期记忆沉淀；也可以继续按原有模式让多位开发者的编程 Agent 在同一项目中共享工作进展、查重和用户反馈。
 
-[自托管多用户部署](#自托管多用户部署推荐) · [本机快速开发](#本机快速开发local-模式) · [接入编程客户端](#接入编程客户端) · [使用指南](docs/user-guide.md) · [MCP 工具速查](docs/mcp-tools.md) · [开发与验证](#开发与验证)
+[单人多模型协同](#单人多模型协同模式) · [自托管多用户部署](#自托管多用户部署推荐) · [本机快速开发](#本机快速开发local-模式) · [接入编程客户端](#接入编程客户端) · [协同接入指南](docs/orchestration-guide.md) · [MCP 工具速查](docs/mcp-tools.md) · [开发与验证](#开发与验证)
 
 ![协作画板示例，按模型查看登录服务的分工、依赖和用户反馈的采用情况](docs/assets/collaboration-board.png)
 
@@ -24,6 +24,24 @@
 | 汇报结果 | 关联提交、验证命令和验收证据。网页展示协作关系、风险与事件记录。 |
 
 网页主要用于账号与项目管理、邀请协作成员、签发个人 Agent 凭据以及观察协作进展。日常开工无需手填目标、设置就绪状态或人工拆任务。涉及相互矛盾的用户要求时，各自的 Agent 回到原对话澄清。
+
+## 单人多模型协同模式
+
+Preflight 支持由**本地执行器**作为唯一调度者，通过官方接口驱动多个不同模型协同完成开发（默认关闭，开启后不影响原有单 Agent 或多人协作）：
+
+- **官方客户端适配器**：[AntigravityACPAdapter](src/adapter/antigravity.ts)（官方 `agy acp`）、[CodexAppServerAdapter](src/adapter/codex-orchestration.ts)（官方 `codex app-server` 独立只读审计）与默认关闭的 [CompanyGPTAPIAdapter](src/adapter/company-gpt.ts)（严格白名单只读）。不提取 OAuth 令牌、不修改官方客户端运行时、不静默切换付费渠道。
+- **角色与模型解耦**：通过 `.preflight/orchestration.json`（参考 [config.example.json](templates/orchestration/config.example.json)）配置提供商、模型、角色、预算与允许的本地测试命令。
+- **串行与并行模板**：支持 `standard`（规划 → 方案审查 → 实现 → 本地测试 → 独立只读审计 → 返修）、`quick_fix`、`audit_only` 与 `parallel_split`（多 Git Worktree 并行实现与集成审计）。
+- **验证与证据绑定**：测试由本地确定性命令执行；代码或需求变更会自动使旧测试与审计失效；网页「协同」抽屉展示阶段、实际模型（未确认时显示「模型未确认」）、审计问题与真实统计。
+
+```bash
+# 初始化并离线诊断本机官方客户端与环境（不消耗模型额度）
+npm run orch -- init --cwd /path/to/your-repo --enable
+npm run orch -- doctor --cwd /path/to/your-repo
+npm run orch -- models --cwd /path/to/your-repo
+```
+
+完整安装、官方客户端（Antigravity / Codex）接入、自然语言控制指令与安全边界见 [单人多模型协同指南](docs/orchestration-guide.md)。
 
 ## 运行模式
 
@@ -131,6 +149,8 @@ npm run verify
 | `npm run build && npm start` | 构建并启动服务 |
 | `npm run admin -- --help` | 运维 CLI（邀请/重置票据、用户启停、紧急移交） |
 | `npm run import:legacy -- --dry-run ...` | 旧版单仓库数据库显式映射导入与对账 |
+| `npm run orch -- --help` | 本机多模型协同 CLI（`init` / `doctor` / `models` / `list` / `status` / `pause` / `cancel` / `correct` / `export`） |
+| `npm run test:orchestration-db && npm run test:orchestration-ui` | 验证多模型编排数据库隔离、运行代次/序号围栏、记忆回写与 Chromium 协同画板 |
 | `npm run test:accounts && npm run test:isolation-full` | 验证多用户认证、项目权限、同仓库严格隔离与可靠投递 |
 | `npm run test:accounts-ui` | Chromium 多用户登录/注册/项目/成员/凭据与切换隔离测试 |
 | `npm run test:import-drill && npm run test:security-load` | 旧库导入演练、反向代理安全边界与 10 账号并发基准 |
@@ -143,7 +163,8 @@ npm run verify
 
 ## 更多文档
 
+- [单人多模型协同与官方接入指南](docs/orchestration-guide.md) · [配置示例](templates/orchestration/config.example.json)
 - [生产部署指南](docs/deployment-guide.md) · [用户与协作使用指南](docs/user-guide.md)
-- [产品说明](docs/product-spec.md) · [对话驱动协作计划](docs/plans/conversation-first-collaboration.md) · [多用户改造方案](docs/plans/multi-user-server.md)
+- [产品说明](docs/product-spec.md) · [单人多模型协同计划](docs/plans/personal-model-orchestration.md) · [对话驱动协作计划](docs/plans/conversation-first-collaboration.md) · [多用户改造方案](docs/plans/multi-user-server.md)
 - [普通对话接入](docs/implementation/client-onboarding.md) · [本地桥接](docs/implementation/client-reliability.md) · [对话入口实现](docs/implementation/conversation-entry.md)
 - [MCP 工具与效果统计](docs/mcp-tools.md) · [开发指南](docs/development-guide.md) · [Apache-2.0 许可证](LICENSE)

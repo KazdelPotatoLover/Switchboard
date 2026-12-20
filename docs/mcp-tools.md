@@ -19,6 +19,7 @@
 | `preflight_manage_work` | 修改任务定义、子任务验收与同项目依赖 |
 | `preflight_manage_claim` | 认领、续期或释放任务主责任租约（含高置信重复协调与 `same_work` 检查） |
 | `preflight_search_findings` | 按时间排序与游标分页检索历史知识及纠正链 |
+| `preflight_report_run` | 本地多模型执行器上报脱敏协同运行状态、步骤实际模型归属、代次/序号围栏事件与原子完成 |
 | `preflight_register_goal` | 登记团队目标及验收条件 |
 | `preflight_start_work` | 在既有目标下提议/认领子任务，或显式加入已有工作 |
 | `preflight_get_context` | 读取目标、相关工作（含已完成复用指引）、相关性排序知识、关系与协商 |
@@ -28,6 +29,16 @@
 | `preflight_review_decision` | 受影响工作提交接受/异议与证据，达成一致后自动记录共识 |
 
 所有写工具必须带 UUID `request_id`，同一操作重试复用该 ID。带乐观锁的操作需提供 `expected_version`。MCP 不提供人类裁决工具。
+
+### 本地桥接专属协同控制工具（仅本机启用时暴露，不透传服务端）
+
+当目标仓库的 `.preflight/orchestration.json` 设置 `"enabled": true` 且当前进程并非被编排的子 Agent（`PREFLIGHT_ORCHESTRATION_SUBAGENT !== '1'`）时，本地 stdio 桥接额外提供以下 3 个工具：
+
+| 本地桥接工具 | 用途 |
+| --- | --- |
+| `preflight_run_start` | 为已通过 `preflight_begin_work` 登记的 `change_id` 启动本地多模型协同运行，立即返回 `run_id`（拒绝入口仍持有主租约时启动） |
+| `preflight_run_status` | 查询本地协同运行阶段、各步骤实际模型、预算使用、候选分支与增量事件 |
+| `preflight_run_control` | 提交 `pause` / `resume` / `cancel` / `correct` / `switch_role_model` 控制指令（要求 `expected_control_version`） |
 
 ## 模型名与成员身份
 

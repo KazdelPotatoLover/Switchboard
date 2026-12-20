@@ -413,3 +413,14 @@ Project/Atlas 增加 `reliability`：每实例心跳、失联标记、未确认�
 - `src/client/connection.ts`、`src/client/setup.ts`、`src/client/journal.ts`、`src/client/bridge.ts` 将连接配置与离线日志绑定完整服务端身份上下文；检测到账号、项目、凭据或 `repo_binding_version` 变化时立即中止自动重放并抛出 `JournalContextMismatchError`。
 - 生产部署文件位于 `Dockerfile`、`docker-compose.prod.yml` 与 `deploy/`（Caddy/Nginx、`.env.prod.example`、`backup.sh`、`restore.sh`），运维 CLI 为 `src/cli/admin.ts`，旧库显式迁移 CLI 为 `src/cli/import-legacy.ts`。
 - 新增多用户验证入口：`test:isolation`、`test:accounts`、`test:isolation-full`、`test:accounts-ui`、`test:import-drill`、`test:security-load`，已全部纳入 `npm run verify` 与 CI。
+
+## 16. 单人多模型协同编排架构
+
+- **本地执行器与服务端分离**：`src/orchestration/`（`types.ts`、`config.ts`、`diagnostics.ts`、`workspace.ts`、`journal.ts`、`parallel.ts`、`engine.ts`、`server-reporter.ts`、`controller.ts`）负责全部调度、工作树管理、本地确定性测试与状态机；服务端通过增量迁移 `migrations/011_workflow_orchestration.sql`（`workflow_runs`、`workflow_steps`、`workflow_events`，复合外键与单工作唯一活跃运行索引）和 `src/domain/orchestration.ts` 持久化脱敏运行记录、步骤实际模型归属与效果统计。
+- **统一适配器层**：
+  - `src/adapter/antigravity.ts`（`AntigravityACPAdapter`）：基于官方 `agy acp` JSON-RPC 2.0，校验 `configOptions` 模型匹配与 `session/request_permission` 权限围栏。
+  - `src/adapter/codex-orchestration.ts` + `src/adapter/codex.ts`（`CodexAppServerAdapter`）：基于官方 `codex app-server`，对只读审查/审计线程显式下发 `sandbox: "read-only"` 且零 `writable_roots`。
+  - `src/adapter/company-gpt.ts`（`CompanyGPTAPIAdapter`）：默认关闭，严格仅允许白名单项目与只读审查，发送前自动脱敏，绝不作为个人额度自动回退。
+  - `src/adapter/env.ts`：子进程环境变量清洗（剥离 `PREFLIGHT_AGENT_TOKEN`、密钥与控制变量，注入 `PREFLIGHT_ORCHESTRATION_SUBAGENT=1` 防递归）。
+- **桥接与 REST/UI**：启用本地 `.preflight/orchestration.json` 时，`src/client/bridge.ts` 额外在本地暴露 `preflight_run_start`、`preflight_run_status`、`preflight_run_control`（不透传上游，子 Agent 中禁止调用）；服务端提供只读脱敏接口 `GET /api/v1/projects/:id/runs`、`GET /api/v1/projects/:id/runs/:runId`（含 ETag 304 与发起人隐私边界）与 `GET /api/v1/projects/:id/orchestration/stats`，由工作台「协同」抽屉展示。
+- **自动化验收**：模拟协议与状态机单测（`tests/orchestration-config.test.ts`、`tests/adapters-orchestration.test.ts`、`tests/workspace-isolation.test.ts`、`tests/orchestration-engine.test.ts`、`tests/orchestration-bridge.test.ts`）与真实 PostgreSQL/Chromium 集成测试（`test:orchestration-db`、`test:orchestration-ui`）已纳入 `npm run verify`。
