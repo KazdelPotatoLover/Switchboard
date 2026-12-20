@@ -1,6 +1,7 @@
 # Preflight 多模型协同第二轮稳定性修复报告（Round 2）
 
 - **审查基线**：`7d9186c`
+- **后续第三轮稳定性修复报告（R10–R18 + 迁移 014 + 统一控制/恢复状态机）**：[orchestration-stability-round3.md](orchestration-stability-round3.md)
 - **关联进度文档**：[orchestration-repair-progress.md](orchestration-repair-progress.md)、[personal-model-orchestration-progress.md](personal-model-orchestration-progress.md)
 - **使用指南**：[orchestration-guide.md](../orchestration-guide.md)
 - **当前验证边界说明**：

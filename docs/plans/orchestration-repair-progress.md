@@ -3,8 +3,9 @@
 - **审计基线**：`4a5c5a0`
 - **修复计划**：[orchestration-repair-plan.md](orchestration-repair-plan.md)
 - **第二轮稳定性修复报告（R04–R09 + 迁移 013 + 领域/证据/恢复加固）**：[orchestration-stability-round2.md](orchestration-stability-round2.md)
+- **第三轮稳定性修复报告（R10–R18 + 迁移 014 + 统一控制/恢复状态机 + 组合场景 A–I）**：[orchestration-stability-round3.md](orchestration-stability-round3.md)
 - **原进度报告**：[personal-model-orchestration-progress.md](personal-model-orchestration-progress.md)
-- **当前总体状态**：**第一轮 F1–F8（R01–R03）与第二轮稳定性修复（R04–R09 + 迁移 013 + 领域/证据/恢复加固）均已完成并通过自动化验证**；全量 29 步 `npm run verify` 退出码 `0`（耗时 `3m6s`）。真实官方模型额度调用按边界约束未执行，保留在“尚未完成真实模型验证”清单中。
+- **当前总体状态**：**第一轮 F1–F8（R01–R03）、第二轮（R04–R09 + 迁移 013）与第三轮（R10–R18 + 迁移 014 + 领域/控制/恢复/容量全面加固 + 组合场景 A–I）均已完成并通过自动化验证**；全量 30 步 `npm run verify` 退出码 `0`（耗时 `3m44s`），9 项独立复现脚本 9/9 通过，Round 3 套件连续 3/3 次通过。真实官方模型额度调用按边界约束未执行，保留在“尚未完成真实模型验证”清单中。
 
 ---
 
