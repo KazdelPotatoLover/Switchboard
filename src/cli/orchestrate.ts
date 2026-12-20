@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { readConnection } from '../client/connection.js';
 import { createDefaultOrchestrationConfig, loadOrchestrationConfig, ORCHESTRATION_CONFIG_RELATIVE_PATH, sanitizeConfigForWeb } from '../orchestration/config.js';
 import { applyLocalRunControl, getLocalRunStatus } from '../orchestration/controller.js';
+import { syncOfflineRunCancellation } from '../orchestration/control-sync.js';
 import { runOfflineDiagnostics } from '../orchestration/diagnostics.js';
 import { createAdaptersFromConfig, OrchestrationEngine } from '../orchestration/engine.js';
 import { loadRunJournal } from '../orchestration/journal.js';
@@ -149,6 +150,11 @@ async function main() {
       throw new Error('--run-id and positive integer --control-version are required');
     }
     const scopeStr = strFlag(flags, 'scope');
+    let token: string | undefined;
+    try {
+      const conn = readConnection(cwd);
+      token = process.env[conn.token_env_var]?.trim() ?? process.env.PREFLIGHT_AGENT_TOKEN?.trim() ?? undefined;
+    } catch { /* local-only */ }
     const result = applyLocalRunControl({
       cwd,
       run_id: runId,
@@ -156,6 +162,8 @@ async function main() {
       expected_control_version: cv,
       request_id: randomUUID(),
       reason: strFlag(flags, 'reason') || undefined,
+      token,
+      spawnWorker: subcommand !== 'cancel',
       ...(subcommand === 'correct'
         ? {
           correction: {
@@ -166,6 +174,19 @@ async function main() {
         }
         : {}),
     });
+    if (subcommand === 'cancel' && result.state === 'cancelling') {
+      const synced = await syncOfflineRunCancellation({ cwd, runId, token });
+      console.log(JSON.stringify({ ...result, state: synced.state, server_synced: synced.synced, sync_error: synced.error }, null, 2));
+      return;
+    }
+    console.log(JSON.stringify(result, null, 2));
+    return;
+  }
+
+  if (subcommand === 'sync-cancel') {
+    const runId = strFlag(flags, 'run-id');
+    if (!runId) throw new Error('--run-id is required');
+    const result = await syncOfflineRunCancellation({ cwd, runId });
     console.log(JSON.stringify(result, null, 2));
     return;
   }

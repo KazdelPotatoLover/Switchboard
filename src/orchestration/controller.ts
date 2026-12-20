@@ -160,6 +160,7 @@ export function launchLocalOrchestrationRun(
     run_epoch: 1,
     control_version: 1,
     requirement_version: input.expected_requirement_version ?? 1,
+    task_definition_version: 1,
     expected_requirement_version: input.expected_requirement_version,
     base_sha: '0000000',
     candidate_branch: null,
@@ -183,6 +184,8 @@ export function launchLocalOrchestrationRun(
     events: [],
     pending_controls: [],
     pending_memory_writes: [],
+    parallel_subtasks: [],
+    pending_server_cancel: null,
     pending_completion: null,
     delivery_report: null,
     started_at: nowIso,
@@ -314,15 +317,52 @@ export function applyLocalRunControl(input: LocalRunControlInput) {
   });
 
   const ownerAlive = isPidAlive(journal.owner_pid);
+  let cancelSyncSpawned = false;
 
   // Only mutate journal directly if NO live executor process owns it!
   if (!ownerAlive && !duplicate) {
-    if (input.action === 'cancel' && ['queued', 'paused', 'waiting_input', 'recovery_required'].includes(journal.state)) {
-      journal.control_version += 1;
-      journal.state = 'cancelled';
-      journal.waiting_reason = input.reason ?? 'Cancelled by user';
-      journal.completed_at = new Date().toISOString();
-      saveRunJournal(input.cwd, journal);
+    if (input.action === 'cancel' && ['queued', 'paused', 'waiting_input', 'recovery_required', 'cancelling', 'finalizing'].includes(journal.state)) {
+      const reason = input.reason ?? 'Cancelled by user';
+      const hasServerConn = (() => {
+        try {
+          readConnection(input.cwd);
+          return true;
+        } catch {
+          return false;
+        }
+      })();
+      const wasRegisteredOnServer = hasServerConn && !(
+        journal.state === 'queued' &&
+        !journal.executor_session_id &&
+        journal.steps.length === 0 &&
+        journal.events.length === 0
+      );
+      if (wasRegisteredOnServer) {
+        // R07: Do NOT claim final `cancelled` until the server confirms!
+        journal.control_version += 1;
+        journal.state = 'cancelling';
+        journal.waiting_reason = `Cancellation pending server sync: ${reason}`;
+        journal.pending_server_cancel = {
+          request_id: input.request_id,
+          reason,
+          created_at: new Date().toISOString(),
+        };
+        saveRunJournal(input.cwd, journal);
+        if (input.spawnWorker !== false && process.env.PREFLIGHT_ORCH_NO_SPAWN !== '1') {
+          spawnDetachedCli(input.cwd, journal.run_id, [
+            'sync-cancel',
+            '--cwd', resolve(input.cwd),
+            '--run-id', journal.run_id,
+          ], input.token);
+          cancelSyncSpawned = true;
+        }
+      } else {
+        journal.control_version += 1;
+        journal.state = 'cancelled';
+        journal.waiting_reason = reason;
+        journal.completed_at = new Date().toISOString();
+        saveRunJournal(input.cwd, journal);
+      }
     } else if (input.action === 'switch_role_model' && input.role_override && ['queued', 'paused', 'waiting_input'].includes(journal.state)) {
       journal.control_version += 1;
       journal.role_overrides[input.role_override.role] = input.role_override.model_profile;
@@ -346,6 +386,7 @@ export function applyLocalRunControl(input: LocalRunControlInput) {
     queued_control_id: command.id,
     control_status: command.status,
     duplicate,
+    cancel_sync_spawned: cancelSyncSpawned,
     resumed_worker_spawned: !ownerAlive && input.action === 'resume' && input.spawnWorker !== false && process.env.PREFLIGHT_ORCH_NO_SPAWN !== '1',
   };
 }

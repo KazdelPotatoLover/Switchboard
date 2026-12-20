@@ -29,6 +29,7 @@ import {
   isOrchestrationSubagentProcess,
   launchLocalOrchestrationRun,
 } from '../orchestration/controller.js';
+import { syncOfflineRunCancellation } from '../orchestration/control-sync.js';
 import { WORKFLOW_TEMPLATES, type WorkflowTemplateName } from '../orchestration/types.js';
 
 const LOCAL_ORCHESTRATION_TOOLS: Tool[] = [
@@ -522,7 +523,12 @@ export class PreflightStdioBridge {
             ? rawArgs.role_override as { role: string; model_profile: string }
             : undefined,
           token: this.options.token,
+          spawnWorker: action !== 'cancel',
         });
+        if (action === 'cancel' && data.state === 'cancelling') {
+          const synced = await syncOfflineRunCancellation({ cwd: this.options.cwd, runId, token: this.options.token });
+          data.state = synced.state as typeof data.state;
+        }
         const payload = { data, meta: { source: 'preflight-bridge-local', repo: this.connection.repo } };
         return { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload };
       }

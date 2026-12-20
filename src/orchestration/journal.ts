@@ -21,6 +21,7 @@ export const runStepRecordSchema = z.object({
   actual_model: z.string().nullable(),
   model_verified: z.boolean(),
   input_version: z.number().int().positive(),
+  task_definition_version: z.number().int().positive().default(1),
   status: z.enum(['running', 'completed', 'failed', 'interrupted', 'waiting_input', 'skipped']),
   artifact_summary: z.record(z.string(), z.unknown()).default({}),
   candidate_sha: z.string().nullable().default(null),
@@ -83,6 +84,55 @@ export const pendingMemoryWriteSchema = z.object({
 }).strict();
 export type PendingMemoryWrite = z.infer<typeof pendingMemoryWriteSchema>;
 
+export const parallelSubtaskStateSchema = z.object({
+  subtask_id: z.string().min(1),
+  title: z.string().min(1),
+  objective: z.string().min(1),
+  role: z.string().min(1),
+  allowed_write_paths: z.array(z.string()).default([]),
+  criteria_indices: z.array(z.number().int().min(0)).default([]),
+  depends_on: z.array(z.string()).default([]),
+  change_id: z.uuid().nullable().default(null),
+  change_version: z.number().int().positive().nullable().default(null),
+  definition_version: z.number().int().positive().nullable().default(null),
+  goal_definition_version: z.number().int().positive().nullable().default(null),
+  branch_name: z.string().nullable().default(null),
+  subtask_sha: z.string().nullable().default(null),
+  integrated_sha: z.string().nullable().default(null),
+  summary: z.string().nullable().default(null),
+  status: z.enum(['pending', 'running', 'verifying', 'integrated', 'completed', 'failed', 'abandoned']).default('pending'),
+}).strict();
+export type ParallelSubtaskState = z.infer<typeof parallelSubtaskStateSchema>;
+
+export const pendingServerCancelSchema = z.object({
+  request_id: z.uuid(),
+  reason: z.string().max(1000),
+  created_at: z.string(),
+  last_error: z.string().optional(),
+}).strict();
+export type PendingServerCancel = z.infer<typeof pendingServerCancelSchema>;
+
+export const pendingCompletionPayloadSchema = z.object({
+  request_id: z.uuid(),
+  candidate_sha: z.string().min(7),
+  candidate_branch: z.string().nullable().default(null),
+  summary: z.string().min(1),
+  expected_change_version: z.number().int().positive().optional(),
+  requirement_version: z.number().int().positive().optional(),
+  task_definition_version: z.number().int().positive().optional(),
+  test_report: z.record(z.string(), z.unknown()).optional(),
+  delivery: z.record(z.string(), z.unknown()).optional(),
+  completed_subtasks: z.array(z.object({
+    change_id: z.uuid(),
+    expected_version: z.number().int().positive(),
+    subtask_sha: z.string().min(7),
+    summary: z.string().min(1),
+    verification: z.record(z.string(), z.unknown()),
+  }).strict()).default([]),
+  created_at: z.string().optional(),
+}).strict();
+export type PendingCompletionPayload = z.infer<typeof pendingCompletionPayloadSchema>;
+
 export const orchestrationRunJournalSchema = z.object({
   version: z.literal(1),
   run_id: z.uuid(),
@@ -104,6 +154,7 @@ export const orchestrationRunJournalSchema = z.object({
   run_epoch: z.number().int().positive(),
   control_version: z.number().int().positive(),
   requirement_version: z.number().int().positive(),
+  task_definition_version: z.number().int().positive().default(1),
   expected_requirement_version: z.number().int().positive().optional(),
   base_sha: z.string().min(7),
   candidate_branch: z.string().nullable().default(null),
@@ -132,7 +183,9 @@ export const orchestrationRunJournalSchema = z.object({
   events: z.array(runPendingEventSchema).default([]),
   pending_controls: z.array(runControlCommandSchema).default([]),
   pending_memory_writes: z.array(pendingMemoryWriteSchema).default([]),
-  pending_completion: z.record(z.string(), z.unknown()).nullable().default(null),
+  parallel_subtasks: z.array(parallelSubtaskStateSchema).default([]),
+  pending_server_cancel: pendingServerCancelSchema.nullable().default(null),
+  pending_completion: pendingCompletionPayloadSchema.nullable().default(null),
   delivery_report: z.record(z.string(), z.unknown()).nullable().default(null),
   finalize_request_id: z.uuid().optional(),
   started_at: z.string(),

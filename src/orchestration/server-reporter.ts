@@ -28,9 +28,15 @@ export type ServerRunInspection = {
     control_version: number;
     last_event_seq: number;
     requirement_version: number;
+    task_definition_version?: number;
     candidate_sha: string | null;
     candidate_branch: string | null;
   } | null;
+  project_capacity?: {
+    max_primary_tasks: number;
+    active_claims: number;
+    available_slots: number;
+  };
   change: {
     id: string;
     goal_id: string;
@@ -61,6 +67,7 @@ export type ServerRunInspection = {
     subtask_id: string;
     status: string;
     input_version: number;
+    task_definition_version?: number;
     candidate_sha: string | null;
     artifact_summary: Record<string, unknown>;
   }[];
@@ -70,11 +77,52 @@ export type SubtaskLeaseHandle = {
   session_id: string;
   runtime_id: string;
   runtime_epoch: number;
+  runtime_version: number;
+  runtime_expires_at: string;
   change_id: string;
   change_version: number;
+  definition_version: number;
+  goal_definition_version: number;
   lease_id: string;
   lease_epoch: number;
+  lease_expires_at: string;
 };
+
+export type CompletedSubtaskCompletionItem = {
+  change_id: string;
+  expected_version: number;
+  subtask_sha: string;
+  summary: string;
+  verification: {
+    head_sha: string;
+    command: string;
+    result: 'passed';
+    definition_version: number;
+    goal_definition_version: number;
+    criteria: { index: number; passed: boolean; evidence: string }[];
+  };
+};
+
+export class SubtaskCapacityError extends Error {
+  constructor(
+    message: string,
+    public readonly proposedChange?: {
+      change_id: string;
+      change_version: number;
+      definition_version: number;
+      goal_definition_version: number;
+    },
+  ) {
+    super(message);
+    this.name = 'SubtaskCapacityError';
+  }
+}
+
+export function isCapacityError(err: unknown): boolean {
+  if (err instanceof SubtaskCapacityError) return true;
+  const msg = err instanceof Error ? err.message : String(err);
+  return /PROJECT_CAPACITY|CAPACITY_REACHED/i.test(msg);
+}
 
 export interface OrchestrationServerReporter {
   registerAndClaim(params: {
@@ -94,9 +142,22 @@ export interface OrchestrationServerReporter {
     requirement: RequirementSnapshot;
     serverInspection: ServerRunInspection;
   }>;
+  resumeRunEpoch(params: {
+    journal: OrchestrationRunJournal;
+    lease: ServerLeaseHandle;
+  }): Promise<void>;
+  cancelRunOnServer(params: {
+    runId: string;
+    changeId: string;
+    controlVersion: number;
+    reason: string;
+    requestId: string;
+  }): Promise<{ outcome: 'not_registered' | 'cancelled' | 'already_completed'; serverInspection?: ServerRunInspection }>;
   inspectRun(params: { runId: string; changeId: string }): Promise<ServerRunInspection>;
   heartbeat(params: { lease: ServerLeaseHandle; state: 'running' | 'waiting' }): Promise<void>;
   renewLease(params: { changeId: string; lease: ServerLeaseHandle }): Promise<void>;
+  heartbeatSubtask(handle: SubtaskLeaseHandle, state?: 'running' | 'waiting'): Promise<void>;
+  renewSubtaskLease(handle: SubtaskLeaseHandle): Promise<void>;
   releaseLease(params: { changeId: string; lease: ServerLeaseHandle }): Promise<void>;
   reclaimPrimaryLease(params: { changeId: string; lease: ServerLeaseHandle }): Promise<void>;
   syncRunUpdate(journal: OrchestrationRunJournal, step?: RunStepRecord): Promise<void>;
@@ -124,8 +185,11 @@ export interface OrchestrationServerReporter {
     taskAcceptance: string[];
     goalCriteriaIndices: number[];
     allowedWritePaths: string[];
+    existingChangeId?: string | null;
+    existingChangeVersion?: number | null;
     modelName?: string;
   }): Promise<SubtaskLeaseHandle>;
+  reportSubtaskVerifying(handle: SubtaskLeaseHandle, params: { summary: string; branch?: string }): Promise<{ changeVersion: number }>;
   releaseAndCloseSubtask(handle: SubtaskLeaseHandle, status?: 'abandoned' | 'released'): Promise<void>;
   recordFeedbackUse(params: {
     changeId: string;
@@ -152,6 +216,7 @@ export interface OrchestrationServerReporter {
     delivery: DeliveryReportArtifact;
     summary: string;
     requestId: string;
+    completedSubtasks?: CompletedSubtaskCompletionItem[];
   }): Promise<void>;
   closeSession(lease?: ServerLeaseHandle, state?: 'stopped' | 'error' | 'budget_exhausted'): Promise<void>;
 }
@@ -163,7 +228,7 @@ export function isTransientReporterError(err: unknown): boolean {
 
 export function isFatalFenceError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
-  return /RUNTIME_EXPIRED|RUNTIME_STALE|LEASE_REQUIRED|LEASE_EXPIRED|LEASE_CONFLICT|UNAUTHORIZED|FORBIDDEN|CREDENTIAL_REVOKED|HTTP 401|HTTP 403|RUN_STALE_EPOCH|RUN_TERMINAL|STALE_CONTROL_VERSION|IDENTITY_MISMATCH/i.test(msg);
+  return /RUNTIME_EXPIRED|RUNTIME_STALE|LEASE_REQUIRED|LEASE_EXPIRED|LEASE_CONFLICT|UNAUTHORIZED|FORBIDDEN|CREDENTIAL_REVOKED|HTTP 401|HTTP 403|RUN_STALE_EPOCH|INVALID_RUN_EPOCH|STALE_SESSION|RUN_TERMINAL|STALE_CONTROL_VERSION|IDENTITY_MISMATCH/i.test(msg);
 }
 
 function buildRequirementFromServer(params: {
@@ -493,11 +558,27 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
     });
 
     const isAuditOnly = journal.template === 'audit_only';
-    const alreadyDone = inspection.change.status === 'completed' || inspection.run?.state === 'completed';
+    const alreadyDone = inspection.change.status === 'completed' || inspection.run?.state === 'completed' || inspection.run?.state === 'cancelled';
     let changeVersion = inspection.change.version;
     let leaseId: string | undefined;
     let leaseEpoch: number | undefined;
     let leaseExpiresAt: string | undefined;
+
+    // If goal definition moved ahead of change.goal_definition_version while paused, sync work definition first before claiming!
+    let changeDefVersion = inspection.change.definition_version;
+    let goalDefVersion = inspection.change.goal_definition_version;
+    if (!isAuditOnly && !alreadyDone && inspection.change.lifecycle === 'managed' && inspection.change.goal_definition_version !== inspection.goal.definition_version) {
+      const synced = await this.call<{ change: { version: number; definition_version: number; goal_definition_version: number } }>('preflight_manage_work', {
+        change_id: journal.change_id,
+        expected_version: changeVersion,
+        session_id: openedSession.session.id,
+        runtime_id: openedSession.runtime.instance_id,
+        runtime_epoch: openedSession.runtime.epoch,
+      });
+      changeVersion = synced.change.version;
+      changeDefVersion = synced.change.definition_version;
+      goalDefVersion = synced.change.goal_definition_version;
+    }
 
     if (!isAuditOnly && !alreadyDone && inspection.change.lifecycle === 'managed') {
       const claimed = await this.call<{
@@ -506,7 +587,7 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
       }>('preflight_manage_claim', {
         operation: 'claim',
         change_id: journal.change_id,
-        expected_version: inspection.change.version,
+        expected_version: changeVersion,
         session_id: openedSession.session.id,
         runtime_id: openedSession.runtime.instance_id,
         runtime_epoch: openedSession.runtime.epoch,
@@ -537,8 +618,8 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
       lease_epoch: leaseEpoch,
       lease_expires_at: leaseExpiresAt,
       change_version: changeVersion,
-      definition_version: inspection.change.definition_version,
-      goal_definition_version: inspection.goal.definition_version,
+      definition_version: changeDefVersion,
+      goal_definition_version: goalDefVersion,
       goal_version: inspection.goal.version,
     };
     this.activeLease = lease;
@@ -546,12 +627,71 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
     const requirement = buildRequirementFromServer({
       projectId: journal.project_id,
       goal: inspection.goal,
-      change: inspection.change,
+      change: { ...inspection.change, version: changeVersion, definition_version: changeDefVersion, goal_definition_version: goalDefVersion },
       relatedWorkIds,
       relevantFeedback,
     });
 
     return { lease, requirement, serverInspection: inspection };
+  }
+
+  async resumeRunEpoch(params: { journal: OrchestrationRunJournal; lease: ServerLeaseHandle }): Promise<void> {
+    const unsynced = params.journal.events
+      .filter(e => !e.synced && e.run_epoch === params.journal.run_epoch)
+      .sort((a, b) => a.seq - b.seq)
+      .slice(0, 50);
+    await this.call('preflight_report_run', {
+      operation: 'resume',
+      run_id: params.journal.run_id,
+      change_id: params.journal.change_id,
+      session_id: params.lease.session_id,
+      ...this.runtimeFence(params.lease),
+      ...this.leaseFence(params.lease),
+      run_epoch: params.journal.run_epoch,
+      control_version: params.journal.control_version,
+      requirement_version: params.journal.requirement_version,
+      task_definition_version: params.journal.task_definition_version,
+      state: params.journal.state,
+      waiting_reason: params.journal.waiting_reason,
+      ...(unsynced.length ? {
+        events: unsynced.map(e => ({
+          seq: e.seq,
+          event_type: e.event_type,
+          source: e.source,
+          payload: e.payload,
+        })),
+      } : {}),
+    });
+    for (const ev of unsynced) ev.synced = true;
+  }
+
+  async cancelRunOnServer(params: {
+    runId: string;
+    changeId: string;
+    controlVersion: number;
+    reason: string;
+    requestId: string;
+  }): Promise<{ outcome: 'not_registered' | 'cancelled' | 'already_completed'; serverInspection?: ServerRunInspection }> {
+    const inspection = await this.inspectRun({ runId: params.runId, changeId: params.changeId });
+    if (!inspection.run) {
+      return { outcome: 'not_registered', serverInspection: inspection };
+    }
+    if (inspection.run.state === 'completed') {
+      return { outcome: 'already_completed', serverInspection: inspection };
+    }
+    if (inspection.run.state === 'cancelled') {
+      return { outcome: 'cancelled', serverInspection: inspection };
+    }
+    await this.call('preflight_report_run', {
+      operation: 'update',
+      run_id: params.runId,
+      change_id: params.changeId,
+      run_epoch: inspection.run.run_epoch,
+      control_version: Math.max(params.controlVersion, inspection.run.control_version),
+      state: 'cancelled',
+      waiting_reason: params.reason,
+    }, params.requestId);
+    return { outcome: 'cancelled', serverInspection: inspection };
   }
 
   async heartbeat(params: { lease: ServerLeaseHandle; state: 'running' | 'waiting' }): Promise<void> {
@@ -575,6 +715,31 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
       ...this.runtimeFence(params.lease),
     });
     params.lease.lease_expires_at = res.claim.expires_at;
+  }
+
+  async heartbeatSubtask(handle: SubtaskLeaseHandle, state: 'running' | 'waiting' = 'running'): Promise<void> {
+    const res = await this.call<{ runtime: { version: number; expires_at: string } }>('preflight_manage_session', {
+      operation: 'heartbeat',
+      session_id: handle.session_id,
+      runtime_id: handle.runtime_id,
+      runtime_epoch: handle.runtime_epoch,
+      state,
+    });
+    handle.runtime_version = res.runtime.version;
+    handle.runtime_expires_at = res.runtime.expires_at;
+  }
+
+  async renewSubtaskLease(handle: SubtaskLeaseHandle): Promise<void> {
+    const res = await this.call<{ claim: { expires_at: string } }>('preflight_manage_claim', {
+      operation: 'renew',
+      change_id: handle.change_id,
+      session_id: handle.session_id,
+      lease_id: handle.lease_id,
+      lease_epoch: handle.lease_epoch,
+      runtime_id: handle.runtime_id,
+      runtime_epoch: handle.runtime_epoch,
+    });
+    handle.lease_expires_at = res.claim.expires_at;
   }
 
   async releaseLease(params: { changeId: string; lease: ServerLeaseHandle }): Promise<void> {
@@ -640,6 +805,7 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
         candidate_branch: journal.candidate_branch,
         candidate_sha: journal.candidate_sha,
         requirement_version: journal.requirement_version,
+        task_definition_version: journal.task_definition_version,
         state: journal.state,
         waiting_reason: journal.waiting_reason,
         failure_reason: journal.failure_reason,
@@ -692,6 +858,7 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
     prohibitedConditions?: string;
   }) {
     if (params.objective || params.acceptance?.length) {
+      const prevGoalDefVer = params.lease.goal_definition_version;
       const updated = await this.call<{ goal: ServerRunInspection['goal'] }>('preflight_update_intent', {
         goal_id: params.goalId,
         expected_version: params.lease.goal_version,
@@ -701,16 +868,18 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
       params.lease.goal_version = updated.goal.version;
       params.lease.goal_definition_version = updated.goal.definition_version;
 
-      // Also sync managed task definition to the new goal acceptance/definition_version if acceptance changed
-      if (params.acceptance?.length) {
+      // R05: Sync managed task definition whenever goal.definition_version advanced (whether objective OR acceptance changed!)
+      if (params.acceptance?.length || updated.goal.definition_version !== prevGoalDefVer) {
         const wRes = await this.call<{ change: { version: number; definition_version: number; goal_definition_version: number } }>('preflight_manage_work', {
           change_id: params.changeId,
           expected_version: params.lease.change_version,
           session_id: params.lease.session_id,
           ...this.leaseFence(params.lease),
           ...this.runtimeFence(params.lease),
-          task_acceptance: params.acceptance,
-          goal_criteria_indices: params.acceptance.map((_, idx) => idx),
+          ...(params.acceptance?.length ? {
+            task_acceptance: params.acceptance,
+            goal_criteria_indices: params.acceptance.map((_, idx) => idx),
+          } : {}),
         });
         params.lease.change_version = wRes.change.version;
         params.lease.definition_version = wRes.change.definition_version;
@@ -754,11 +923,13 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
     taskAcceptance: string[];
     goalCriteriaIndices: number[];
     allowedWritePaths: string[];
+    existingChangeId?: string | null;
+    existingChangeVersion?: number | null;
     modelName?: string;
   }): Promise<SubtaskLeaseHandle> {
     const opened = await this.call<{
       session: { id: string };
-      runtime: { instance_id: string; epoch: number };
+      runtime: { instance_id: string; epoch: number; version: number; expires_at: string };
     }>('preflight_manage_session', {
       operation: 'open',
       project_id: params.projectId,
@@ -766,31 +937,145 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
       agent_type: 'preflight-parallel-worker',
       ...(params.modelName ? { model_name: params.modelName } : {}),
     });
-    const started = await this.call<{
-      change: { id: string; version: number };
-      claim: { id: string; epoch: number };
-    }>('preflight_start_work', {
-      goal_id: params.goalId,
-      title: params.title,
-      agent_type: 'preflight-parallel-worker',
-      session_id: opened.session.id,
-      runtime_id: opened.runtime.instance_id,
-      runtime_epoch: opened.runtime.epoch,
-      mode: 'claim',
-      task_acceptance: params.taskAcceptance,
-      goal_criteria_indices: params.goalCriteriaIndices,
-      likely_scope: params.allowedWritePaths,
-      ...(params.modelName ? { model_name: params.modelName } : {}),
+
+    let changeId = params.existingChangeId ?? '';
+    let changeVersion = params.existingChangeVersion ?? 1;
+    let defVersion = 1;
+    let goalDefVersion = 1;
+
+    try {
+      if (!changeId) {
+        // Propose subtask first so if claim hits PROJECT_CAPACITY we preserve changeId and never duplicate rows on retry!
+        const proposed = await this.call<{
+          change: { id: string; version: number; definition_version: number; goal_definition_version: number };
+        }>('preflight_start_work', {
+          goal_id: params.goalId,
+          title: params.title,
+          agent_type: 'preflight-parallel-worker',
+          session_id: opened.session.id,
+          runtime_id: opened.runtime.instance_id,
+          runtime_epoch: opened.runtime.epoch,
+          mode: 'propose',
+          task_acceptance: params.taskAcceptance,
+          goal_criteria_indices: params.goalCriteriaIndices,
+          likely_scope: params.allowedWritePaths,
+          ...(params.modelName ? { model_name: params.modelName } : {}),
+        });
+        changeId = proposed.change.id;
+        changeVersion = proposed.change.version;
+        defVersion = proposed.change.definition_version;
+        goalDefVersion = proposed.change.goal_definition_version;
+      } else {
+        // Refresh existing proposed subtask's latest version before claiming
+        const insp = await this.inspectRun({ runId: randomUUID(), changeId });
+        changeVersion = insp.change.version;
+        defVersion = insp.change.definition_version;
+        goalDefVersion = insp.change.goal_definition_version;
+      }
+
+      const claimed = await this.call<{
+        change: { id: string; version: number; definition_version: number; goal_definition_version: number };
+        claim: { id: string; epoch: number; expires_at: string };
+      }>('preflight_manage_claim', {
+        operation: 'claim',
+        change_id: changeId,
+        expected_version: changeVersion,
+        session_id: opened.session.id,
+        runtime_id: opened.runtime.instance_id,
+        runtime_epoch: opened.runtime.epoch,
+        agent_type: 'preflight-parallel-worker',
+        ...(params.modelName ? { model_name: params.modelName } : {}),
+      });
+
+      return {
+        session_id: opened.session.id,
+        runtime_id: opened.runtime.instance_id,
+        runtime_epoch: opened.runtime.epoch,
+        runtime_version: opened.runtime.version,
+        runtime_expires_at: opened.runtime.expires_at,
+        change_id: claimed.change.id,
+        change_version: claimed.change.version,
+        definition_version: claimed.change.definition_version ?? defVersion,
+        goal_definition_version: claimed.change.goal_definition_version ?? goalDefVersion,
+        lease_id: claimed.claim.id,
+        lease_epoch: claimed.claim.epoch,
+        lease_expires_at: claimed.claim.expires_at,
+      };
+    } catch (err) {
+      // Close unused subtask session on any claim failure so no leaked runtime remains!
+      await this.call('preflight_manage_session', {
+        operation: 'close',
+        session_id: opened.session.id,
+        runtime_id: opened.runtime.instance_id,
+        runtime_epoch: opened.runtime.epoch,
+        state: 'stopped',
+      }).catch(() => {});
+      if (isCapacityError(err)) {
+        throw new SubtaskCapacityError(
+          err instanceof Error ? err.message : String(err),
+          changeId
+            ? {
+              change_id: changeId,
+              change_version: changeVersion,
+              definition_version: defVersion,
+              goal_definition_version: goalDefVersion,
+            }
+            : undefined,
+        );
+      }
+      throw err;
+    }
+  }
+
+  async reportSubtaskVerifying(handle: SubtaskLeaseHandle, params: { summary: string; branch?: string }): Promise<{ changeVersion: number }> {
+    const implRes = await this.call<{ change: { version: number } }>('preflight_report_progress', {
+      change_id: handle.change_id,
+      session_id: handle.session_id,
+      expected_version: handle.change_version,
+      status: 'implementing',
+      summary: params.summary,
+      ...(params.branch ? { branch: params.branch } : {}),
+      lease_id: handle.lease_id,
+      lease_epoch: handle.lease_epoch,
+      runtime_id: handle.runtime_id,
+      runtime_epoch: handle.runtime_epoch,
     });
-    return {
-      session_id: opened.session.id,
-      runtime_id: opened.runtime.instance_id,
-      runtime_epoch: opened.runtime.epoch,
-      change_id: started.change.id,
-      change_version: started.change.version,
-      lease_id: started.claim.id,
-      lease_epoch: started.claim.epoch,
-    };
+    handle.change_version = implRes.change.version;
+
+    const verRes = await this.call<{ change: { version: number } }>('preflight_report_progress', {
+      change_id: handle.change_id,
+      session_id: handle.session_id,
+      expected_version: handle.change_version,
+      status: 'verifying',
+      summary: `${params.summary} (awaiting integrated verification & audit)`,
+      ...(params.branch ? { branch: params.branch } : {}),
+      lease_id: handle.lease_id,
+      lease_epoch: handle.lease_epoch,
+      runtime_id: handle.runtime_id,
+      runtime_epoch: handle.runtime_epoch,
+    });
+    handle.change_version = verRes.change.version;
+
+    const relRes = await this.call<{ change: { version: number } }>('preflight_manage_claim', {
+      operation: 'release',
+      change_id: handle.change_id,
+      session_id: handle.session_id,
+      lease_id: handle.lease_id,
+      lease_epoch: handle.lease_epoch,
+      runtime_id: handle.runtime_id,
+      runtime_epoch: handle.runtime_epoch,
+    });
+    handle.change_version = relRes.change.version;
+
+    await this.call('preflight_manage_session', {
+      operation: 'close',
+      session_id: handle.session_id,
+      runtime_id: handle.runtime_id,
+      runtime_epoch: handle.runtime_epoch,
+      state: 'stopped',
+    }).catch(() => {});
+
+    return { changeVersion: handle.change_version };
   }
 
   async releaseAndCloseSubtask(handle: SubtaskLeaseHandle, status: 'abandoned' | 'released' = 'released'): Promise<void> {
@@ -800,7 +1085,7 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
         session_id: handle.session_id,
         expected_version: handle.change_version,
         status: 'abandoned',
-        summary: 'Parallel subtask finalized or rolled into main candidate branch',
+        summary: 'Parallel subtask cancelled or failed before integration',
         lease_id: handle.lease_id,
         lease_epoch: handle.lease_epoch,
         runtime_id: handle.runtime_id,
@@ -878,6 +1163,7 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
     delivery: DeliveryReportArtifact;
     summary: string;
     requestId: string;
+    completedSubtasks?: CompletedSubtaskCompletionItem[];
   }): Promise<void> {
     // Flush any remaining older event batches first so the final complete batch stays within 50 events
     const unsynced = params.journal.events
@@ -903,6 +1189,7 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
       candidate_branch: params.journal.candidate_branch,
       candidate_sha: params.testReport.candidate_sha,
       requirement_version: params.journal.requirement_version,
+      task_definition_version: params.journal.task_definition_version,
       state: 'completed',
       budget_usage: params.journal.budget_usage,
       delivery_summary: params.delivery,
@@ -920,6 +1207,7 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
           evidence: c.evidence,
         })),
       },
+      ...(params.completedSubtasks?.length ? { completed_subtasks: params.completedSubtasks } : {}),
       ...(remaining.length ? {
         events: remaining.map(e => ({
           seq: e.seq,

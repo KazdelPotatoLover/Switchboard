@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { promisify } from 'node:util';
 import { AntigravityACPAdapter } from '../adapter/antigravity.js';
 import { CodexAppServerAdapter } from '../adapter/codex-orchestration.js';
@@ -11,6 +12,7 @@ import {
   sanitizeConfigForWeb,
   type OrchestrationConfig,
 } from './config.js';
+import { reconcilePendingCancelsForChange } from './control-sync.js';
 import {
   appendRunEvent,
   isPidAlive,
@@ -23,14 +25,18 @@ import {
   type RunControlCommand,
   type RunStepRecord,
 } from './journal.js';
-import { detectParallelScopeOverlaps, integrateParallelBranches, scheduleSubtaskWaves } from './parallel.js';
+import { detectParallelScopeOverlaps } from './parallel.js';
+import { executeParallelWaves } from './parallel-runner.js';
 import {
+  isCapacityError,
   isFatalFenceError,
   isTransientReporterError,
+  type CompletedSubtaskCompletionItem,
   type OrchestrationServerReporter,
   type ServerLeaseHandle,
   type SubtaskLeaseHandle,
 } from './server-reporter.js';
+import { reconstructResumeState } from './state-reconstruct.js';
 import {
   AdapterError,
   auditArtifactSchema,
@@ -40,6 +46,7 @@ import {
   parallelSplitArtifactSchema,
   planArtifactSchema,
   planReviewArtifactSchema,
+  testReportArtifactSchema,
   type AdapterSessionHandle,
   type AgentAdapter,
   type AuditArtifact,
@@ -57,8 +64,8 @@ import {
   createCheckpointCommit,
   createRunWorktree,
   inspectRepoBaseline,
-  inspectWorktreeChanges,
   runApprovedTestCommands,
+  verifyCandidateWorktreeScope,
   type ManagedWorktree,
 } from './workspace.js';
 
@@ -138,7 +145,9 @@ export function createAdaptersFromConfig(config: OrchestrationConfig): Record<st
 export class OrchestrationEngine {
   private adapters: Record<string, AgentAdapter>;
   private activeAdapters = new Map<string, { adapter: AgentAdapter; session: AdapterSessionHandle; isWriter: boolean }>();
+  private activeSubtaskLeases = new Map<string, SubtaskLeaseHandle>();
   private activeTestAbort: AbortController | null = null;
+  private activeTestPromise: Promise<unknown> | null = null;
   private fatalFenceError: Error | null = null;
   private transientUnreachable = false;
   private stopUnconfirmed = false;
@@ -181,21 +190,50 @@ export class OrchestrationEngine {
       this.activeTestAbort.abort();
     }
     let allConfirmed = true;
+    const testPromise = this.activeTestPromise;
+    if (testPromise) {
+      let testTimer: NodeJS.Timeout | undefined;
+      try {
+        await Promise.race([
+          testPromise.catch(err => {
+            if (err instanceof Error && /STOP_UNCONFIRMED/i.test(err.message)) {
+              allConfirmed = false;
+              this.stopUnconfirmed = true;
+            }
+          }),
+          new Promise<never>((_, reject) => {
+            testTimer = setTimeout(() => reject(new Error('Test process tree teardown timed out')), 5000);
+            testTimer.unref?.();
+          }),
+        ]);
+      } catch {
+        allConfirmed = false;
+        this.stopUnconfirmed = true;
+      } finally {
+        if (testTimer) clearTimeout(testTimer);
+      }
+    }
     const entries = [...this.activeAdapters.values()];
     await Promise.all(entries.map(async entry => {
+      let adapterTimer: NodeJS.Timeout | undefined;
       try {
         await Promise.race([
           entry.adapter.interrupt(entry.session),
-          new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Interrupt confirmation timed out')), 5000)),
+          new Promise<never>((_, reject) => {
+            adapterTimer = setTimeout(() => reject(new Error('Interrupt confirmation timed out')), 5000);
+            adapterTimer.unref?.();
+          }),
         ]);
       } catch {
         if (entry.isWriter) {
           allConfirmed = false;
           this.stopUnconfirmed = true;
         }
+      } finally {
+        if (adapterTimer) clearTimeout(adapterTimer);
       }
     }));
-    return allConfirmed;
+    return allConfirmed && !this.stopUnconfirmed;
   }
 
   private async safeSync(journal: OrchestrationRunJournal, step?: RunStepRecord): Promise<void> {
@@ -256,6 +294,24 @@ export class OrchestrationEngine {
               const serverMarginMs = expMs && rtExpMs ? expMs - rtExpMs : 0;
               if (!expMs || !rtExpMs || serverMarginMs < 180_000 || expMs - Date.now() < 180_000) {
                 await this.reporter!.renewLease({ changeId: journal.change_id, lease });
+              }
+            }
+            // R08 #6: Also keep all active parallel subtask sessions & leases alive past 120s/600s!
+            for (const subLease of this.activeSubtaskLeases.values()) {
+              try {
+                await this.reporter!.heartbeatSubtask(subLease, 'running');
+                const subExpMs = subLease.lease_expires_at ? Date.parse(subLease.lease_expires_at) : 0;
+                const subRtMs = subLease.runtime_expires_at ? Date.parse(subLease.runtime_expires_at) : 0;
+                const subMarginMs = subExpMs && subRtMs ? subExpMs - subRtMs : 0;
+                if (!subExpMs || !subRtMs || subMarginMs < 180_000 || subExpMs - Date.now() < 180_000) {
+                  await this.reporter!.renewSubtaskLease(subLease);
+                }
+              } catch (subErr) {
+                if (isFatalFenceError(subErr)) {
+                  this.fatalFenceError = subErr instanceof Error ? subErr : new Error(String(subErr));
+                  void this.interruptAllActive();
+                  break;
+                }
               }
             }
           } catch (err) {
@@ -322,13 +378,21 @@ export class OrchestrationEngine {
     journal: OrchestrationRunJournal,
     requirement: RequirementSnapshot,
     lease?: ServerLeaseHandle,
-  ): Promise<'continue' | 'paused' | 'cancelled' | 'recovery_required' | 'replan'> {
+  ): Promise<'continue' | 'paused' | 'cancelled' | 'recovery_required' | 'waiting_input' | 'replan'> {
     const pending = readPendingControlCommands(repoRoot, journal.run_id);
     if (!pending.length) return 'continue';
 
+    // R05: Process queued commands in strict FIFO creation order.
+    // Commands queued offline against the exact same pre-drain control_version (e.g. `correct` then `resume`)
+    // drain sequentially without the later `resume` invalidating the earlier `correct`!
+    const batchBaseControlVersion = journal.control_version;
     let shouldReplan = false;
+
     for (const cmd of pending) {
-      if (cmd.expected_control_version !== journal.control_version) {
+      const versionAcceptable =
+        cmd.expected_control_version === journal.control_version ||
+        (cmd.expected_control_version >= batchBaseControlVersion && cmd.expected_control_version <= journal.control_version);
+      if (!versionAcceptable) {
         markControlCommandOutcome(
           repoRoot,
           journal.run_id,
@@ -357,6 +421,7 @@ export class OrchestrationEngine {
         journal.state = 'cancelled';
         journal.waiting_reason = cmd.reason ?? 'Cancelled by user';
         journal.completed_at = new Date().toISOString();
+        journal.pending_completion = null;
         appendRunEvent(journal, 'control.cancel', 'user_control', { control_id: cmd.id, control_version: journal.control_version, reason: cmd.reason ?? null });
         if (lease?.lease_id && this.reporter) {
           await this.reporter.releaseLease({ changeId: journal.change_id, lease }).catch(() => {});
@@ -415,10 +480,18 @@ export class OrchestrationEngine {
       }
 
       if (cmd.action === 'correct' && cmd.correction) {
-        await this.interruptAllActive();
+        const stopOk = await this.interruptAllActive();
         this.liveControlSignal = null;
-        journal.control_version += 1;
+        if (!stopOk || this.stopUnconfirmed) {
+          journal.state = 'recovery_required';
+          journal.waiting_reason = 'Correction requested, but active write process stop could not be confirmed; inspect before resuming.';
+          markControlCommandOutcome(repoRoot, journal.run_id, cmd.id, 'rejected', 'Active write process stop could not be confirmed');
+          saveRunJournal(repoRoot, journal);
+          await this.safeSync(journal).catch(() => {});
+          return 'recovery_required';
+        }
 
+        const prevAllowed = [...journal.allowed_write_paths];
         if (cmd.correction.allowed_write_paths?.length) {
           // F1/F4: Strictly intersect with local workspace allowlist; corrections can NEVER widen local authorization!
           const intersected = intersectWriteScopes(
@@ -428,8 +501,11 @@ export class OrchestrationEngine {
           );
           if (intersected.length === 0) {
             markControlCommandOutcome(repoRoot, journal.run_id, cmd.id, 'rejected', 'Correction allowed_write_paths has empty intersection with local workspace allowlist');
-            journal.control_version -= 1;
-            continue;
+            journal.state = 'waiting_input';
+            journal.waiting_reason = 'Correction blocked: requested allowed_write_paths has empty intersection with local workspace allowlist.';
+            saveRunJournal(repoRoot, journal);
+            await this.safeSync(journal).catch(() => {});
+            return 'waiting_input';
           }
           requirement.allowed_write_paths = intersected;
           journal.allowed_write_paths = intersected;
@@ -441,35 +517,56 @@ export class OrchestrationEngine {
         }
 
         if (this.reporter && lease && (cmd.correction.objective || cmd.correction.acceptance?.length || cmd.correction.prohibited_changes?.length)) {
-          const updated = await this.reporter.applyServerCorrection({
-            goalId: requirement.goal_id,
-            changeId: requirement.change_id,
-            lease,
-            objective: cmd.correction.objective,
-            acceptance: cmd.correction.acceptance,
-            prohibitedReason: cmd.correction.prohibited_changes?.join('; '),
-            prohibitedConditions: cmd.reason ?? 'User mid-run correction',
-          });
-          Object.assign(requirement, {
-            ...updated.requirement,
-            allowed_write_paths: journal.allowed_write_paths,
-            prohibited_changes: journal.prohibited_changes,
-          });
-          journal.requirement_version = requirement.requirement_version;
+          try {
+            const updated = await this.reporter.applyServerCorrection({
+              goalId: requirement.goal_id,
+              changeId: requirement.change_id,
+              lease,
+              objective: cmd.correction.objective,
+              acceptance: cmd.correction.acceptance,
+              prohibitedReason: cmd.correction.prohibited_changes?.join('; '),
+              prohibitedConditions: cmd.reason ?? 'User mid-run correction',
+            });
+            Object.assign(requirement, {
+              ...updated.requirement,
+              allowed_write_paths: journal.allowed_write_paths,
+              prohibited_changes: journal.prohibited_changes,
+            });
+            journal.requirement_version = requirement.requirement_version;
+            journal.task_definition_version = requirement.task_definition_version ?? lease.definition_version;
+          } catch (err) {
+            // R05 #10: NEVER silently continue with the old objective when correction fails to sync (e.g. STALE_VERSION conflict)!
+            const reason = err instanceof Error ? err.message : String(err);
+            journal.allowed_write_paths = prevAllowed;
+            requirement.allowed_write_paths = prevAllowed;
+            markControlCommandOutcome(repoRoot, journal.run_id, cmd.id, 'rejected', `Server correction failed: ${reason}`);
+            journal.state = 'waiting_input';
+            journal.waiting_reason = `Requirement correction could not be applied safely (${reason}); refusing to continue with stale objective.`;
+            appendRunEvent(journal, 'control.correct_blocked', 'user_control', { control_id: cmd.id, reason });
+            saveRunJournal(repoRoot, journal);
+            await this.safeSync(journal).catch(() => {});
+            return 'waiting_input';
+          }
         } else {
           journal.requirement_version += 1;
+          journal.task_definition_version += 1;
           requirement.requirement_version = journal.requirement_version;
+          requirement.task_definition_version = journal.task_definition_version;
           if (cmd.correction.objective) requirement.objective = cmd.correction.objective;
           if (cmd.correction.acceptance?.length) {
             requirement.acceptance = cmd.correction.acceptance.map((text, index) => ({ index, text }));
           }
         }
 
+        journal.control_version += 1;
+        journal.pending_completion = null;
+        journal.parallel_subtasks = [];
         markControlCommandOutcome(repoRoot, journal.run_id, cmd.id, 'applied', `Requirement updated to version ${journal.requirement_version}`);
         appendRunEvent(journal, 'control.correct', 'user_control', {
           control_id: cmd.id,
           control_version: journal.control_version,
           requirement_version: journal.requirement_version,
+          task_definition_version: journal.task_definition_version,
         });
         saveRunJournal(repoRoot, journal);
         await this.safeSync(journal).catch(() => {});
@@ -479,7 +576,7 @@ export class OrchestrationEngine {
 
       if (cmd.action === 'resume') {
         journal.control_version += 1;
-        markControlCommandOutcome(repoRoot, journal.run_id, cmd.id, 'applied', 'Resume acknowledged by active runner');
+        markControlCommandOutcome(repoRoot, journal.run_id, cmd.id, 'applied', 'Resume acknowledged');
         saveRunJournal(repoRoot, journal);
       }
     }
@@ -529,6 +626,7 @@ export class OrchestrationEngine {
       actual_model: null,
       model_verified: false,
       input_version: params.journal.requirement_version,
+      task_definition_version: params.journal.task_definition_version,
       status: 'running',
       artifact_summary: {},
       candidate_sha: params.candidateSha ?? null,
@@ -813,6 +911,8 @@ export class OrchestrationEngine {
       let requirement: RequirementSnapshot;
       let templateName: WorkflowTemplateName;
       let baseElapsedMs = 0;
+      let resumeForcedReplan = false;
+      let resumeEarlyStop: { journal: OrchestrationRunJournal; delivery: DeliveryReportArtifact } | null = null;
 
       if (entry.mode === 'resume') {
         journal = preLoaded!;
@@ -822,13 +922,8 @@ export class OrchestrationEngine {
         journal.waiting_reason = null;
         journal.failure_reason = null;
 
-        // Check if a resume control command is pending and mark it applied
-        const resumeCtrls = readPendingControlCommands(repoRoot, journal.run_id).filter(c => c.action === 'resume');
-        for (const rc of resumeCtrls) {
-          journal.control_version += 1;
-          markControlCommandOutcome(repoRoot, journal.run_id, rc.id, 'applied', 'Resumed by new executor process');
-        }
-
+        // R05: Do NOT cherry-pick `resume` commands ahead of earlier queued `correct` commands!
+        // First reclaim server session/lease & bump run_epoch via explicit `resume`, then drain FIFO controls.
         if (this.reporter) {
           const reclaimed = await this.reporter.reclaimOnResume({ journal });
           lease = reclaimed.lease;
@@ -842,13 +937,19 @@ export class OrchestrationEngine {
             prohibited_changes: journal.prohibited_changes,
           };
 
-          // F3/F5: If server already completed this run (e.g. lost response during finalizing), reconcile cleanly without re-running models!
+          // F3/F5: If server already reached terminal `completed` or `cancelled`, reconcile cleanly with ZERO model calls!
           if (reclaimed.serverInspection.run?.state === 'completed') {
             journal.state = 'completed';
             journal.completed_at = journal.completed_at ?? new Date().toISOString();
             journal.lease_id = null;
             journal.lease_epoch = null;
             journal.pending_completion = null;
+            for (const st of journal.parallel_subtasks) {
+              if (st.status === 'integrated') st.status = 'completed';
+            }
+            for (const pc of readPendingControlCommands(repoRoot, journal.run_id)) {
+              markControlCommandOutcome(repoRoot, journal.run_id, pc.id, 'rejected', 'Workflow run already committed completed on server');
+            }
             await this.flushPendingMemoryWrites(repoRoot, journal, lease);
             const delivery = (journal.delivery_report
               ? deliveryReportArtifactSchema.parse({ ...journal.delivery_report, status: 'completed' })
@@ -857,14 +958,31 @@ export class OrchestrationEngine {
             saveRunJournal(repoRoot, journal);
             return { journal, delivery };
           }
+          if (reclaimed.serverInspection.run?.state === 'cancelled') {
+            journal.state = 'cancelled';
+            journal.completed_at = journal.completed_at ?? new Date().toISOString();
+            journal.lease_id = null;
+            journal.lease_epoch = null;
+            journal.pending_completion = null;
+            journal.pending_server_cancel = null;
+            const delivery = this.buildDeliveryReport(journal, [], null, null, []);
+            journal.delivery_report = delivery;
+            saveRunJournal(repoRoot, journal);
+            return { journal, delivery };
+          }
 
-          // F5: Bump run_epoch on resume so stale old processes can NEVER write back!
-          journal.run_epoch = Math.max(journal.run_epoch, reclaimed.serverInspection.run?.run_epoch ?? journal.run_epoch) + 1;
+          // Section 5.1: Advance run_epoch strictly via explicit server `resume` operation (+1)
+          const serverEpoch = reclaimed.serverInspection.run?.run_epoch ?? journal.run_epoch;
+          journal.run_epoch = Math.max(journal.run_epoch, serverEpoch) + 1;
           journal.last_event_seq = 0;
           journal.executor_session_id = lease.session_id;
           journal.lease_id = lease.lease_id ?? null;
           journal.lease_epoch = lease.lease_epoch ?? null;
           journal.requirement_version = requirement.requirement_version;
+          journal.task_definition_version = requirement.task_definition_version ?? lease.definition_version;
+          appendRunEvent(journal, 'run.resumed', 'local_executor', { run_epoch: journal.run_epoch, control_version: journal.control_version });
+          saveRunJournal(repoRoot, journal);
+          await this.reporter.resumeRunEpoch({ journal, lease });
         } else {
           if (!entry.resumeParams.requirement) {
             throw new AdapterError('unknown', 'Offline resume requires passing requirement snapshot', false);
@@ -879,17 +997,32 @@ export class OrchestrationEngine {
           };
           journal.run_epoch += 1;
           journal.last_event_seq = 0;
+          journal.task_definition_version = requirement.task_definition_version ?? journal.task_definition_version;
+          appendRunEvent(journal, 'run.resumed', 'local_executor', { run_epoch: journal.run_epoch, control_version: journal.control_version });
+          saveRunJournal(repoRoot, journal);
         }
 
-        appendRunEvent(journal, 'run.resumed', 'local_executor', { run_epoch: journal.run_epoch, control_version: journal.control_version });
-        saveRunJournal(repoRoot, journal);
-        await this.safeSync(journal);
+        // R05: Drain queued offline controls in strict FIFO order BEFORE reconstructing prior stage state!
+        const resumeCtrl = await this.applyControlIfNeeded(repoRoot, journal, requirement, lease);
+        if (resumeCtrl === 'paused' || resumeCtrl === 'cancelled' || resumeCtrl === 'recovery_required' || resumeCtrl === 'waiting_input') {
+          const delivery = this.buildDeliveryReport(journal, [], null, null, []);
+          journal.delivery_report = delivery;
+          saveRunJournal(repoRoot, journal);
+          resumeEarlyStop = { journal, delivery };
+        } else if (resumeCtrl === 'replan') {
+          resumeForcedReplan = true;
+        }
       } else {
         // ---- FRESH OR PRE-SEEDED START ----
         const sp = entry.startParams;
         templateName = sp.template ?? preLoaded?.template ?? this.config.default_template;
         const projectId = sp.projectId ?? sp.requirement?.project_id ?? preLoaded?.project_id;
         if (!projectId) throw new AdapterError('unknown', 'projectId is required', false);
+
+        // R07: Reconcile any previous locally cancelled run on this change_id before registering a new run!
+        if (this.reporter) {
+          await reconcilePendingCancelsForChange({ cwd: repoRoot, changeId, reporter: this.reporter });
+        }
 
         const nowIso = new Date().toISOString();
         const intersectedScope = intersectWriteScopes(
@@ -930,6 +1063,7 @@ export class OrchestrationEngine {
             run_epoch: 1,
             control_version: 1,
             requirement_version: sp.expectedRequirementVersion ?? sp.requirement?.requirement_version ?? 1,
+            task_definition_version: sp.requirement?.task_definition_version ?? 1,
             expected_requirement_version: sp.expectedRequirementVersion,
             base_sha: baseline.head_sha,
             candidate_branch: null,
@@ -953,6 +1087,8 @@ export class OrchestrationEngine {
             events: [],
             pending_controls: [],
             pending_memory_writes: [],
+            parallel_subtasks: [],
+            pending_server_cancel: null,
             pending_completion: null,
             delivery_report: null,
             started_at: nowIso,
@@ -962,9 +1098,10 @@ export class OrchestrationEngine {
 
         // Check if user already cancelled the pre-seeded queued run before startup!
         const preCancel = readPendingControlCommands(repoRoot, runId).find(c => c.action === 'cancel');
-        if (preCancel || journal.state === 'cancelled') {
+        if (preCancel || journal.state === 'cancelled' || journal.state === 'cancelling') {
           if (preCancel) markControlCommandOutcome(repoRoot, runId, preCancel.id, 'applied', 'Cancelled prior to startup');
           journal.state = 'cancelled';
+          journal.pending_server_cancel = null;
           journal.completed_at = journal.completed_at ?? new Date().toISOString();
           saveRunJournal(repoRoot, journal);
           const delivery = this.buildDeliveryReport(journal, [], null, null, []);
@@ -989,6 +1126,7 @@ export class OrchestrationEngine {
           };
           journal.goal_id = requirement.goal_id;
           journal.requirement_version = requirement.requirement_version;
+          journal.task_definition_version = requirement.task_definition_version ?? lease.definition_version;
           journal.executor_session_id = lease.session_id;
           journal.lease_id = lease.lease_id ?? null;
           journal.lease_epoch = lease.lease_epoch ?? null;
@@ -1004,9 +1142,12 @@ export class OrchestrationEngine {
           };
           journal.goal_id = requirement.goal_id;
           journal.requirement_version = requirement.requirement_version;
+          journal.task_definition_version = requirement.task_definition_version ?? 1;
           saveRunJournal(repoRoot, journal);
         }
       }
+
+      if (resumeEarlyStop) return resumeEarlyStop;
 
       const template = (this.config.templates ?? DEFAULT_TEMPLATES)[templateName] ?? DEFAULT_TEMPLATES[templateName];
       const heartbeatMs = (entry.mode === 'start' ? entry.startParams.heartbeatMs : entry.resumeParams.heartbeatMs) ?? 15_000;
@@ -1018,23 +1159,36 @@ export class OrchestrationEngine {
         .map(id => this.config.test_commands.find(c => c.id === id))
         .filter((c): c is NonNullable<typeof c> => Boolean(c));
 
-      // Start background control watcher & server heartbeat/lease renewal loop (F3/F4)
+      // Start background control watcher & server heartbeat/lease renewal loop (F3/F4/R08)
       stopMonitors = this.startBackgroundMonitors(repoRoot, journal, () => lease, heartbeatMs);
 
-      // Prepare or reuse run-owned Git worktree
-      let currentWorktree: ManagedWorktree = await createRunWorktree({
-        repoRoot: baseline.repo_root,
-        worktreesDir: this.config.workspace.worktrees_dir,
-        branchPrefix: this.config.workspace.branch_prefix,
-        runId,
-        baseSha: journal.base_sha,
-      });
+      // Section 5.4: On resume, preserve existing run worktree (including integrated parallel worktree!) without overwriting
+      let currentWorktree: ManagedWorktree;
+      if (entry.mode === 'resume' && journal.worktree_path && journal.candidate_branch && existsSync(journal.worktree_path)) {
+        const curHead = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: journal.worktree_path, timeout: 5000 })).stdout.trim();
+        currentWorktree = {
+          run_id: runId,
+          repo_root: baseline.repo_root,
+          worktree_path: journal.worktree_path,
+          branch_name: journal.candidate_branch,
+          base_sha: curHead,
+          created_at: journal.started_at,
+        };
+      } else {
+        currentWorktree = await createRunWorktree({
+          repoRoot: baseline.repo_root,
+          worktreesDir: this.config.workspace.worktrees_dir,
+          branchPrefix: this.config.workspace.branch_prefix,
+          runId,
+          baseSha: journal.base_sha,
+        });
+      }
       journal.worktree_path = currentWorktree.worktree_path;
       journal.candidate_branch = currentWorktree.branch_name;
       journal.candidate_sha = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: currentWorktree.worktree_path, timeout: 5000 })).stdout.trim();
       saveRunJournal(repoRoot, journal);
 
-      // F5: Reconstruct completed artifacts & attempt counters on resume (never zeroing consumed attempts/budget!)
+      // Reconstruct completed artifacts & attempt counters safely via state-reconstruct (Section 5.4)
       let plan: PlanArtifact | null = entry.mode === 'start' ? (entry.startParams.initialPlan ?? null) : null;
       let planReviewApproved = false;
       let hasImplementedCurrentVersion = false;
@@ -1049,41 +1203,6 @@ export class OrchestrationEngine {
       let testAttempt = 0;
       let auditAttempt = 0;
       let repairRound = journal.budget_usage.repairs;
-
-      if (entry.mode === 'resume') {
-        const curHead = journal.candidate_sha;
-        const curFp = (await computeWorktreeFingerprint(currentWorktree.worktree_path)).fingerprint;
-        for (const s of journal.steps) {
-          if (s.phase === 'planning') planAttempt = Math.max(planAttempt, s.attempt);
-          if (s.phase === 'implementing') implAttempt = Math.max(implAttempt, s.attempt);
-          if (s.phase === 'testing') testAttempt = Math.max(testAttempt, s.attempt);
-          if (s.phase === 'code_review') auditAttempt = Math.max(auditAttempt, s.attempt);
-          if (s.input_version !== requirement.requirement_version || s.status !== 'completed') continue;
-          if (s.phase === 'planning' && s.subtask_id === '') {
-            const p = planArtifactSchema.safeParse(s.artifact_summary);
-            if (p.success) plan = p.data;
-          } else if (s.phase === 'plan_review') {
-            const pr = planReviewArtifactSchema.safeParse(s.artifact_summary);
-            if (pr.success && pr.data.verdict === 'approve') planReviewApproved = true;
-          } else if (s.phase === 'implementing' || s.phase === 'repairing') {
-            const im = implementationArtifactSchema.safeParse(s.artifact_summary);
-            if (im.success) {
-              implArtifacts.push(im.data);
-              hasImplementedCurrentVersion = true;
-            }
-          } else if (s.phase === 'testing') {
-            const tr = s.artifact_summary as TestReportArtifact;
-            if (tr.overall_passed && tr.candidate_sha === curHead && (!tr.worktree_fingerprint || tr.worktree_fingerprint === curFp)) {
-              lastTestReport = tr;
-            }
-          } else if (s.phase === 'code_review') {
-            const au = auditArtifactSchema.safeParse(s.artifact_summary);
-            if (au.success && au.data.verdict === 'pass' && (au.data.reviewed_sha === curHead || curHead.startsWith(au.data.reviewed_sha))) {
-              lastAudit = au.data;
-            }
-          }
-        }
-      }
 
       const pauseForUser = async (reason: string, state: 'waiting_input' | 'failed' | 'recovery_required' = 'waiting_input') => {
         journal!.state = state;
@@ -1107,12 +1226,94 @@ export class OrchestrationEngine {
         return { journal: journal!, delivery };
       };
 
+      // R06: Immediately verify candidate worktree scope on resume BEFORE any test, audit, or pending completion replay!
+      if (entry.mode === 'resume') {
+        const resumeScope = await verifyCandidateWorktreeScope({
+          worktreePath: currentWorktree.worktree_path,
+          baseSha: journal.base_sha,
+          allowedWritePaths: journal.allowed_write_paths,
+          denyWritePaths: this.config.workspace.deny_write_paths,
+          stageLabel: 'resume',
+        });
+        if (!resumeScope.ok) {
+          return pauseForUser(resumeScope.reason, 'waiting_input');
+        }
+        lastChangedFiles = resumeScope.inspection.changed_files;
+
+        const curHead = journal.candidate_sha;
+        const curFp = (await computeWorktreeFingerprint(currentWorktree.worktree_path)).fingerprint;
+        const reconstructed = reconstructResumeState({
+          journal,
+          requirement,
+          worktreeHead: curHead,
+          worktreeFingerprint: curFp,
+        });
+        planAttempt = reconstructed.planAttempt;
+        implAttempt = reconstructed.implAttempt;
+        testAttempt = reconstructed.testAttempt;
+        auditAttempt = reconstructed.auditAttempt;
+        if (!resumeForcedReplan) {
+          plan = reconstructed.plan;
+          planReviewApproved = reconstructed.planReviewApproved;
+          hasImplementedCurrentVersion = reconstructed.hasImplementedCurrentVersion;
+          lastTestReport = reconstructed.lastTestReport;
+          lastAudit = reconstructed.lastAudit;
+          implArtifacts.push(...reconstructed.implArtifacts);
+        }
+
+        // Section 5.3: If resuming with a valid full `pending_completion` (crash before/during finalization),
+        // replay the exact persisted completion request with its original request_id and ZERO duplicate model calls!
+        if (!resumeForcedReplan && journal.pending_completion && lease && this.reporter) {
+          const pc = journal.pending_completion;
+          const parsedTest = pc.test_report ? testReportArtifactSchema.safeParse(pc.test_report) : null;
+          const parsedDelivery = pc.delivery ? deliveryReportArtifactSchema.safeParse(pc.delivery) : null;
+          const versionsValid =
+            pc.candidate_sha === curHead &&
+            !resumeScope.inspection.dirty &&
+            (pc.requirement_version === undefined || pc.requirement_version === requirement.requirement_version) &&
+            (pc.task_definition_version === undefined || pc.task_definition_version === (requirement.task_definition_version ?? journal.task_definition_version));
+          if (versionsValid && parsedTest?.success && parsedDelivery?.success) {
+            await this.flushPendingMemoryWrites(repoRoot, journal, lease);
+            try {
+              await this.reporter.completeRunAtomically({
+                journal,
+                lease,
+                testReport: parsedTest.data,
+                delivery: parsedDelivery.data,
+                summary: pc.summary,
+                requestId: pc.request_id,
+                completedSubtasks: pc.completed_subtasks as CompletedSubtaskCompletionItem[],
+              });
+              journal.state = 'completed';
+              journal.completed_at = new Date().toISOString();
+              journal.waiting_reason = null;
+              journal.lease_id = null;
+              journal.lease_epoch = null;
+              journal.pending_completion = null;
+              for (const st of journal.parallel_subtasks) {
+                if (st.status === 'integrated') st.status = 'completed';
+              }
+              journal.delivery_report = parsedDelivery.data;
+              saveRunJournal(repoRoot, journal);
+              return { journal, delivery: parsedDelivery.data };
+            } catch (replayErr) {
+              if (!isTransientReporterError(replayErr)) {
+                journal.pending_completion = null;
+                saveRunJournal(repoRoot, journal);
+                return pauseForUser(`Pending completion replay rejected by server: ${replayErr instanceof Error ? replayErr.message : String(replayErr)}`, isFatalFenceError(replayErr) ? 'recovery_required' : 'waiting_input');
+              }
+              return pauseForUser(`Pending completion still unconfirmed due to transient network error: ${replayErr instanceof Error ? replayErr.message : String(replayErr)}`, 'waiting_input');
+            }
+          }
+        }
+      }
+
       const checkFenceOrControl = async (): Promise<'continue' | 'replan' | { stop: { journal: OrchestrationRunJournal; delivery: DeliveryReportArtifact } }> => {
         if (this.fatalFenceError) {
           return { stop: await pauseForUser(`Execution authority lost: ${this.fatalFenceError.message}`, 'recovery_required') };
         }
         const ctrl = await this.applyControlIfNeeded(repoRoot, journal!, requirement, lease);
-        if (ctrl === 'paused' || ctrl === 'cancelled' || ctrl === 'recovery_required') {
+        if (ctrl === 'paused' || ctrl === 'cancelled' || ctrl === 'recovery_required' || ctrl === 'waiting_input') {
           const delivery = this.buildDeliveryReport(journal!, lastChangedFiles, lastTestReport, lastAudit, implArtifacts);
           journal!.delivery_report = delivery;
           saveRunJournal(repoRoot, journal!);
@@ -1124,12 +1325,12 @@ export class OrchestrationEngine {
 
       const implementerRole = (entry.mode === 'start' ? entry.startParams.implementerRole : entry.resumeParams.implementerRole)
         ?? template.default_implementer_role;
-      let needsPlanning = template.steps.includes('planning') && !plan;
-      let needsPlanReview = template.steps.includes('plan_review') && !planReviewApproved;
-      let needsImplementation = (template.steps.includes('implementing') || template.steps.includes('parallel_implementing')) && !hasImplementedCurrentVersion;
+      let needsPlanning = template.steps.includes('planning') && (!plan || resumeForcedReplan);
+      let needsPlanReview = template.steps.includes('plan_review') && (!planReviewApproved || resumeForcedReplan);
+      let needsImplementation = (template.steps.includes('implementing') || template.steps.includes('parallel_implementing')) && (!hasImplementedCurrentVersion || resumeForcedReplan);
 
-      // F5: If resuming from `finalizing` with valid pending completion & matching SHA, skip directly to Stage 5!
-      if (entry.mode === 'resume' && journal.state === 'finalizing' && lastTestReport && lastAudit) {
+      // F5: If resuming from `finalizing` with valid verified test & audit on current versions & no replan, skip directly to Stage 5!
+      if (entry.mode === 'resume' && !resumeForcedReplan && journal.state === 'finalizing' && lastTestReport && lastAudit) {
         needsPlanning = false;
         needsPlanReview = false;
         needsImplementation = false;
@@ -1265,7 +1466,11 @@ export class OrchestrationEngine {
             });
           }
 
-          if (template.steps.includes('parallel_implementing') && implAttempt === 0) {
+          const hasPendingParallelSubtasks =
+            journal.parallel_subtasks.length > 0 &&
+            journal.parallel_subtasks.some(st => st.status !== 'integrated' && st.status !== 'completed');
+
+          if (template.steps.includes('parallel_implementing') && (implAttempt === 0 || hasPendingParallelSubtasks)) {
             if (!this.config.workspace.allow_checkpoint_commits) {
               return pauseForUser('parallel_split requires allow_checkpoint_commits: true to integrate subtask branches safely.', 'waiting_input');
             }
@@ -1273,52 +1478,71 @@ export class OrchestrationEngine {
             saveRunJournal(repoRoot, journal);
             await this.safeSync(journal);
 
-            const splitPrompt = [
-              'TASK: Produce a PARALLEL_SPLIT_ARTIFACT splitting the approved plan into 2-4 disjoint subtasks with non-overlapping allowed_write_paths within the authorized scope.',
-              `Requirement:\n${JSON.stringify(requirement)}`,
-              `Plan:\n${JSON.stringify(plan)}`,
-              'Return ONLY JSON matching: { summary, subtasks: [{ subtask_id, role, title, objective, allowed_write_paths, interface_contracts, depends_on, criteria_indices }], integration_notes }.',
-            ].join('\n\n');
+            let split: ParallelSplitArtifact;
+            if (hasPendingParallelSubtasks) {
+              // Section 5.4: Reuse persisted parallel subtask plan on resume without re-calling planner!
+              split = {
+                summary: 'Resumed parallel subtask plan',
+                subtasks: journal.parallel_subtasks.map(st => ({
+                  subtask_id: st.subtask_id,
+                  role: st.role,
+                  title: st.title.includes(': ') ? st.title.slice(st.title.indexOf(': ') + 2) : st.title,
+                  objective: st.objective,
+                  allowed_write_paths: st.allowed_write_paths,
+                  interface_contracts: [],
+                  depends_on: st.depends_on,
+                  criteria_indices: st.criteria_indices,
+                })),
+                integration_notes: '',
+              };
+            } else {
+              const splitPrompt = [
+                'TASK: Produce a PARALLEL_SPLIT_ARTIFACT splitting the approved plan into 2-4 disjoint subtasks with non-overlapping allowed_write_paths within the authorized scope.',
+                `Requirement:\n${JSON.stringify(requirement)}`,
+                `Plan:\n${JSON.stringify(plan)}`,
+                'Return ONLY JSON matching: { summary, subtasks: [{ subtask_id, role, title, objective, allowed_write_paths, interface_contracts, depends_on, criteria_indices }], integration_notes }.',
+              ].join('\n\n');
 
-            const splitRes = await this.runModelStep({
-              repoRoot,
-              journal,
-              phase: 'planning',
-              attempt: planAttempt + 1,
-              subtaskId: 'parallel-split',
-              roleId: 'planner',
-              cwd: currentWorktree.worktree_path,
-              prompt: splitPrompt,
-              schema: parallelSplitArtifactSchema,
-              schemaHint: '{ summary, subtasks, integration_notes }',
-              startedMs,
-              baseElapsedMs,
-            });
-            const postSplit = await checkFenceOrControl();
-            if (typeof postSplit === 'object') return postSplit.stop;
-            if (postSplit === 'replan') continue mainLoop;
-            if (!splitRes.ok) return pauseForUser(`Parallel split planning failed: ${splitRes.reason}`);
-            const split: ParallelSplitArtifact = splitRes.data;
+              const splitRes = await this.runModelStep({
+                repoRoot,
+                journal,
+                phase: 'planning',
+                attempt: planAttempt + 1,
+                subtaskId: 'parallel-split',
+                roleId: 'planner',
+                cwd: currentWorktree.worktree_path,
+                prompt: splitPrompt,
+                schema: parallelSplitArtifactSchema,
+                schemaHint: '{ summary, subtasks, integration_notes }',
+                startedMs,
+                baseElapsedMs,
+              });
+              const postSplit = await checkFenceOrControl();
+              if (typeof postSplit === 'object') return postSplit.stop;
+              if (postSplit === 'replan') continue mainLoop;
+              if (!splitRes.ok) return pauseForUser(`Parallel split planning failed: ${splitRes.reason}`);
+              split = splitRes.data;
 
-            // F7: Intersect EVERY subtask scope with authorized local + user scopes!
-            for (const sub of split.subtasks) {
-              const intersected = intersectWriteScopes(
-                sub.allowed_write_paths,
-                journal.allowed_write_paths,
-                this.config.workspace.deny_write_paths,
-              );
-              if (intersected.length === 0) {
-                return pauseForUser(`Parallel subtask "${sub.subtask_id}" requested write paths outside authorized scope (${sub.allowed_write_paths.join(', ')})`);
+              // F7: Intersect EVERY subtask scope with authorized local + user scopes!
+              for (const sub of split.subtasks) {
+                const intersected = intersectWriteScopes(
+                  sub.allowed_write_paths,
+                  journal.allowed_write_paths,
+                  this.config.workspace.deny_write_paths,
+                );
+                if (intersected.length === 0) {
+                  return pauseForUser(`Parallel subtask "${sub.subtask_id}" requested write paths outside authorized scope (${sub.allowed_write_paths.join(', ')})`);
+                }
+                sub.allowed_write_paths = intersected;
               }
-              sub.allowed_write_paths = intersected;
+
+              const overlaps = detectParallelScopeOverlaps(split);
+              if (overlaps.length > 0) {
+                return pauseForUser(`Parallel subtasks have overlapping write scopes (${overlaps.map(o => `${o.subtask_a}:${o.path_a} vs ${o.subtask_b}:${o.path_b}`).join('; ')}); resolve scopes before running in parallel.`);
+              }
             }
 
-            const overlaps = detectParallelScopeOverlaps(split);
-            if (overlaps.length > 0) {
-              return pauseForUser(`Parallel subtasks have overlapping write scopes (${overlaps.map(o => `${o.subtask_a}:${o.path_a} vs ${o.subtask_b}:${o.path_b}`).join('; ')}); resolve scopes before running in parallel.`);
-            }
-
-            // F7: Coordinator releases main change primary lease before spawning parallel workers so project lease capacity (2) is respected!
+            // R08/F7: Coordinator releases main change primary lease before spawning parallel workers so project lease capacity (2) is respected!
             if (lease?.lease_id && this.reporter) {
               await this.reporter.releaseLease({ changeId: journal.change_id, lease });
               journal.lease_id = null;
@@ -1326,148 +1550,96 @@ export class OrchestrationEngine {
               saveRunJournal(repoRoot, journal);
             }
 
-            const waves = scheduleSubtaskWaves(split, 2);
             implAttempt++;
-            let cumulativeSha = baseline.head_sha;
-            let cumulativeWt: ManagedWorktree | undefined;
-            const activeSubLeases: SubtaskLeaseHandle[] = [];
-
-            try {
-              for (let wIdx = 0; wIdx < waves.length; wIdx++) {
-                const wave = waves[wIdx]!;
-                const preWave = await checkFenceOrControl();
-                if (typeof preWave === 'object') return preWave.stop;
-                if (preWave === 'replan') continue mainLoop;
-
-                const waveBranches: { subtaskId: string; branchName: string }[] = [];
-                const runSingleSubtask = async (subtask: ParallelSplitArtifact['subtasks'][number]) => {
-                  // F7: Wave N branches from cumulativeSha (merged Wave N-1 result!), so dependent subtasks read real upstream edits!
-                  const subWt = await createRunWorktree({
-                    repoRoot: baseline.repo_root,
-                    worktreesDir: this.config.workspace.worktrees_dir,
-                    branchPrefix: this.config.workspace.branch_prefix,
-                    runId,
-                    subtaskId: subtask.subtask_id,
-                    baseSha: cumulativeSha,
-                  });
-
-                  let subLease: SubtaskLeaseHandle | null = null;
-                  if (this.reporter) {
-                    subLease = await this.reporter.openSubtaskLease({
-                      projectId: requirement.project_id,
-                      goalId: requirement.goal_id,
-                      title: `${subtask.subtask_id}: ${subtask.title}`,
-                      taskAcceptance: subtask.criteria_indices.map(i => requirement.acceptance[i]?.text ?? subtask.objective),
-                      goalCriteriaIndices: subtask.criteria_indices,
-                      allowedWritePaths: subtask.allowed_write_paths,
-                    });
-                    activeSubLeases.push(subLease);
-                  }
-
-                  try {
-                    const subPrompt = [
-                      'TASK: Implement assigned parallel subtask and return IMPLEMENTATION_ARTIFACT in strict JSON.',
-                      `Upstream Base SHA (includes completed dependencies): ${cumulativeSha}`,
-                      `Requirement:\n${JSON.stringify(requirement)}`,
-                      `Subtask:\n${JSON.stringify(subtask)}`,
-                      'Return ONLY JSON matching: { summary, changed_files_claimed, unresolved_items, used_feedback, recommended_test_ids, addressed_issue_ids }.',
-                    ].join('\n\n');
-
-                    const subRes = await this.runModelStep({
-                      repoRoot,
-                      journal: journal!,
-                      phase: 'implementing',
-                      attempt: implAttempt,
-                      subtaskId: subtask.subtask_id,
-                      roleId: this.config.roles[subtask.role] ? subtask.role : implementerRole,
-                      cwd: subWt.worktree_path,
-                      prompt: subPrompt,
-                      schema: implementationArtifactSchema,
-                      schemaHint: '{ summary, changed_files_claimed, unresolved_items, used_feedback, recommended_test_ids, addressed_issue_ids }',
-                      startedMs,
-                      baseElapsedMs,
-                      allowedWritePaths: subtask.allowed_write_paths,
-                    });
-                    if (!subRes.ok) return { ok: false as const, reason: `Subtask ${subtask.subtask_id} failed (${subRes.errorCode}): ${subRes.reason}` };
-                    implArtifacts.push(subRes.data);
-
-                    const commitRes = await createCheckpointCommit({
-                      worktreePath: subWt.worktree_path,
-                      baseSha: cumulativeSha,
-                      allowedWritePaths: subtask.allowed_write_paths,
-                      denyWritePaths: this.config.workspace.deny_write_paths,
-                      message: `feat(orch): ${subtask.subtask_id} - ${subtask.title}`,
-                    });
-                    return { ok: true as const, subtaskId: subtask.subtask_id, branchName: subWt.branch_name, sha: commitRes.sha };
-                  } finally {
-                    if (subLease && this.reporter) {
-                      await this.reporter.releaseAndCloseSubtask(subLease, 'abandoned');
-                    }
-                  }
-                };
-
-                // Try parallel execution; if server capacity is full (CAPACITY_REACHED), gracefully fall back to sequential wave execution!
-                const waveResults: Awaited<ReturnType<typeof runSingleSubtask>>[] = [];
-                try {
-                  const parallelRes = await Promise.all(wave.map(runSingleSubtask));
-                  waveResults.push(...parallelRes);
-                } catch (err) {
-                  if (err instanceof Error && /CAPACITY_REACHED/i.test(err.message)) {
-                    for (const sub of wave) {
-                      waveResults.push(await runSingleSubtask(sub));
-                    }
-                  } else {
-                    throw err;
-                  }
-                }
-
-                const postWave = await checkFenceOrControl();
-                if (typeof postWave === 'object') return postWave.stop;
-                if (postWave === 'replan') continue mainLoop;
-
-                const failedSub = waveResults.find(r => !r.ok);
-                if (failedSub && !failedSub.ok) {
-                  return pauseForUser(failedSub.reason);
-                }
-                for (const r of waveResults) {
-                  if (r.ok) waveBranches.push({ subtaskId: r.subtaskId, branchName: r.branchName });
-                }
-
-                // Integrate this wave immediately so the next wave can read its merged changes!
-                const integrated = await integrateParallelBranches({
-                  repoRoot: baseline.repo_root,
-                  worktreesDir: this.config.workspace.worktrees_dir,
-                  branchPrefix: this.config.workspace.branch_prefix,
-                  runId,
-                  baseSha: cumulativeSha,
-                  subtaskBranches: waveBranches,
-                  existingIntegration: cumulativeWt,
-                  integrationSuffix: 'integrated',
+            let pendingParallelStop: { journal: OrchestrationRunJournal; delivery: DeliveryReportArtifact } | null = null;
+            const parallelRes = await executeParallelWaves({
+              repoRoot,
+              baseRepoRoot: baseline.repo_root,
+              runId,
+              journal,
+              config: this.config,
+              requirement,
+              split,
+              implementerRole,
+              reporter: this.reporter,
+              activeSubtaskLeases: this.activeSubtaskLeases,
+              existingWorktree: currentWorktree.branch_name.endsWith('-integrated') ? currentWorktree : undefined,
+              runSubtaskModel: async ({ subtaskId, roleId, cwd: subCwd, prompt: subPrompt, allowedWritePaths }) => {
+                const r = await this.runModelStep({
+                  repoRoot,
+                  journal: journal!,
+                  phase: 'implementing',
+                  attempt: implAttempt,
+                  subtaskId,
+                  roleId,
+                  cwd: subCwd,
+                  prompt: subPrompt,
+                  schema: implementationArtifactSchema,
+                  schemaHint: '{ summary, changed_files_claimed, unresolved_items, used_feedback, recommended_test_ids, addressed_issue_ids }',
+                  startedMs,
+                  baseElapsedMs,
+                  allowedWritePaths,
                 });
-                if (!integrated.ok) {
-                  return pauseForUser(integrated.reason);
+                return r.ok ? { ok: true, data: r.data } : { ok: false, errorCode: r.errorCode, reason: r.reason };
+              },
+              checkControl: async () => {
+                const chk = await checkFenceOrControl();
+                if (typeof chk === 'object') {
+                  pendingParallelStop = chk.stop;
+                  return 'stop';
                 }
-                cumulativeWt = integrated.worktree;
-                cumulativeSha = integrated.integrated_sha;
-              }
-            } finally {
-              // Ensure all subtask leases are cleaned up even on error/cancel
-              if (this.reporter) {
-                for (const sl of activeSubLeases) {
-                  await this.reporter.releaseAndCloseSubtask(sl, 'abandoned').catch(() => {});
-                }
-              }
+                return chk;
+              },
+              interruptAllActive: () => this.interruptAllActive(),
+              checkBudgetExceeded: () => this.checkBudget(journal!, startedMs, baseElapsedMs, false),
+            });
+
+            if (parallelRes.kind === 'control_stop') {
+              if (pendingParallelStop) return pendingParallelStop;
+              const delivery = this.buildDeliveryReport(journal, lastChangedFiles, lastTestReport, lastAudit, implArtifacts);
+              return { journal, delivery };
+            }
+            if (parallelRes.kind === 'replan') {
+              plan = null;
+              planReviewApproved = false;
+              lastTestReport = null;
+              lastAudit = null;
+              needsPlanning = template.steps.includes('planning');
+              needsPlanReview = template.steps.includes('plan_review');
+              needsImplementation = true;
+              continue mainLoop;
+            }
+            if (parallelRes.kind === 'pause') {
+              return pauseForUser(parallelRes.reason, parallelRes.state ?? 'waiting_input');
             }
 
-            if (cumulativeWt) {
-              currentWorktree = cumulativeWt;
-              journal.worktree_path = cumulativeWt.worktree_path;
-              journal.candidate_branch = cumulativeWt.branch_name;
-              journal.candidate_sha = cumulativeSha;
-            }
-            // Re-claim coordinator primary lease on main change before testing & finalization
+            implArtifacts.push(...parallelRes.implArtifacts);
+            currentWorktree = parallelRes.worktree;
+            journal.worktree_path = currentWorktree.worktree_path;
+            journal.candidate_branch = currentWorktree.branch_name;
+            journal.candidate_sha = parallelRes.integratedSha;
+
+            // Re-claim coordinator primary lease on main change before testing & finalization (waiting gracefully on PROJECT_CAPACITY if another task momentarily holds a slot)
             if (lease && this.reporter) {
-              await this.reporter.reclaimPrimaryLease({ changeId: journal.change_id, lease });
+              const reclaimDeadline = Date.now() + Number(process.env.PREFLIGHT_ORCH_CAPACITY_WAIT_MS ?? 60_000);
+              while (true) {
+                try {
+                  await this.reporter.reclaimPrimaryLease({ changeId: journal.change_id, lease });
+                  break;
+                } catch (reclaimErr) {
+                  if (isCapacityError(reclaimErr) && Date.now() < reclaimDeadline) {
+                    const chk = await checkFenceOrControl();
+                    if (typeof chk === 'object') return chk.stop;
+                    if (chk === 'replan') continue mainLoop;
+                    await new Promise(r => setTimeout(r, 200));
+                    continue;
+                  }
+                  if (isCapacityError(reclaimErr)) {
+                    return pauseForUser('Unable to reclaim primary lease after parallel integration due to project capacity saturation; resume once a slot opens.', 'waiting_input');
+                  }
+                  throw reclaimErr;
+                }
+              }
               journal.lease_id = lease.lease_id ?? null;
               journal.lease_epoch = lease.lease_epoch ?? null;
             }
@@ -1510,15 +1682,17 @@ export class OrchestrationEngine {
             if (!implRes.ok) return pauseForUser(`Implementation failed (${implRes.errorCode}): ${implRes.reason}`);
             implArtifacts.push(implRes.data);
 
-            const inspection = await inspectWorktreeChanges({
+            const implScope = await verifyCandidateWorktreeScope({
               worktreePath: currentWorktree.worktree_path,
               baseSha: journal.base_sha,
               allowedWritePaths: journal.allowed_write_paths,
               denyWritePaths: this.config.workspace.deny_write_paths,
+              stageLabel: 'post-implementation',
             });
-            if (inspection.violations.length > 0) {
-              return pauseForUser(`Implementation touched disallowed paths: ${inspection.violations.map(v => `${v.file} (${v.reason})`).join('; ')}`);
+            if (!implScope.ok) {
+              return pauseForUser(implScope.reason, 'waiting_input');
             }
+            const inspection = implScope.inspection;
             lastChangedFiles = inspection.changed_files;
 
             if (this.config.workspace.allow_checkpoint_commits && inspection.dirty) {
@@ -1545,11 +1719,24 @@ export class OrchestrationEngine {
           continue mainLoop;
         }
 
-        // ---- STAGE 3: DETERMINISTIC LOCAL TESTS (F2 PER-CRITERION MAPPING & F4 ABORTABLE) ----
+        // ---- STAGE 3: DETERMINISTIC LOCAL TESTS (F2 PER-CRITERION MAPPING, R04 PROCESS-GROUP ABORT, R06 SCOPE GATE) ----
         if (template.steps.includes('testing') && !lastTestReport) {
           const preTest = await checkFenceOrControl();
           if (typeof preTest === 'object') return preTest.stop;
           if (preTest === 'replan') continue mainLoop;
+
+          // R06: Verify candidate worktree scope BEFORE running local tests!
+          const preTestScope = await verifyCandidateWorktreeScope({
+            worktreePath: currentWorktree.worktree_path,
+            baseSha: journal.base_sha,
+            allowedWritePaths: journal.allowed_write_paths,
+            denyWritePaths: this.config.workspace.deny_write_paths,
+            stageLabel: 'pre-test',
+          });
+          if (!preTestScope.ok) {
+            return pauseForUser(preTestScope.reason, 'waiting_input');
+          }
+          lastChangedFiles = preTestScope.inspection.changed_files;
 
           testAttempt++;
           journal.state = 'testing';
@@ -1580,6 +1767,7 @@ export class OrchestrationEngine {
             actual_model: 'local-test-runner',
             model_verified: true,
             input_version: requirement.requirement_version,
+            task_definition_version: journal.task_definition_version,
             status: 'running',
             artifact_summary: {},
             candidate_sha: journal.candidate_sha,
@@ -1595,28 +1783,35 @@ export class OrchestrationEngine {
           const abortCtrl = new AbortController();
           this.activeTestAbort = abortCtrl;
           let testReport: TestReportArtifact;
+          const runPromise = runApprovedTestCommands({
+            worktreePath: currentWorktree.worktree_path,
+            commands: selectedTestCmds,
+            criteriaIndices: requirement.acceptance.map(a => a.index),
+            criterionCommandMap: this.buildCriterionCommandMap(plan),
+            signal: abortCtrl.signal,
+          });
+          this.activeTestPromise = runPromise;
           try {
-            testReport = await runApprovedTestCommands({
-              worktreePath: currentWorktree.worktree_path,
-              commands: selectedTestCmds,
-              criteriaIndices: requirement.acceptance.map(a => a.index),
-              criterionCommandMap: this.buildCriterionCommandMap(plan),
-              signal: abortCtrl.signal,
-            });
+            testReport = await runPromise;
           } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (/STOP_UNCONFIRMED/i.test(msg)) {
+              this.stopUnconfirmed = true;
+            }
             testStep.status = 'interrupted';
             testStep.duration_ms = Date.now() - testStepStart;
             testStep.completed_at = new Date().toISOString();
-            testStep.failure_code = 'interrupted';
-            testStep.failure_message = err instanceof Error ? err.message : String(err);
+            testStep.failure_code = this.stopUnconfirmed ? 'stop_unconfirmed' : 'interrupted';
+            testStep.failure_message = msg;
             saveRunJournal(repoRoot, journal);
             await this.safeSync(journal, testStep).catch(() => {});
             const postAbort = await checkFenceOrControl();
             if (typeof postAbort === 'object') return postAbort.stop;
             if (postAbort === 'replan') continue mainLoop;
-            return pauseForUser(`Local tests interrupted: ${testStep.failure_message}`);
+            return pauseForUser(`Local tests interrupted: ${msg}`, this.stopUnconfirmed ? 'recovery_required' : 'waiting_input');
           } finally {
             this.activeTestAbort = null;
+            this.activeTestPromise = null;
           }
 
           const postTestCtrl = await checkFenceOrControl();
@@ -1682,12 +1877,18 @@ export class OrchestrationEngine {
           saveRunJournal(repoRoot, journal);
           await this.safeSync(journal);
 
-          const diffInfo = await inspectWorktreeChanges({
+          // R06: Verify candidate worktree scope BEFORE code audit (NEVER ignore violations!)
+          const auditScope = await verifyCandidateWorktreeScope({
             worktreePath: currentWorktree.worktree_path,
             baseSha: journal.base_sha,
             allowedWritePaths: journal.allowed_write_paths,
             denyWritePaths: this.config.workspace.deny_write_paths,
+            stageLabel: 'pre-audit',
           });
+          if (!auditScope.ok) {
+            return pauseForUser(auditScope.reason, 'waiting_input');
+          }
+          const diffInfo = auditScope.inspection;
           const curFp = await computeWorktreeFingerprint(currentWorktree.worktree_path);
           lastChangedFiles = diffInfo.changed_files;
 
@@ -1761,10 +1962,23 @@ export class OrchestrationEngine {
           }
         }
 
-        // ---- STAGE 5: FINAL CONSISTENCY CHECK, F6 NO-COMMIT DELIVERY, F3 ATOMIC COMPLETION ----
+        // ---- STAGE 5: FINAL CONSISTENCY CHECK, R06 SCOPE GATE, F6 NO-COMMIT DELIVERY, F3/R09 ATOMIC COMPLETION ----
         const preFinalize = await checkFenceOrControl();
         if (typeof preFinalize === 'object') return preFinalize.stop;
         if (preFinalize === 'replan') continue mainLoop;
+
+        // R06: Authoritative final scope gate across BOTH committed & uncommitted changes!
+        const finalScope = await verifyCandidateWorktreeScope({
+          worktreePath: currentWorktree.worktree_path,
+          baseSha: journal.base_sha,
+          allowedWritePaths: journal.allowed_write_paths,
+          denyWritePaths: this.config.workspace.deny_write_paths,
+          stageLabel: 'finalization',
+        });
+        if (!finalScope.ok) {
+          return pauseForUser(finalScope.reason, 'waiting_input');
+        }
+        lastChangedFiles = finalScope.inspection.changed_files;
 
         const finalFp = await computeWorktreeFingerprint(currentWorktree.worktree_path);
         const finalHead = finalFp.head_sha;
@@ -1783,16 +1997,6 @@ export class OrchestrationEngine {
             saveRunJournal(repoRoot, journal);
             continue mainLoop;
           }
-          const finalInsp = await inspectWorktreeChanges({
-            worktreePath: currentWorktree.worktree_path,
-            baseSha: journal.base_sha,
-            allowedWritePaths: journal.allowed_write_paths,
-            denyWritePaths: this.config.workspace.deny_write_paths,
-          });
-          if (finalInsp.violations.length > 0) {
-            return pauseForUser(`Scope violations found in uncommitted worktree: ${finalInsp.violations.map(v => v.file).join(', ')}`, 'waiting_input');
-          }
-          lastChangedFiles = finalInsp.changed_files;
           return pauseForUser(
             `Patch verified (tests & audit passed, fingerprint=${finalFp.fingerprint.slice(0, 12)}) without creating a local commit because allow_checkpoint_commits=false. Inspect worktree branch "${currentWorktree.branch_name}" and commit manually to finalize.`,
             'waiting_input',
@@ -1823,7 +2027,7 @@ export class OrchestrationEngine {
           saveRunJournal(repoRoot, journal);
           continue mainLoop;
         }
-        if (lastAudit && lastAudit.reviewed_sha !== finalHead && !finalHead.startsWith(lastAudit.reviewed_sha)) {
+        if (lastAudit && lastAudit.reviewed_sha !== finalHead) {
           const staleSha = lastAudit.reviewed_sha;
           lastAudit = null;
           appendRunEvent(journal, 'verification.invalidated', 'git_fact', { reason: `HEAD ${finalHead} diverged from audited SHA ${staleSha}` });
@@ -1831,7 +2035,7 @@ export class OrchestrationEngine {
           continue mainLoop;
         }
 
-        // F3: Persist `finalizing`, stable `finalize_request_id`, pending completion payload, and pending memory writes BEFORE server completion!
+        // F3/Section 5.3/R09: Persist `finalizing`, stable `finalize_request_id`, FULL completion request payload (including completed_subtasks), and pending memory writes BEFORE server completion!
         journal.state = 'finalizing';
         journal.candidate_sha = finalHead;
         journal.finalize_request_id ??= randomUUID();
@@ -1863,6 +2067,38 @@ export class OrchestrationEngine {
           }
         }
 
+        // R09: Build domain-compliant completion payloads for every integrated parallel child subtask!
+        const completedSubtasks: CompletedSubtaskCompletionItem[] = [];
+        if (lastTestReport && journal.parallel_subtasks.length > 0) {
+          const cmdSummary = lastTestReport.commands.map(c => c.command_display).join(' && ').slice(0, 200);
+          for (const st of journal.parallel_subtasks) {
+            if (st.status !== 'integrated' || !st.change_id || !st.change_version || !st.subtask_sha) continue;
+            const criteria = st.criteria_indices.map((goalIdx, subIdx) => {
+              const matchedEv = lastTestReport!.criteria_evidence.find(c => c.criterion_index === goalIdx)
+                ?? lastTestReport!.criteria_evidence[0];
+              return {
+                index: subIdx,
+                passed: Boolean(matchedEv?.passed),
+                evidence: `${matchedEv?.evidence ?? 'Integrated test suite passed'} [subtask_sha=${st.subtask_sha!.slice(0, 12)}, integrated_sha=${finalHead.slice(0, 12)}]`,
+              };
+            });
+            completedSubtasks.push({
+              change_id: st.change_id,
+              expected_version: st.change_version,
+              subtask_sha: st.subtask_sha,
+              summary: st.summary ?? `Parallel subtask ${st.subtask_id} integrated into ${finalHead.slice(0, 12)}`,
+              verification: {
+                head_sha: finalHead,
+                command: cmdSummary,
+                result: 'passed',
+                definition_version: st.definition_version ?? 1,
+                goal_definition_version: st.goal_definition_version ?? (lease?.goal_definition_version ?? requirement.requirement_version),
+                criteria,
+              },
+            });
+          }
+        }
+
         const pendingDelivery = this.buildDeliveryReport(
           { ...journal, state: 'completed' },
           lastChangedFiles,
@@ -1874,12 +2110,25 @@ export class OrchestrationEngine {
         journal.pending_completion = {
           request_id: journal.finalize_request_id,
           candidate_sha: finalHead,
+          candidate_branch: journal.candidate_branch,
           summary: completionSummary,
+          expected_change_version: lease?.change_version,
+          requirement_version: journal.requirement_version,
+          task_definition_version: journal.task_definition_version,
+          test_report: lastTestReport ? (lastTestReport as unknown as Record<string, unknown>) : undefined,
+          delivery: pendingDelivery as unknown as Record<string, unknown>,
+          completed_subtasks: completedSubtasks.map(cs => ({
+            change_id: cs.change_id,
+            expected_version: cs.expected_version,
+            subtask_sha: cs.subtask_sha,
+            summary: cs.summary,
+            verification: cs.verification as unknown as Record<string, unknown>,
+          })),
+          created_at: new Date().toISOString(),
         };
         saveRunJournal(repoRoot, journal);
 
         // Flush memory writes BEFORE completeRunAtomically (while lease & session are still active!)
-        // Wait: findings/feedback_use only need active session, and can also run after or before complete; running BEFORE complete ensures they're recorded before session closes!
         await this.flushPendingMemoryWrites(repoRoot, journal, lease);
 
         // F3: Server MUST confirm completion BEFORE local journal writes `completed`!
@@ -1894,6 +2143,7 @@ export class OrchestrationEngine {
                 delivery: pendingDelivery,
                 summary: completionSummary,
                 requestId: journal.finalize_request_id,
+                completedSubtasks: completedSubtasks.length ? completedSubtasks : undefined,
               });
               serverConfirmed = true;
             } catch (err) {
@@ -1934,11 +2184,14 @@ export class OrchestrationEngine {
           markControlCommandOutcome(repoRoot, journal.run_id, lc.id, 'rejected', 'Workflow run already committed completed on server');
         }
 
-        // ONLY NOW (after server confirmed!) mark local journal `completed`
+        // ONLY NOW (after server confirmed!) mark local journal & integrated subtasks `completed`
         journal.state = 'completed';
         journal.completed_at = new Date().toISOString();
         journal.waiting_reason = null;
         journal.pending_completion = null;
+        for (const st of journal.parallel_subtasks) {
+          if (st.status === 'integrated') st.status = 'completed';
+        }
         const finalDelivery = this.buildDeliveryReport(journal, lastChangedFiles, lastTestReport, lastAudit, implArtifacts);
         journal.delivery_report = finalDelivery;
         appendRunEvent(journal, 'run.completed', 'local_executor', {
