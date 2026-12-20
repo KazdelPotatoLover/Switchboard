@@ -1,0 +1,132 @@
+{
+  "version": 1,
+  "enabled": false,
+  "default_template": "standard",
+  "providers": {
+    "antigravity": {
+      "kind": "antigravity_acp",
+      "enabled": true,
+      "binary": "agy",
+      "args": ["acp"],
+      "billing_mode": "subscription"
+    },
+    "codex": {
+      "kind": "codex_app_server",
+      "enabled": true,
+      "binary": "codex",
+      "args": ["app-server", "--listen", "stdio://"],
+      "billing_mode": "subscription"
+    },
+    "company_gpt": {
+      "kind": "company_gpt_api",
+      "enabled": false,
+      "billing_mode": "api",
+      "read_only": true,
+      "allowed_project_ids": [],
+      "allowed_models": [],
+      "allowed_data_categories": ["diff_summary", "test_summary", "plan_summary"],
+      "max_requests_per_run": 4,
+      "max_tokens_per_request": 16384
+    }
+  },
+  "models": {
+    "neon": {
+      "provider": "antigravity",
+      "model_id": "Gemini Neon",
+      "display_name": "Gemini Neon",
+      "reasoning_effort": "high",
+      "supports_write": false,
+      "supports_read_only": true
+    },
+    "hydrogen": {
+      "provider": "antigravity",
+      "model_id": "Gemini Hydrogen",
+      "display_name": "Gemini Hydrogen",
+      "reasoning_effort": "high",
+      "supports_write": true,
+      "supports_read_only": true
+    },
+    "helium": {
+      "provider": "antigravity",
+      "model_id": "Gemini Helium",
+      "display_name": "Gemini Helium",
+      "reasoning_effort": "medium",
+      "supports_write": true,
+      "supports_read_only": true
+    },
+    "gpt": {
+      "provider": "codex",
+      "model_id": "gpt-5",
+      "display_name": "GPT (Codex)",
+      "reasoning_effort": "high",
+      "supports_write": false,
+      "supports_read_only": true
+    }
+  },
+  "roles": {
+    "planner": {
+      "model_profile": "neon",
+      "access_mode": "read_only",
+      "description": "需求分析、架构设计与任务规划",
+      "allow_fallback": false
+    },
+    "plan_reviewer": {
+      "model_profile": "gpt",
+      "access_mode": "read_only",
+      "description": "实施方案审查与边界核查",
+      "allow_fallback": false
+    },
+    "implementer_backend": {
+      "model_profile": "hydrogen",
+      "access_mode": "workspace_write",
+      "description": "后端实现与问题修复",
+      "allow_fallback": false
+    },
+    "implementer_frontend": {
+      "model_profile": "helium",
+      "access_mode": "workspace_write",
+      "description": "前端实现与常规任务",
+      "allow_fallback": false
+    },
+    "auditor": {
+      "model_profile": "gpt",
+      "access_mode": "read_only",
+      "description": "独立只读代码审计与交叉验证",
+      "allow_fallback": false
+    }
+  },
+  "budgets": {
+    "max_minutes": 30,
+    "max_model_tasks": 8,
+    "max_plan_revisions": 1,
+    "max_repairs": 2,
+    "max_format_repairs_per_step": 1,
+    "step_timeout_seconds": 300
+  },
+  "workspace": {
+    "allowed_write_paths": ["src", "public", "tests", "scripts", "docs"],
+    "deny_write_paths": [".env", ".preflight", ".git"],
+    "allow_checkpoint_commits": true,
+    "branch_prefix": "codex/run-",
+    "worktrees_dir": ".preflight/worktrees"
+  },
+  "test_commands": [
+    {
+      "id": "typecheck",
+      "label": "TypeScript Typecheck",
+      "command": "npm",
+      "args": ["run", "typecheck"],
+      "timeout_seconds": 120,
+      "env_allowlist": []
+    },
+    {
+      "id": "unit",
+      "label": "Unit Tests",
+      "command": "npm",
+      "args": ["test"],
+      "timeout_seconds": 180,
+      "env_allowlist": []
+    }
+  ],
+  "default_test_command_ids": ["typecheck", "unit"]
+}

@@ -1,0 +1,324 @@
+#!/usr/bin/env node
+/**
+ * Deterministic mock Antigravity ACP server (JSON-RPC 2.0 over stdio) for automated tests.
+ * Driven via env vars (MOCK_ACP_SCENARIO, MOCK_ACP_RESPONSE_FILE, MOCK_ACP_NO_RESUME, etc.).
+ */
+import process from 'node:process';
+import { setTimeout } from 'node:timers';
+import { createInterface } from 'node:readline';
+import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+
+if (process.env.MOCK_ACP_ASSERT_CLEAN_ENV === '1') {
+  if (process.env.PREFLIGHT_AGENT_TOKEN || process.env.COMPANY_GPT_API_KEY) {
+    process.stderr.write('SECRET_ENV_LEAKED\n');
+    process.exit(99);
+  }
+  if (process.env.PREFLIGHT_ORCHESTRATION_SUBAGENT !== '1') {
+    process.stderr.write('MISSING_ANTI_RECURSION_FLAG\n');
+    process.exit(98);
+  }
+}
+
+const scenario = process.env.MOCK_ACP_SCENARIO ?? 'ok';
+const noResume = process.env.MOCK_ACP_NO_RESUME === '1';
+
+const MODELS = [
+  { value: 'Gemini Neon', name: 'Gemini Neon', description: 'Planning and architecture' },
+  { value: 'Gemini Hydrogen', name: 'Gemini Hydrogen', description: 'Backend and repair' },
+  { value: 'Gemini Helium', name: 'Gemini Helium', description: 'Frontend and general tasks' },
+];
+
+const sessions = new Map();
+let nextSession = 1;
+let nextReqId = 1000;
+const pendingClientRequests = new Map();
+const activePrompts = new Map();
+
+function send(obj) {
+  process.stdout.write(JSON.stringify(obj) + '\n');
+}
+
+function requestClient(method, params) {
+  const id = ++nextReqId;
+  return new Promise((resolveReq, rejectReq) => {
+    pendingClientRequests.set(id, { resolve: resolveReq, reject: rejectReq });
+    send({ jsonrpc: '2.0', id, method, params });
+  });
+}
+
+function buildConfigOptions(session) {
+  return [
+    {
+      id: 'model',
+      name: 'Model',
+      category: 'model',
+      type: 'select',
+      currentValue: session.model,
+      options: MODELS,
+    },
+    {
+      id: 'thought_level',
+      name: 'Reasoning',
+      category: 'thought_level',
+      type: 'select',
+      currentValue: session.thoughtLevel,
+      options: [
+        { value: 'low', name: 'Low' },
+        { value: 'medium', name: 'Medium' },
+        { value: 'high', name: 'High' },
+      ],
+    },
+  ];
+}
+
+let promptCount = 0;
+
+function defaultResponseForPrompt(promptText, session) {
+  if (process.env.MOCK_ACP_SCRIPT_FILE) {
+    const script = JSON.parse(readFileSync(process.env.MOCK_ACP_SCRIPT_FILE, 'utf8'));
+    if (Array.isArray(script.responses) && script.responses.length > 0) {
+      const idx = Math.min(promptCount - 1, script.responses.length - 1);
+      return typeof script.responses[idx] === 'string'
+        ? script.responses[idx]
+        : JSON.stringify(script.responses[idx]);
+    }
+  }
+  if (scenario === 'invalid_json_once' && promptCount === 1) {
+    return 'Here is my analysis without valid json formatting.';
+  }
+  if (scenario === 'invalid_json_always') {
+    return 'Still not JSON at all.';
+  }
+  if (promptText.includes('PLAN_ARTIFACT')) {
+    return JSON.stringify({
+      summary: `Plan created by ${session.model}`,
+      steps: [
+        { id: 's1', title: 'Update target module', description: 'Apply fix in allowed file', expected_files: ['src/app.ts'], depends_on: [] },
+      ],
+      expected_files: ['src/app.ts'],
+      risks: ['Keep existing API compatible'],
+      verification_plan: [{ criterion_index: 0, method: 'Run unit tests', test_command_id: 'unit' }],
+      referenced_feedback_ids: [],
+      open_questions: [],
+    });
+  }
+  return JSON.stringify({
+    summary: `Implemented by ${session.model}`,
+    changed_files_claimed: ['src/app.ts'],
+    unresolved_items: [],
+    used_feedback: [],
+    recommended_test_ids: ['unit'],
+    addressed_issue_ids: [],
+  });
+}
+
+async function handlePrompt(id, params) {
+  const session = sessions.get(params.sessionId);
+  if (!session) {
+    send({ jsonrpc: '2.0', id, error: { code: -32002, message: 'Session not found' } });
+    return;
+  }
+  promptCount++;
+
+  if (scenario === 'quota_exhausted') {
+    send({ jsonrpc: '2.0', id, error: { code: -32029, message: 'Quota exhausted for this Antigravity subscription' } });
+    return;
+  }
+  if (scenario === 'not_authenticated') {
+    send({ jsonrpc: '2.0', id, error: { code: -32001, message: 'Authentication required: please run agy login' } });
+    return;
+  }
+  if (scenario === 'crash') {
+    process.exit(17);
+  }
+
+  const promptText = Array.isArray(params.prompt)
+    ? params.prompt.map(b => b.text ?? '').join('\n')
+    : String(params.prompt ?? '');
+
+  // Optional permission check scenario
+  if (scenario === 'request_write_permission' || scenario === 'request_shell_permission') {
+    const permRes = await requestClient('session/request_permission', {
+      sessionId: session.id,
+      toolCall: {
+        toolCallId: `tc-${promptCount}`,
+        title: scenario === 'request_shell_permission' ? 'Run shell command: rm -rf /tmp/x' : 'Write file src/forbidden.ts',
+        kind: scenario === 'request_shell_permission' ? 'execute' : 'edit',
+        locations: [{ path: scenario === 'request_shell_permission' ? '' : 'src/forbidden.ts' }],
+      },
+      options: [
+        { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+        { optionId: 'reject_once', name: 'Reject once', kind: 'reject_once' },
+      ],
+    });
+    const outcome = permRes?.outcome ?? {};
+    if (outcome.outcome === 'cancelled' || outcome.optionId === 'reject_once') {
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: session.id,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: JSON.stringify({ permission_denied: true }) },
+          },
+        },
+      });
+      send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn', permissionDenied: true } });
+      return;
+    }
+  }
+
+  // Optional file edit when running inside an integration worktree
+  if (process.env.MOCK_ACP_EDIT_FILE && process.env.MOCK_ACP_EDIT_CONTENT !== undefined) {
+    const target = resolve(session.cwd, process.env.MOCK_ACP_EDIT_FILE);
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, process.env.MOCK_ACP_EDIT_CONTENT, 'utf8');
+  }
+
+  if (scenario === 'hang_until_cancel') {
+    const state = { cancelled: false };
+    activePrompts.set(session.id, {
+      cancel: () => {
+        state.cancelled = true;
+        send({ jsonrpc: '2.0', id, result: { stopReason: 'cancelled' } });
+      },
+    });
+    setTimeout(() => {
+      if (!state.cancelled) {
+        activePrompts.delete(session.id);
+        send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } });
+      }
+    }, 30000);
+    return;
+  }
+
+  const text = defaultResponseForPrompt(promptText, session);
+  send({
+    jsonrpc: '2.0',
+    method: 'session/update',
+    params: {
+      sessionId: session.id,
+      update: {
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text },
+      },
+    },
+  });
+  send({
+    jsonrpc: '2.0',
+    id,
+    result: {
+      stopReason: 'end_turn',
+      usage: { inputTokens: 120, outputTokens: 45, totalTokens: 165 },
+    },
+  });
+}
+
+createInterface({ input: process.stdin }).on('line', (line) => {
+  if (!line.trim()) return;
+  let msg;
+  try {
+    msg = JSON.parse(line);
+  } catch {
+    return;
+  }
+
+  // Response to agent-initiated request (e.g. session/request_permission)
+  if (msg.id !== undefined && !msg.method) {
+    const waiter = pendingClientRequests.get(msg.id);
+    if (waiter) {
+      pendingClientRequests.delete(msg.id);
+      if (msg.error) waiter.reject(new Error(msg.error.message));
+      else waiter.resolve(msg.result);
+    }
+    return;
+  }
+
+  const { id, method, params = {} } = msg;
+  if (method === 'initialize') {
+    if (scenario === 'not_authenticated') {
+      send({ jsonrpc: '2.0', id, error: { code: -32001, message: 'Not authenticated with Antigravity' } });
+      return;
+    }
+    send({
+      jsonrpc: '2.0',
+      id,
+      result: {
+        protocolVersion: 1,
+        agentInfo: { name: 'mock-antigravity-acp', version: '0.1.0-mock' },
+        agentCapabilities: { loadSession: !noResume },
+      },
+    });
+  } else if (method === 'session/new') {
+    const sid = `acp-sess-${nextSession++}`;
+    const session = { id: sid, cwd: params.cwd ?? process.cwd(), model: 'Gemini Neon', thoughtLevel: 'high' };
+    sessions.set(sid, session);
+    send({
+      jsonrpc: '2.0',
+      id,
+      result: {
+        sessionId: sid,
+        configOptions: buildConfigOptions(session),
+      },
+    });
+  } else if (method === 'session/load') {
+    if (noResume) {
+      send({ jsonrpc: '2.0', id, error: { code: -32601, message: 'session/load is not supported' } });
+      return;
+    }
+    const existing = sessions.get(params.sessionId);
+    if (!existing) {
+      send({ jsonrpc: '2.0', id, error: { code: -32002, message: 'Session not found' } });
+      return;
+    }
+    send({
+      jsonrpc: '2.0',
+      id,
+      result: {
+        sessionId: existing.id,
+        configOptions: buildConfigOptions(existing),
+      },
+    });
+  } else if (method === 'session/set_config_option') {
+    const session = sessions.get(params.sessionId);
+    if (!session) {
+      send({ jsonrpc: '2.0', id, error: { code: -32002, message: 'Session not found' } });
+      return;
+    }
+    if (params.configId === 'model') {
+      if (scenario === 'model_unavailable') {
+        send({ jsonrpc: '2.0', id, error: { code: -32010, message: `Model "${params.value}" is unavailable on this account` } });
+        return;
+      }
+      if (scenario === 'model_mismatch') {
+        session.model = 'Gemini Helium'; // Deliberately return wrong model to verify adapter catches mismatch!
+      } else {
+        if (!MODELS.some(m => m.value === params.value)) {
+          send({ jsonrpc: '2.0', id, error: { code: -32602, message: `Unknown model "${params.value}"` } });
+          return;
+        }
+        session.model = params.value;
+      }
+    } else if (params.configId === 'thought_level') {
+      session.thoughtLevel = params.value;
+    }
+    send({
+      jsonrpc: '2.0',
+      id,
+      result: { configOptions: buildConfigOptions(session) },
+    });
+  } else if (method === 'session/prompt') {
+    void handlePrompt(id, params);
+  } else if (method === 'session/cancel') {
+    const active = activePrompts.get(params.sessionId);
+    if (active) {
+      activePrompts.delete(params.sessionId);
+      active.cancel();
+    }
+    if (id !== undefined) send({ jsonrpc: '2.0', id, result: {} });
+  } else if (id !== undefined) {
+    send({ jsonrpc: '2.0', id, error: { code: -32601, message: `Unknown method ${method}` } });
+  }
+});
