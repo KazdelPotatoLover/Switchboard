@@ -521,6 +521,7 @@ export class PreflightStdioBridge {
           role_override: rawArgs.role_override && typeof rawArgs.role_override === 'object'
             ? rawArgs.role_override as { role: string; model_profile: string }
             : undefined,
+          token: this.options.token,
         });
         const payload = { data, meta: { source: 'preflight-bridge-local', repo: this.connection.repo } };
         return { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload };

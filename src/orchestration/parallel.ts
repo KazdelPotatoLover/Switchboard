@@ -125,13 +125,15 @@ export async function integrateParallelBranches(params: {
   runId: string;
   baseSha: string;
   subtaskBranches: { subtaskId: string; branchName: string }[];
+  existingIntegration?: ManagedWorktree;
+  integrationSuffix?: string;
 }): Promise<IntegrationResult> {
-  const integratedWt = await createRunWorktree({
+  const integratedWt = params.existingIntegration ?? await createRunWorktree({
     repoRoot: params.repoRoot,
     worktreesDir: params.worktreesDir,
     branchPrefix: params.branchPrefix,
     runId: params.runId,
-    subtaskId: 'integrated',
+    subtaskId: params.integrationSuffix ?? 'integrated',
     baseSha: params.baseSha,
   });
 

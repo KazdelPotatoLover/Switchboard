@@ -1,5 +1,6 @@
+import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
-import { existsSync, mkdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { buildSanitizedTestEnv, isPathWithinAllowedScopes, normalizeRepoRelativePath } from '../adapter/env.js';
@@ -209,24 +210,60 @@ function classifyTestFailure(exitCode: number | null, timedOut: boolean, output:
   return 'nonzero_exit';
 }
 
+export async function computeWorktreeFingerprint(worktreePath: string): Promise<{
+  head_sha: string;
+  dirty: boolean;
+  fingerprint: string;
+}> {
+  const headSha = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: worktreePath, timeout: 5000 })).stdout.trim();
+  const statusOut = (await execFileAsync('git', ['status', '--porcelain=v1', '-uall'], { cwd: worktreePath, timeout: 5000 })).stdout;
+  const dirty = statusOut.trim().length > 0;
+  const diffOut = (await execFileAsync('git', ['diff', 'HEAD'], {
+    cwd: worktreePath,
+    timeout: 10000,
+    maxBuffer: 4 * 1024 * 1024,
+  })).stdout;
+  const hash = createHash('sha256')
+    .update(headSha)
+    .update('\0')
+    .update(statusOut)
+    .update('\0')
+    .update(diffOut);
+  for (const rawLine of statusOut.split('\n')) {
+    const line = rawLine.trimEnd();
+    if (!line.startsWith('?? ')) continue;
+    const rel = line.slice(3).trim();
+    try {
+      hash.update('\0U:').update(rel).update('\0').update(readFileSync(resolve(worktreePath, rel)));
+    } catch { /* ignore unreadable */ }
+  }
+  return { head_sha: headSha, dirty, fingerprint: hash.digest('hex').slice(0, 32) };
+}
+
 /**
  * Executes ONLY pre-approved deterministic TestCommandSpec entries in a sanitized environment.
  * Never evaluates raw shell strings or model-generated commands.
+ * Maps each acceptance criterion explicitly to approved commands; missing coverage fails honestly.
  */
 export async function runApprovedTestCommands(params: {
   worktreePath: string;
   commands: TestCommandSpec[];
   criteriaIndices: number[];
+  criterionCommandMap?: Map<number, string[]>;
+  signal?: AbortSignal;
 }): Promise<TestReportArtifact> {
   if (params.commands.length === 0) {
     throw new Error('No approved test commands configured; refusing to claim tests passed without running real checks');
   }
-  const headSha = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: params.worktreePath, timeout: 5000 })).stdout.trim();
-  const statusOut = (await execFileAsync('git', ['status', '--porcelain'], { cwd: params.worktreePath, timeout: 5000 })).stdout.trim();
-  const worktreeDirty = statusOut.length > 0;
+  const fp = await computeWorktreeFingerprint(params.worktreePath);
+  const headSha = fp.head_sha;
+  const worktreeDirty = fp.dirty;
 
   const outcomes: TestReportArtifact['commands'] = [];
   for (const spec of params.commands) {
+    if (params.signal?.aborted) {
+      throw new Error('TEST_INTERRUPTED: Local test execution cancelled by user control');
+    }
     const started = Date.now();
     const env = buildSanitizedTestEnv(spec.env_allowlist);
     let exitCode: number | null = 0;
@@ -240,9 +277,13 @@ export async function runApprovedTestCommands(params: {
         env,
         timeout: spec.timeout_seconds * 1000,
         maxBuffer: 2 * 1024 * 1024,
+        signal: params.signal,
       });
       combined = `${res.stdout}${res.stderr}`.trim();
     } catch (err) {
+      if (params.signal?.aborted) {
+        throw new Error('TEST_INTERRUPTED: Local test execution cancelled by user control');
+      }
       const e = err as NodeJS.ErrnoException & { code?: string | number; killed?: boolean; signal?: string; stdout?: string; stderr?: string };
       timedOut = Boolean(e.killed && e.signal === 'SIGTERM');
       if (e.code === 'ENOENT') {
@@ -271,23 +312,76 @@ export async function runApprovedTestCommands(params: {
     });
   }
 
-  const overallPassed = outcomes.every(o => o.passed);
-  const summaryEvidence = outcomes
-    .map(o => `${o.command_id}=${o.passed ? 'passed' : `failed(${o.failure_category},exit=${o.exit_code})`}`)
-    .join(', ');
-  const primaryCmd = outcomes[0]!.command_id;
+  // Build explicit per-criterion command coverage map (F2)
+  const outcomeById = new Map(outcomes.map(o => [o.command_id, o]));
+  const specById = new Map(params.commands.map(c => [c.id, c]));
+  const missingCriteriaIndices: number[] = [];
+  const criteriaEvidence: TestReportArtifact['criteria_evidence'] = [];
+
+  for (const index of params.criteriaIndices) {
+    const mappedIds = new Set<string>();
+    // 1. Explicit config coverage on command spec
+    for (const spec of params.commands) {
+      if (spec.covers_all_criteria) mappedIds.add(spec.id);
+      else if (spec.covers_criteria?.includes(index)) mappedIds.add(spec.id);
+    }
+    // 2. Validated planner verification_plan mapping (only referencing approved executed commands)
+    for (const cmdId of params.criterionCommandMap?.get(index) ?? []) {
+      const spec = specById.get(cmdId);
+      // Do not allow planner to force a command onto a criterion if the command explicitly declared covers_criteria excluding it
+      if (spec && (!spec.covers_criteria || spec.covers_criteria.includes(index))) {
+        mappedIds.add(cmdId);
+      }
+    }
+    // 3. Single-criterion fallback when command did not restrict covers_criteria
+    if (mappedIds.size === 0 && params.criteriaIndices.length === 1) {
+      for (const spec of params.commands) {
+        if (!spec.covers_criteria || spec.covers_criteria.includes(index)) {
+          mappedIds.add(spec.id);
+        }
+      }
+    }
+
+    const coveredOutcomes = [...mappedIds]
+      .map(id => outcomeById.get(id))
+      .filter((o): o is NonNullable<typeof o> => Boolean(o));
+
+    if (coveredOutcomes.length === 0) {
+      missingCriteriaIndices.push(index);
+      criteriaEvidence.push({
+        criterion_index: index,
+        passed: false,
+        command_id: 'unmapped',
+        evidence: `No approved test command mapped to verify acceptance criterion #${index}`,
+      });
+      continue;
+    }
+
+    const critPassed = coveredOutcomes.every(o => o.passed);
+    const primary = coveredOutcomes[0]!;
+    const summary = coveredOutcomes
+      .map(o => `${o.command_id}=${o.passed ? 'passed' : `failed(${o.failure_category},exit=${o.exit_code})`}`)
+      .join(', ');
+    criteriaEvidence.push({
+      criterion_index: index,
+      passed: critPassed,
+      command_id: primary.command_id,
+      evidence: `Local test run on ${headSha.slice(0, 12)} (fp=${fp.fingerprint.slice(0, 10)}): ${summary}`,
+    });
+  }
+
+  const allCommandsPassed = outcomes.every(o => o.passed);
+  const allCriteriaPassed = criteriaEvidence.length > 0 && criteriaEvidence.every(c => c.passed) && missingCriteriaIndices.length === 0;
+  const overallPassed = allCommandsPassed && allCriteriaPassed;
 
   return {
     candidate_sha: headSha,
     worktree_dirty: worktreeDirty,
+    worktree_fingerprint: fp.fingerprint,
     overall_passed: overallPassed,
+    missing_criteria_indices: missingCriteriaIndices,
     commands: outcomes,
-    criteria_evidence: params.criteriaIndices.map(index => ({
-      criterion_index: index,
-      passed: overallPassed,
-      command_id: primaryCmd,
-      evidence: `Local test run on ${headSha.slice(0, 12)}: ${summaryEvidence}`,
-    })),
+    criteria_evidence: criteriaEvidence,
     executed_at: new Date().toISOString(),
   };
 }

@@ -57,6 +57,8 @@ export const testCommandSchema = z.object({
   args: z.array(z.string().max(200).refine(a => !SHELL_METACHARS.test(a), 'Shell metacharacters are not allowed in test args')).max(30).default([]),
   timeout_seconds: z.number().int().min(5).max(900).default(180),
   env_allowlist: z.array(z.string().regex(/^[A-Z][A-Z0-9_]{0,64}$/)).max(20).default([]),
+  covers_criteria: z.array(z.number().int().min(0)).max(30).optional(),
+  covers_all_criteria: z.boolean().optional(),
 }).strict();
 export type TestCommandSpec = z.infer<typeof testCommandSchema>;
 
@@ -468,4 +470,51 @@ export function assertProviderAllowedForProject(
       throw new Error(`Model "${modelId}" is not authorized in company_gpt_api allowed_models`);
     }
   }
+}
+
+function normalizeScopePrefix(p: string): string | null {
+  const norm = p.replace(/\\/g, '/').trim().replace(/^\.\//, '').replace(/\/+$/, '');
+  if (!norm || norm.startsWith('/') || norm.includes('..') || /^[a-zA-Z]:/.test(norm)) return null;
+  const lower = norm.toLowerCase();
+  if (SENSITIVE_PATH_FRAGMENTS.some(f => lower === f || lower.startsWith(`${f}/`) || lower.endsWith(`/${f}`) || lower.includes(`/${f}/`))) {
+    return null;
+  }
+  return norm;
+}
+
+/**
+ * Computes the strict intersection of requested user/subtask scopes against locally authorized
+ * workspace write scopes (excluding denied paths). Never allows widening local permissions.
+ */
+export function intersectWriteScopes(
+  requestedScopes: string[],
+  localAllowedScopes: string[],
+  denyScopes: string[] = [],
+): string[] {
+  const allowed = localAllowedScopes.map(normalizeScopePrefix).filter((s): s is string => Boolean(s));
+  const denied = denyScopes.map(s => s.replace(/\\/g, '/').trim().replace(/^\.\//, '').replace(/\/+$/, '')).filter(Boolean);
+  const isDenied = (p: string) => denied.some(d => p === d || p.startsWith(`${d}/`));
+
+  if (requestedScopes.length === 0) {
+    return allowed.filter(a => !isDenied(a));
+  }
+
+  const out = new Set<string>();
+  for (const rawReq of requestedScopes) {
+    const req = normalizeScopePrefix(rawReq);
+    if (!req || isDenied(req)) continue;
+    for (const loc of allowed) {
+      if (isDenied(loc)) continue;
+      if (loc === '.' || loc === '*') {
+        out.add(req);
+      } else if (req === '.' || req === '*') {
+        out.add(loc);
+      } else if (req === loc || req.startsWith(`${loc}/`)) {
+        out.add(req);
+      } else if (loc.startsWith(`${req}/`)) {
+        out.add(loc);
+      }
+    }
+  }
+  return [...out];
 }

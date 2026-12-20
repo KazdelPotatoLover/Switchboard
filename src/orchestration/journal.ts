@@ -10,6 +10,7 @@ export const ORCHESTRATION_RUNS_RELATIVE_DIR = join('.preflight', 'orchestration
 
 export const runStepRecordSchema = z.object({
   id: z.uuid(),
+  run_epoch: z.number().int().positive().default(1),
   phase: z.enum(['intake', 'planning', 'plan_review', 'implementing', 'integrating', 'testing', 'code_review', 'repairing', 'finalizing']),
   attempt: z.number().int().positive(),
   subtask_id: z.string().default(''),
@@ -60,13 +61,33 @@ export const runControlCommandSchema = z.object({
     model_profile: z.string().min(1).max(64),
   }).optional(),
   created_at: z.string(),
+  status: z.enum(['accepted', 'applied', 'rejected']).default('accepted'),
+  status_reason: z.string().max(500).optional(),
   applied: z.boolean().default(false),
+  applied_at: z.string().optional(),
 }).strict();
 export type RunControlCommand = z.infer<typeof runControlCommandSchema>;
+
+export const runControlQueueSchema = z.object({
+  version: z.literal(1),
+  run_id: z.uuid(),
+  commands: z.array(runControlCommandSchema).default([]),
+}).strict();
+
+export const pendingMemoryWriteSchema = z.object({
+  id: z.uuid(),
+  kind: z.enum(['feedback_use', 'finding']),
+  payload: z.record(z.string(), z.unknown()),
+  synced: z.boolean().default(false),
+  last_error: z.string().optional(),
+}).strict();
+export type PendingMemoryWrite = z.infer<typeof pendingMemoryWriteSchema>;
 
 export const orchestrationRunJournalSchema = z.object({
   version: z.literal(1),
   run_id: z.uuid(),
+  start_request_id: z.uuid().optional(),
+  start_params_hash: z.string().optional(),
   server_url: z.string().optional(),
   instance_id: z.uuid().optional(),
   user_id: z.uuid().optional(),
@@ -83,10 +104,12 @@ export const orchestrationRunJournalSchema = z.object({
   run_epoch: z.number().int().positive(),
   control_version: z.number().int().positive(),
   requirement_version: z.number().int().positive(),
+  expected_requirement_version: z.number().int().positive().optional(),
   base_sha: z.string().min(7),
   candidate_branch: z.string().nullable().default(null),
   candidate_sha: z.string().nullable().default(null),
   worktree_path: z.string().nullable().default(null),
+  worktree_fingerprint: z.string().nullable().default(null),
   executor_session_id: z.uuid().nullable().default(null),
   lease_id: z.uuid().nullable().default(null),
   lease_epoch: z.number().int().positive().nullable().default(null),
@@ -108,6 +131,8 @@ export const orchestrationRunJournalSchema = z.object({
   steps: z.array(runStepRecordSchema).default([]),
   events: z.array(runPendingEventSchema).default([]),
   pending_controls: z.array(runControlCommandSchema).default([]),
+  pending_memory_writes: z.array(pendingMemoryWriteSchema).default([]),
+  pending_completion: z.record(z.string(), z.unknown()).nullable().default(null),
   delivery_report: z.record(z.string(), z.unknown()).nullable().default(null),
   finalize_request_id: z.uuid().optional(),
   started_at: z.string(),
@@ -122,6 +147,15 @@ export function runJournalPath(repoRoot: string, runId: string): string {
   return resolve(repoRoot, ORCHESTRATION_RUNS_RELATIVE_DIR, `${runId}.json`);
 }
 
+/**
+ * Separate control command queue path (F4) so executor snapshots NEVER overwrite
+ * concurrently submitted cancel/pause/correct/resume control commands.
+ */
+export function runControlQueuePath(repoRoot: string, runId: string): string {
+  z.uuid().parse(runId);
+  return resolve(repoRoot, ORCHESTRATION_RUNS_RELATIVE_DIR, `${runId}.controls.json`);
+}
+
 export function lockRunJournal(repoRoot: string, lockName: string): () => void {
   const safeName = lockName.replace(/[^a-zA-Z0-9_.-]/g, '_');
   const lockPath = resolve(repoRoot, ORCHESTRATION_RUNS_RELATIVE_DIR, `${safeName}.lock`);
@@ -131,6 +165,22 @@ export function lockRunJournal(repoRoot: string, lockName: string): () => void {
   if (res.status !== 0) {
     closeSync(fd);
     throw res.error ?? new Error(`Orchestration lock "${safeName}" is already held by another process`);
+  }
+  return () => closeSync(fd);
+}
+
+/**
+ * Blocking short-lived lock for control queue reads/writes (waits up to 3s instead of failing on transient contention).
+ */
+export function lockControlQueue(repoRoot: string, runId: string): () => void {
+  z.uuid().parse(runId);
+  const lockPath = resolve(repoRoot, ORCHESTRATION_RUNS_RELATIVE_DIR, `ctrl-${runId}.lock`);
+  mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 });
+  const fd = openSync(lockPath, 'a', 0o600);
+  const res = spawnSync('flock', ['-w', '3', '3'], { stdio: ['ignore', 'ignore', 'pipe', fd] });
+  if (res.status !== 0) {
+    closeSync(fd);
+    throw res.error ?? new Error(`Control queue lock for run ${runId} timed out`);
   }
   return () => closeSync(fd);
 }
@@ -153,16 +203,27 @@ export function loadRunJournal(repoRoot: string, runId: string): OrchestrationRu
   return orchestrationRunJournalSchema.parse(JSON.parse(readFileSync(path, 'utf8')));
 }
 
+export function loadControlQueue(repoRoot: string, runId: string): RunControlCommand[] {
+  const path = runControlQueuePath(repoRoot, runId);
+  if (!existsSync(path)) return [];
+  return runControlQueueSchema.parse(JSON.parse(readFileSync(path, 'utf8'))).commands;
+}
+
+function saveControlQueue(repoRoot: string, runId: string, commands: RunControlCommand[]): void {
+  const payload = runControlQueueSchema.parse({ version: 1, run_id: runId, commands });
+  atomicWritePrivateFile(runControlQueuePath(repoRoot, runId), `${JSON.stringify(payload, null, 2)}\n`);
+}
+
 export function listLocalRunJournals(repoRoot: string): OrchestrationRunJournal[] {
   const dir = resolve(repoRoot, ORCHESTRATION_RUNS_RELATIVE_DIR);
   if (!existsSync(dir)) return [];
   const results: OrchestrationRunJournal[] = [];
   for (const file of readdirSync(dir)) {
-    if (!file.endsWith('.json')) continue;
+    if (!file.endsWith('.json') || file.endsWith('.controls.json')) continue;
     try {
       results.push(orchestrationRunJournalSchema.parse(JSON.parse(readFileSync(join(dir, file), 'utf8'))));
     } catch {
-      // Ignore corrupt or foreign non-journal json
+      // Ignore corrupt or unrelated json
     }
   }
   return results.sort((a, b) => b.started_at.localeCompare(a.started_at));
@@ -173,19 +234,83 @@ export function findActiveLocalRunForChange(repoRoot: string, changeId: string):
   return listLocalRunJournals(repoRoot).find(j => j.change_id === changeId && !terminal.has(j.state)) ?? null;
 }
 
-export function enqueueRunControlCommand(repoRoot: string, runId: string, cmd: RunControlCommand): OrchestrationRunJournal {
-  const unlock = lockRunJournal(repoRoot, `ctrl-${runId}`);
+/**
+ * Enqueues a control command into the dedicated `<runId>.controls.json` file (F4).
+ * Deduplicates by command `id` (request_id) and NEVER touches the executor's main journal file,
+ * eliminating lost updates during active model execution.
+ */
+export function enqueueRunControlCommand(
+  repoRoot: string,
+  runId: string,
+  cmd: Omit<RunControlCommand, 'status'> & { status?: RunControlCommand['status'] },
+): {
+  journal: OrchestrationRunJournal;
+  command: RunControlCommand;
+  duplicate: boolean;
+} {
+  const unlock = lockControlQueue(repoRoot, runId);
   try {
     const journal = loadRunJournal(repoRoot, runId);
-    if (!journal) throw new Error(`Run ${runId} not found in local journals`);
+    if (!journal) throw new Error(`RUN_NOT_FOUND: Run ${runId} not found in local journals`);
+    const commands = loadControlQueue(repoRoot, runId);
+    const existing = commands.find(c => c.id === cmd.id);
+    if (existing) {
+      return { journal, command: existing, duplicate: true };
+    }
     if (cmd.expected_control_version !== journal.control_version) {
       throw new Error(`STALE_CONTROL_VERSION: expected ${cmd.expected_control_version}, current is ${journal.control_version}`);
     }
-    const existing = journal.pending_controls.find(c => c.id === cmd.id);
-    if (existing) return journal;
-    journal.pending_controls.push(runControlCommandSchema.parse(cmd));
-    saveRunJournal(repoRoot, journal);
-    return journal;
+    if (['completed', 'cancelled', 'failed'].includes(journal.state)) {
+      const rejected: RunControlCommand = runControlCommandSchema.parse({
+        ...cmd,
+        status: 'rejected',
+        status_reason: `Run is already in terminal state "${journal.state}"`,
+        applied: true,
+        applied_at: new Date().toISOString(),
+      });
+      commands.push(rejected);
+      saveControlQueue(repoRoot, runId, commands);
+      throw new Error(`RUN_TERMINAL: Run ${runId} is already in terminal state "${journal.state}"`);
+    }
+    const accepted = runControlCommandSchema.parse({
+      ...cmd,
+      status: 'accepted',
+      applied: false,
+    });
+    commands.push(accepted);
+    saveControlQueue(repoRoot, runId, commands);
+    return { journal, command: accepted, duplicate: false };
+  } finally {
+    unlock();
+  }
+}
+
+export function readPendingControlCommands(repoRoot: string, runId: string): RunControlCommand[] {
+  const unlock = lockControlQueue(repoRoot, runId);
+  try {
+    return loadControlQueue(repoRoot, runId).filter(c => c.status === 'accepted' && !c.applied);
+  } finally {
+    unlock();
+  }
+}
+
+export function markControlCommandOutcome(
+  repoRoot: string,
+  runId: string,
+  commandId: string,
+  status: 'applied' | 'rejected',
+  reason?: string,
+): void {
+  const unlock = lockControlQueue(repoRoot, runId);
+  try {
+    const commands = loadControlQueue(repoRoot, runId);
+    const target = commands.find(c => c.id === commandId);
+    if (!target) return;
+    target.status = status;
+    target.applied = true;
+    target.applied_at = new Date().toISOString();
+    if (reason) target.status_reason = reason;
+    saveControlQueue(repoRoot, runId, commands);
   } finally {
     unlock();
   }
@@ -209,4 +334,14 @@ export function appendRunEvent(
   };
   journal.events.push(ev);
   return ev;
+}
+
+export function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
 }

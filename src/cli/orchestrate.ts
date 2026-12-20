@@ -72,8 +72,9 @@ async function main() {
       '  doctor   [--cwd <repo>] [--online]                      Run offline diagnostics (or explicit --online capability probe)',
       '  models   [--cwd <repo>]                                 Show sanitized configured providers, models, and role bindings',
       '  list     [--cwd <repo>]                                 List local orchestration runs',
-      '  status   --run-id <uuid> [--cwd <repo>]                 Inspect run status, steps, and timeline events',
-      '  exec     --change-id <uuid> [--run-id <uuid>] [--template standard|quick_fix|audit_only|parallel_split] [--implementer <role>] [--allow-dirty]',
+      '  status   --run-id <uuid> [--cwd <repo>]                 Inspect run status, steps, controls, and timeline events',
+      '  exec     --change-id <uuid> [--run-id <uuid>] [--template standard|quick_fix|audit_only|parallel_split] [--expected-requirement-version <n>] [--implementer <role>] [--allow-dirty]',
+      '  resume   --run-id <uuid> [--cwd <repo>]                 Resume a paused/waiting/recovery_required/finalizing run',
       '  pause    --run-id <uuid> --control-version <n> [--reason <text>]',
       '  cancel   --run-id <uuid> --control-version <n> [--reason <text>]',
       '  correct  --run-id <uuid> --control-version <n> --objective <text> [--scope <a,b>]',
@@ -169,6 +170,30 @@ async function main() {
     return;
   }
 
+  if (subcommand === 'resume') {
+    const runId = strFlag(flags, 'run-id');
+    if (!runId) throw new Error('--run-id is required');
+    const config = loadOrchestrationConfig(cwd, configPath);
+    const conn = readConnection(cwd);
+    const token = process.env[conn.token_env_var]?.trim() ?? process.env.PREFLIGHT_AGENT_TOKEN?.trim() ?? '';
+    if (!token) throw new Error(`Missing token in ${conn.token_env_var} or PREFLIGHT_AGENT_TOKEN`);
+
+    const reporter = new McpOrchestrationReporter(conn, token);
+    const engine = new OrchestrationEngine(config, undefined, reporter);
+    try {
+      const result = await engine.resume({
+        runId,
+        repoRoot: cwd,
+        implementerRole: strFlag(flags, 'implementer') || undefined,
+        heartbeatMs: process.env.PREFLIGHT_ORCH_HEARTBEAT_MS ? Number(process.env.PREFLIGHT_ORCH_HEARTBEAT_MS) : undefined,
+      });
+      console.log(JSON.stringify(result.delivery, null, 2));
+    } finally {
+      await engine.dispose();
+    }
+    return;
+  }
+
   if (subcommand === 'exec') {
     const changeId = strFlag(flags, 'change-id');
     if (!changeId) throw new Error('--change-id is required');
@@ -178,28 +203,24 @@ async function main() {
     const token = process.env[conn.token_env_var]?.trim() ?? process.env.PREFLIGHT_AGENT_TOKEN?.trim() ?? '';
     if (!token) throw new Error(`Missing token in ${conn.token_env_var} or PREFLIGHT_AGENT_TOKEN`);
 
+    const expectedReqVerRaw = strFlag(flags, 'expected-requirement-version');
+    const expectedRequirementVersion = expectedReqVerRaw ? Number(expectedReqVerRaw) : undefined;
+
     const reporter = new McpOrchestrationReporter(conn, token);
     const engine = new OrchestrationEngine(config, undefined, reporter);
     try {
+      // F1: NO fake placeholder requirement! Engine hydrates authoritative goal, task_acceptance,
+      // definition versions, related work, and historical feedback directly from the Preflight server.
       const result = await engine.run({
         runId,
         repoRoot: cwd,
-        template: (strFlag(flags, 'template') || config.default_template) as WorkflowTemplateName,
+        projectId: conn.project_id,
+        changeId,
+        expectedRequirementVersion,
+        template: (strFlag(flags, 'template') || undefined) as WorkflowTemplateName | undefined,
         implementerRole: strFlag(flags, 'implementer') || undefined,
         allowDirtyBase: Boolean(flags['allow-dirty']),
-        requirement: {
-          project_id: conn.project_id,
-          goal_id: randomUUID(),
-          change_id: changeId,
-          title: 'Loaded from Preflight server',
-          objective: 'Loaded from Preflight server',
-          acceptance: [{ index: 0, text: 'Verified by local tests and audit' }],
-          prohibited_changes: [],
-          allowed_write_paths: config.workspace.allowed_write_paths,
-          requirement_version: 1,
-          related_work_ids: [],
-          relevant_feedback: [],
-        },
+        heartbeatMs: process.env.PREFLIGHT_ORCH_HEARTBEAT_MS ? Number(process.env.PREFLIGHT_ORCH_HEARTBEAT_MS) : undefined,
         identity: {
           serverUrl: conn.server_url,
           instanceId: conn.instance_id,

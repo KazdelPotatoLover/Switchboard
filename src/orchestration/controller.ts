@@ -1,14 +1,17 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, openSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readConnection } from '../client/connection.js';
-import { loadOrchestrationConfig, sanitizeConfigForWeb, type OrchestrationConfig } from './config.js';
+import { canonical } from '../domain/contracts.js';
+import { intersectWriteScopes, loadOrchestrationConfig, sanitizeConfigForWeb, type OrchestrationConfig } from './config.js';
 import {
   enqueueRunControlCommand,
   findActiveLocalRunForChange,
+  isPidAlive,
   listLocalRunJournals,
+  loadControlQueue,
   loadRunJournal,
   saveRunJournal,
   type OrchestrationRunJournal,
@@ -45,6 +48,8 @@ export type LocalRunControlInput = {
     role: string;
     model_profile: string;
   };
+  token?: string;
+  spawnWorker?: boolean;
 };
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -54,9 +59,25 @@ export function isOrchestrationSubagentProcess(): boolean {
   return process.env.PREFLIGHT_ORCHESTRATION_SUBAGENT === '1';
 }
 
+function spawnDetachedCli(cwd: string, runId: string, args: string[], token?: string): void {
+  const logDir = resolve(cwd, '.preflight', 'orchestration-logs');
+  mkdirSync(logDir, { recursive: true, mode: 0o700 });
+  const logFd = openSync(resolve(logDir, `${runId}.log`), 'a', 0o600);
+  const child = spawn(process.execPath, ['--import', 'tsx', CLI_PATH, ...args], {
+    cwd: resolve(__dirname, '../..'),
+    detached: true,
+    stdio: ['ignore', logFd, logFd],
+    env: {
+      ...process.env,
+      ...(token ? { PREFLIGHT_AGENT_TOKEN: token } : {}),
+    },
+  });
+  child.unref();
+}
+
 /**
  * Starts a local multi-model orchestration run in a detached background local executor process,
- * returning run_id immediately so the conversation bridge never blocks or stops background work on exit.
+ * enforcing idempotency by request_id + params hash, forwarding role_overrides & expected_requirement_version.
  */
 export function launchLocalOrchestrationRun(
   input: LocalRunStartInput,
@@ -75,7 +96,29 @@ export function launchLocalOrchestrationRun(
     throw new Error(`VALIDATION_ERROR: Unknown template "${template}"`);
   }
 
-  // Idempotent duplicate-start guard: if this change already has an active run, return it without spawning a second writer
+  const paramsHash = createHash('sha256').update(canonical({
+    change_id: input.change_id,
+    template,
+    expected_requirement_version: input.expected_requirement_version ?? null,
+    implementer_role: input.implementer_role ?? null,
+    role_overrides: input.role_overrides ?? {},
+  })).digest('hex');
+
+  // F1: Request-ID idempotency & parameter conflict check across existing runs
+  const existingByReq = listLocalRunJournals(input.cwd).find(j => j.start_request_id === input.request_id);
+  if (existingByReq) {
+    if (existingByReq.start_params_hash && existingByReq.start_params_hash !== paramsHash) {
+      throw new Error(`IDEMPOTENCY_CONFLICT: request_id ${input.request_id} was already used with different start parameters`);
+    }
+    return {
+      run_id: existingByReq.run_id,
+      status: existingByReq.state,
+      template: existingByReq.template,
+      already_active: !['completed', 'cancelled', 'failed'].includes(existingByReq.state),
+    };
+  }
+
+  // Single active run guard per change
   const active = findActiveLocalRunForChange(input.cwd, input.change_id);
   if (active) {
     return {
@@ -86,14 +129,21 @@ export function launchLocalOrchestrationRun(
     };
   }
 
+  // Validate role_overrides against configured roles & models upfront
+  for (const [role, profile] of Object.entries(input.role_overrides ?? {})) {
+    if (!config.roles[role]) throw new Error(`VALIDATION_ERROR: Unknown role "${role}" in role_overrides`);
+    if (!config.models[profile]) throw new Error(`VALIDATION_ERROR: Unknown model_profile "${profile}" in role_overrides`);
+  }
+
   const conn = existsSync(resolve(input.cwd, '.preflight/connection.json')) ? readConnection(input.cwd) : null;
   const runId = randomUUID();
   const nowIso = new Date().toISOString();
 
-  // Pre-seed queued journal atomically so double-click starts immediately see an active run
   const journal: OrchestrationRunJournal = {
     version: 1,
     run_id: runId,
+    start_request_id: input.request_id,
+    start_params_hash: paramsHash,
     server_url: conn?.server_url,
     instance_id: conn?.instance_id,
     user_id: conn?.user_id,
@@ -110,10 +160,12 @@ export function launchLocalOrchestrationRun(
     run_epoch: 1,
     control_version: 1,
     requirement_version: input.expected_requirement_version ?? 1,
+    expected_requirement_version: input.expected_requirement_version,
     base_sha: '0000000',
     candidate_branch: null,
     candidate_sha: null,
     worktree_path: null,
+    worktree_fingerprint: null,
     executor_session_id: null,
     lease_id: null,
     lease_epoch: null,
@@ -123,21 +175,15 @@ export function launchLocalOrchestrationRun(
     budget: { ...config.budgets },
     budget_usage: { model_tasks: 0, plan_revisions: 0, repairs: 0, elapsed_ms: 0 },
     role_overrides: { ...(input.role_overrides ?? {}) },
-    allowed_write_paths: config.workspace.allowed_write_paths,
+    allowed_write_paths: intersectWriteScopes([], config.workspace.allowed_write_paths, config.workspace.deny_write_paths),
     prohibited_changes: [],
     provider_sessions: {},
-    last_event_seq: 1,
+    last_event_seq: 0,
     steps: [],
-    events: [{
-      run_epoch: 1,
-      seq: 1,
-      event_type: 'run.queued',
-      source: 'local_bridge',
-      payload: { request_id: input.request_id, template },
-      created_at: nowIso,
-      synced: false,
-    }],
+    events: [],
     pending_controls: [],
+    pending_memory_writes: [],
+    pending_completion: null,
     delivery_report: null,
     started_at: nowIso,
     updated_at: nowIso,
@@ -146,11 +192,7 @@ export function launchLocalOrchestrationRun(
   saveRunJournal(input.cwd, journal);
 
   if (opts.spawnWorker !== false) {
-    const logDir = resolve(input.cwd, '.preflight', 'orchestration-logs');
-    mkdirSync(logDir, { recursive: true, mode: 0o700 });
-    const logFd = openSync(resolve(logDir, `${runId}.log`), 'a', 0o600);
     const args = [
-      '--import', 'tsx', CLI_PATH,
       'exec',
       '--cwd', resolve(input.cwd),
       '--run-id', runId,
@@ -158,19 +200,12 @@ export function launchLocalOrchestrationRun(
       '--template', template,
     ];
     if (input.implementer_role) args.push('--implementer', input.implementer_role);
+    if (input.expected_requirement_version !== undefined) {
+      args.push('--expected-requirement-version', String(input.expected_requirement_version));
+    }
     if (input.allow_dirty_base) args.push('--allow-dirty');
     if (input.config_path) args.push('--config', input.config_path);
-
-    const child = spawn(process.execPath, args, {
-      cwd: resolve(__dirname, '../..'),
-      detached: true,
-      stdio: ['ignore', logFd, logFd],
-      env: {
-        ...process.env,
-        ...(opts.token ? { PREFLIGHT_AGENT_TOKEN: opts.token } : {}),
-      },
-    });
-    child.unref();
+    spawnDetachedCli(input.cwd, runId, args, opts.token);
   }
 
   return {
@@ -206,6 +241,7 @@ export function getLocalRunStatus(cwd: string, runId?: string, sinceSeq = 0) {
   const journal = loadRunJournal(cwd, runId);
   if (!journal) throw new Error(`RUN_NOT_FOUND: Run ${runId} was not found in local journals`);
   const config = loadOrchestrationConfig(cwd);
+  const controls = loadControlQueue(cwd, runId);
   return {
     run_id: journal.run_id,
     project_id: journal.project_id,
@@ -222,8 +258,18 @@ export function getLocalRunStatus(cwd: string, runId?: string, sinceSeq = 0) {
     budget: journal.budget,
     budget_usage: journal.budget_usage,
     role_overrides: journal.role_overrides,
+    controls: controls.map(c => ({
+      id: c.id,
+      action: c.action,
+      status: c.status,
+      status_reason: c.status_reason ?? null,
+      created_at: c.created_at,
+      applied_at: c.applied_at ?? null,
+    })),
+    pending_memory_writes: journal.pending_memory_writes.filter(m => !m.synced).length,
     steps: journal.steps.map(s => ({
       id: s.id,
+      run_epoch: s.run_epoch,
       phase: s.phase,
       attempt: s.attempt,
       subtask_id: s.subtask_id,
@@ -244,47 +290,62 @@ export function getLocalRunStatus(cwd: string, runId?: string, sinceSeq = 0) {
   };
 }
 
+/**
+ * Enqueues a control command into the dedicated `<runId>.controls.json` queue (never overwriting the executor's journal!).
+ * For `resume` when the previous executor process has exited, actually launches a recovery executor process (F5).
+ */
 export function applyLocalRunControl(input: LocalRunControlInput) {
   if (isOrchestrationSubagentProcess()) {
     throw new Error('POLICY_BLOCKED: Subagents are forbidden from invoking orchestration control actions');
   }
-  const updated = enqueueRunControlCommand(input.cwd, input.run_id, {
+
+  const { journal, command, duplicate } = enqueueRunControlCommand(input.cwd, input.run_id, {
     id: input.request_id,
     action: input.action,
     expected_control_version: input.expected_control_version,
     reason: input.reason,
     correction: input.correction
-      ? {
-        ...input.correction,
-        replan: input.correction.replan ?? true,
-      }
+      ? { ...input.correction, replan: input.correction.replan ?? true }
       : undefined,
     role_override: input.role_override,
     created_at: new Date().toISOString(),
+    status: 'accepted',
     applied: false,
   });
 
-  // If the run is already idle/paused/waiting_input/queued and user cancels or updates role, reflect immediately
-  if (input.action === 'cancel' && ['queued', 'paused', 'waiting_input'].includes(updated.state)) {
-    const cmd = updated.pending_controls.find(c => c.id === input.request_id);
-    if (cmd) cmd.applied = true;
-    updated.control_version += 1;
-    updated.state = 'cancelled';
-    updated.waiting_reason = input.reason ?? 'Cancelled by user';
-    updated.completed_at = new Date().toISOString();
-    saveRunJournal(input.cwd, updated);
-  } else if (input.action === 'switch_role_model' && input.role_override && ['queued', 'paused', 'waiting_input'].includes(updated.state)) {
-    const cmd = updated.pending_controls.find(c => c.id === input.request_id);
-    if (cmd) cmd.applied = true;
-    updated.control_version += 1;
-    updated.role_overrides[input.role_override.role] = input.role_override.model_profile;
-    saveRunJournal(input.cwd, updated);
+  const ownerAlive = isPidAlive(journal.owner_pid);
+
+  // Only mutate journal directly if NO live executor process owns it!
+  if (!ownerAlive && !duplicate) {
+    if (input.action === 'cancel' && ['queued', 'paused', 'waiting_input', 'recovery_required'].includes(journal.state)) {
+      journal.control_version += 1;
+      journal.state = 'cancelled';
+      journal.waiting_reason = input.reason ?? 'Cancelled by user';
+      journal.completed_at = new Date().toISOString();
+      saveRunJournal(input.cwd, journal);
+    } else if (input.action === 'switch_role_model' && input.role_override && ['queued', 'paused', 'waiting_input'].includes(journal.state)) {
+      journal.control_version += 1;
+      journal.role_overrides[input.role_override.role] = input.role_override.model_profile;
+      saveRunJournal(input.cwd, journal);
+    } else if (input.action === 'resume' && ['paused', 'waiting_input', 'recovery_required', 'finalizing'].includes(journal.state)) {
+      // F5: Actually launch a recovery executor process instead of leaving an orphaned queued resume command!
+      if (input.spawnWorker !== false && process.env.PREFLIGHT_ORCH_NO_SPAWN !== '1') {
+        spawnDetachedCli(input.cwd, journal.run_id, [
+          'resume',
+          '--cwd', resolve(input.cwd),
+          '--run-id', journal.run_id,
+        ], input.token);
+      }
+    }
   }
 
   return {
-    run_id: updated.run_id,
-    state: updated.state,
-    control_version: updated.control_version,
-    queued_control_id: input.request_id,
+    run_id: journal.run_id,
+    state: journal.state,
+    control_version: journal.control_version,
+    queued_control_id: command.id,
+    control_status: command.status,
+    duplicate,
+    resumed_worker_spawned: !ownerAlive && input.action === 'resume' && input.spawnWorker !== false && process.env.PREFLIGHT_ORCH_NO_SPAWN !== '1',
   };
 }

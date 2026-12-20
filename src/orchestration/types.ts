@@ -239,14 +239,20 @@ export const requirementSnapshotSchema = z.object({
   goal_id: z.uuid(),
   change_id: z.uuid(),
   title: z.string().min(1).max(300),
+  task_title: z.string().min(1).max(300).optional(),
+  parent_goal_title: z.string().min(1).max(300).optional(),
   objective: z.string().min(1).max(4000),
   acceptance: z.array(z.object({
     index: z.number().int().min(0),
     text: z.string().min(1).max(1000),
+    goal_criterion_index: z.number().int().min(0).optional(),
   })).min(1),
   prohibited_changes: z.array(z.string().min(1).max(500)).default([]),
   allowed_write_paths: z.array(z.string().min(1).max(300)).default([]),
+  hint_scope: z.array(z.string().min(1).max(300)).optional(),
   requirement_version: z.number().int().positive(),
+  task_definition_version: z.number().int().positive().optional(),
+  goal_definition_version: z.number().int().positive().optional(),
   related_work_ids: z.array(z.uuid()).default([]),
   relevant_feedback: z.array(z.object({
     finding_id: z.uuid(),
@@ -326,7 +332,9 @@ export const testCommandOutcomeSchema = z.object({
 export const testReportArtifactSchema = z.object({
   candidate_sha: z.string().min(7).max(64),
   worktree_dirty: z.boolean(),
+  worktree_fingerprint: z.string().min(7).max(80).optional(),
   overall_passed: z.boolean(),
+  missing_criteria_indices: z.array(z.number().int().min(0)).default([]),
   commands: z.array(testCommandOutcomeSchema).min(1),
   criteria_evidence: z.array(z.object({
     criterion_index: z.number().int().min(0),
