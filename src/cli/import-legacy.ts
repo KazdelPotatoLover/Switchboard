@@ -7,9 +7,6 @@ import { z } from 'zod';
 import { normalizeRepository } from '../auth/repo-normalize.js';
 import { connectDatabase } from '../db/client.js';
 import * as t from '../db/schema.js';
-import { applyLegacyEnv } from '../legacy.js';
-
-applyLegacyEnv();
 
 export const legacyMappingSchema = z.object({
   version: z.literal(1),

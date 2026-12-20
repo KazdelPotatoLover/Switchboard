@@ -6,7 +6,6 @@ import { promisify } from 'node:util';
 import { readConnection, CONNECTION_RELATIVE_PATH } from '../client/connection.js';
 import { loadOrchestrationConfig, ORCHESTRATION_CONFIG_RELATIVE_PATH, type OrchestrationConfig } from './config.js';
 import type { DiscoveredModel } from './types.js';
-import { resolveStateRelative, statePath } from '../legacy.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -126,7 +125,7 @@ export async function runOfflineDiagnostics(opts: {
   });
 
   // 3. Private .switchboard dir & connection.json
-  const switchboardDir = statePath(cwd);
+  const switchboardDir = resolve(cwd, '.switchboard');
   if (existsSync(switchboardDir)) {
     const mode = statSync(switchboardDir).mode & 0o777;
     checks.push({
@@ -145,7 +144,7 @@ export async function runOfflineDiagnostics(opts: {
     });
   }
 
-  const connPath = resolve(cwd, resolveStateRelative(cwd, CONNECTION_RELATIVE_PATH));
+  const connPath = resolve(cwd, CONNECTION_RELATIVE_PATH);
   if (existsSync(connPath)) {
     try {
       const conn = readConnection(cwd);
@@ -178,7 +177,7 @@ export async function runOfflineDiagnostics(opts: {
   let config: OrchestrationConfig;
   try {
     config = opts.configOverride ?? loadOrchestrationConfig(cwd, opts.configPath);
-    const hasCustomFile = Boolean(opts.configPath) || existsSync(resolve(cwd, resolveStateRelative(cwd, ORCHESTRATION_CONFIG_RELATIVE_PATH)));
+    const hasCustomFile = Boolean(opts.configPath) || existsSync(resolve(cwd, ORCHESTRATION_CONFIG_RELATIVE_PATH));
     checks.push({
       id: 'orchestration_config',
       label: 'Orchestration Config',

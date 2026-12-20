@@ -11,10 +11,6 @@ import { createAdaptersFromConfig, OrchestrationEngine } from '../orchestration/
 import { loadRunJournal } from '../orchestration/journal.js';
 import { McpOrchestrationReporter } from '../orchestration/server-reporter.js';
 import type { WorkflowTemplateName } from '../orchestration/types.js';
-import { resolveStateRelative, statePath } from '../legacy.js';
-import { applyLegacyEnv } from '../legacy.js';
-
-applyLegacyEnv();
 
 function parseFlags(args: string[]): { subcommand: string; flags: Record<string, string | boolean> } {
   const subcommand = args[0] && !args[0].startsWith('--') ? args[0] : 'help';
@@ -89,14 +85,14 @@ async function main() {
   }
 
   if (subcommand === 'init') {
-    const target = resolve(cwd, resolveStateRelative(cwd, ORCHESTRATION_CONFIG_RELATIVE_PATH));
+    const target = resolve(cwd, ORCHESTRATION_CONFIG_RELATIVE_PATH);
     if (existsSync(target) && !flags.force) {
       console.error(`Config already exists at ${target}. Use --force to overwrite.`);
       process.exit(1);
     }
     const cfg = createDefaultOrchestrationConfig();
     if (flags.enable) cfg.enabled = true;
-    mkdirSync(statePath(cwd), { recursive: true, mode: 0o700 });
+    mkdirSync(resolve(cwd, '.switchboard'), { recursive: true, mode: 0o700 });
     writeFileSync(target, `${JSON.stringify(cfg, null, 2)}\n`, { mode: 0o600 });
     console.log(JSON.stringify({ ok: true, path: target, enabled: cfg.enabled }, null, 2));
     return;

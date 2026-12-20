@@ -15,22 +15,9 @@ import {
   writeConnection,
   type ConnectionConfig,
 } from './connection.js';
-import { statePath } from '../legacy.js';
 
 export const MANAGED_START = '<!-- SWITCHBOARD:MANAGED:START -->';
 export const MANAGED_END = '<!-- SWITCHBOARD:MANAGED:END -->';
-/** Markers written by releases before the rename; still recognized so setup replaces or removes them. */
-const LEGACY_MANAGED_MARKERS = [{ start: '<!-- PREFLIGHT:MANAGED:START -->', end: '<!-- PREFLIGHT:MANAGED:END -->' }];
-
-function findManagedBlock(existing: string): { start: number; end: number } | null {
-  for (const markers of [{ start: MANAGED_START, end: MANAGED_END }, ...LEGACY_MANAGED_MARKERS]) {
-    const startIdx = existing.indexOf(markers.start);
-    const endIdx = existing.indexOf(markers.end);
-    if (startIdx !== -1 && endIdx !== -1 && endIdx > startIdx) return { start: startIdx, end: endIdx + markers.end.length };
-  }
-  return null;
-}
-
 const REQUIRED_TOOLS = [
   'switchboard_begin_work',
   'switchboard_update_intent',
@@ -119,10 +106,11 @@ export function installAgentsBlock(cwd: string, config: ConnectionConfig): { pat
     return { path: agentsPath, status: 'created' };
   }
   const existing = readFileSync(agentsPath, 'utf8');
-  const found = findManagedBlock(existing);
-  if (found) {
-    const before = existing.slice(0, found.start).trimEnd();
-    const after = existing.slice(found.end).trimStart();
+  const startIdx = existing.indexOf(MANAGED_START);
+  const endIdx = existing.indexOf(MANAGED_END);
+  if (startIdx !== -1 && endIdx !== -1 && endIdx > startIdx) {
+    const before = existing.slice(0, startIdx).trimEnd();
+    const after = existing.slice(endIdx + MANAGED_END.length).trimStart();
     const next = [before, block, after].filter(Boolean).join('\n\n') + '\n';
     writeFileSync(agentsPath, next, 'utf8');
     return { path: agentsPath, status: 'updated' };
@@ -137,10 +125,11 @@ export function removeAgentsBlock(cwd: string): boolean {
   const agentsPath = resolve(cwd, 'AGENTS.md');
   if (!existsSync(agentsPath)) return false;
   const existing = readFileSync(agentsPath, 'utf8');
-  const found = findManagedBlock(existing);
-  if (!found) return false;
-  const before = existing.slice(0, found.start).trimEnd();
-  const after = existing.slice(found.end).trimStart();
+  const startIdx = existing.indexOf(MANAGED_START);
+  const endIdx = existing.indexOf(MANAGED_END);
+  if (startIdx === -1 || endIdx === -1 || endIdx <= startIdx) return false;
+  const before = existing.slice(0, startIdx).trimEnd();
+  const after = existing.slice(endIdx + MANAGED_END.length).trimStart();
   const next = [before, after].filter(Boolean).join('\n\n');
   writeFileSync(agentsPath, next ? `${next}\n` : '', 'utf8');
   return true;
@@ -150,7 +139,9 @@ export function hasManagedAgentsBlock(cwd: string): boolean {
   const agentsPath = resolve(cwd, 'AGENTS.md');
   if (!existsSync(agentsPath)) return false;
   const existing = readFileSync(agentsPath, 'utf8');
-  return findManagedBlock(existing) !== null;
+  const startIdx = existing.indexOf(MANAGED_START);
+  const endIdx = existing.indexOf(MANAGED_END);
+  return startIdx !== -1 && endIdx !== -1 && endIdx > startIdx;
 }
 
 export function renderCodexTomlSnippet(config: ConnectionConfig): string {
@@ -335,7 +326,7 @@ export async function runClientSetup(options: SetupOptions): Promise<SetupResult
   };
 
   const connectionFile = writeConnection(options.cwd, connection, { overwrite: options.force });
-  const codexSnippetFile = statePath(options.cwd, 'codex-mcp.toml');
+  const codexSnippetFile = resolve(options.cwd, '.switchboard/codex-mcp.toml');
   atomicWritePrivateFile(codexSnippetFile, renderCodexTomlSnippet(connection));
 
   let agentsUpdated = false;

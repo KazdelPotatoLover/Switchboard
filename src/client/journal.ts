@@ -5,7 +5,6 @@ import { dirname, join, resolve } from 'node:path';
 import { z } from 'zod';
 import { redact } from '../domain/contracts.js';
 import { atomicWritePrivateFile } from './connection.js';
-import { resolveStateRelative } from '../legacy.js';
 
 export const BRIDGE_JOURNALS_RELATIVE_DIR = '.switchboard/bridge-journals';
 
@@ -92,7 +91,7 @@ export class JournalContextMismatchError extends Error {
 
 export function journalPath(cwd: string, clientId: string): string {
   z.uuid().parse(clientId);
-  return resolve(cwd, resolveStateRelative(cwd, BRIDGE_JOURNALS_RELATIVE_DIR), `${clientId}.json`);
+  return resolve(cwd, BRIDGE_JOURNALS_RELATIVE_DIR, `${clientId}.json`);
 }
 
 export function lockJournal(cwd: string, clientId: string): () => void {
@@ -130,7 +129,7 @@ export function journalMatchesContext(loaded: BridgeJournal, expected: JournalId
 }
 
 export function anonymousBacklog(cwd: string, current: BridgeJournal): string[] {
-  const dir = resolve(cwd, resolveStateRelative(cwd, BRIDGE_JOURNALS_RELATIVE_DIR));
+  const dir = resolve(cwd, BRIDGE_JOURNALS_RELATIVE_DIR);
   if (!existsSync(dir)) return [];
   const ids: string[] = [];
   const expected: JournalIdentityContext = {
@@ -161,7 +160,7 @@ export function anonymousBacklog(cwd: string, current: BridgeJournal): string[] 
  * membership, credential, or legacy identity so the user is explicitly warned instead of silently replaying.
  */
 export function countMismatchedPendingJournals(cwd: string, current: BridgeJournal): { journals: number; entries: number } {
-  const dir = resolve(cwd, resolveStateRelative(cwd, BRIDGE_JOURNALS_RELATIVE_DIR));
+  const dir = resolve(cwd, BRIDGE_JOURNALS_RELATIVE_DIR);
   if (!existsSync(dir)) return { journals: 0, entries: 0 };
   const expected: JournalIdentityContext = {
     projectId: current.project_id,

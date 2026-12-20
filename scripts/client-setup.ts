@@ -1,8 +1,5 @@
 import { resolve } from 'node:path';
 import { runClientCheck, runClientRevoke, runClientSetup } from '../src/client/setup.js';
-import { applyLegacyEnv } from '../src/legacy.js';
-
-applyLegacyEnv();
 
 function parseArgs(argv: string[]) {
   const args = [...argv];

@@ -315,7 +315,7 @@ export class AntigravityACPAdapter implements AgentAdapter {
           cwd: state.options.cwd,
           accessMode: state.options.access_mode,
           allowedWritePaths: state.options.allowed_write_paths ?? [],
-          denyWritePaths: state.options.deny_write_paths ?? ['.env', '.switchboard', '.preflight', '.git'],
+          denyWritePaths: state.options.deny_write_paths ?? ['.env', '.switchboard', '.git'],
         })
         : { decision: 'deny' as const, reason: 'Unknown session' };
 

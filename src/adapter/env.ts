@@ -14,12 +14,6 @@ const STRIP_KEY_PATTERNS = [
   /^SWITCHBOARD_AUTH_FILE$/i,
   /^SWITCHBOARD_ORCHESTRATION_SOCKET$/i,
   /^SWITCHBOARD_CONTROL_/i,
-  // Legacy names from before the Preflight -> Switchboard rename.
-  /^PREFLIGHT_AGENT_TOKEN$/i,
-  /^PREFLIGHT_CLIENT_TOKENS_FILE$/i,
-  /^PREFLIGHT_AUTH_FILE$/i,
-  /^PREFLIGHT_ORCHESTRATION_SOCKET$/i,
-  /^PREFLIGHT_CONTROL_/i,
   /^DATABASE_URL$/i,
   /^POSTGRES_PASSWORD$/i,
   /^COMPANY_.*$/i,
@@ -29,7 +23,7 @@ const STRIP_KEY_PATTERNS = [
   /_PASSWORD$/i,
 ];
 
-const SENSITIVE_FILE_FRAGMENTS = ['.env', '.git', '.switchboard', '.preflight', '.pem', '.key', 'id_rsa', 'id_ed25519'];
+const SENSITIVE_FILE_FRAGMENTS = ['.env', '.git', '.switchboard', '.pem', '.key', 'id_rsa', 'id_ed25519'];
 
 const FORBIDDEN_ORCHESTRATION_TOOLS = new Set([
   'switchboard_run_start',

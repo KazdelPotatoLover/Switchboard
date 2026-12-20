@@ -3,8 +3,6 @@ dist/
 coverage/
 .env
 .switchboard/
-# Legacy state directory from before the Preflight -> Switchboard rename.
-.preflight/
 *.log
 playwright-report/
 test-results/

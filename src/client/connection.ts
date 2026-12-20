@@ -3,7 +3,6 @@ import { randomUUID } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { z } from 'zod';
-import { resolveStateRelative } from '../legacy.js';
 
 export const CONNECTION_RELATIVE_PATH = '.switchboard/connection.json';
 export const SESSIONS_RELATIVE_DIR = '.switchboard/client-sessions';
@@ -65,7 +64,7 @@ export function atomicWritePrivateFile(filePath: string, content: string): void 
 }
 
 export function connectionPath(cwd: string): string {
-  return resolve(cwd, resolveStateRelative(cwd, CONNECTION_RELATIVE_PATH));
+  return resolve(cwd, CONNECTION_RELATIVE_PATH);
 }
 
 export function parseConnection(raw: unknown): ConnectionConfig {
@@ -125,7 +124,7 @@ export function detectGitRemoteRepo(cwd: string): string | null {
 
 export function isSwitchboardIgnored(cwd: string): boolean {
   try {
-    execFileSync('git', ['check-ignore', '-q', resolveStateRelative(cwd, CONNECTION_RELATIVE_PATH)], { cwd, stdio: 'ignore' });
+    execFileSync('git', ['check-ignore', '-q', '.switchboard/connection.json'], { cwd, stdio: 'ignore' });
     return true;
   } catch {
     return false;
@@ -134,7 +133,7 @@ export function isSwitchboardIgnored(cwd: string): boolean {
 
 export function conversationStatePath(cwd: string, conversationKey: string): string {
   z.uuid().parse(conversationKey);
-  return resolve(cwd, resolveStateRelative(cwd, SESSIONS_RELATIVE_DIR), `${conversationKey}.json`);
+  return resolve(cwd, SESSIONS_RELATIVE_DIR, `${conversationKey}.json`);
 }
 
 export function loadOrCreateConversation(

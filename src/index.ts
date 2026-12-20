@@ -4,9 +4,6 @@ import { AccountService } from './auth/accounts.js';
 import { loadCredentials, resolveServerConfig } from './config.js';
 import { connectDatabase } from './db/client.js';
 import { CollaborationService } from './domain/service.js';
-import { applyLegacyEnv } from './legacy.js';
-
-applyLegacyEnv();
 
 const config = resolveServerConfig(process.env);
 if (config.authMode === 'local') {

@@ -1,9 +1,6 @@
 import { fileURLToPath } from 'node:url';
 import { AccountService } from '../auth/accounts.js';
 import { connectDatabase } from '../db/client.js';
-import { applyLegacyEnv } from '../legacy.js';
-
-applyLegacyEnv();
 
 function parseFlags(argv: string[]) {
   const command = argv[0];

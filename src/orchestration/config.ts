@@ -2,11 +2,10 @@ import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { z } from 'zod';
 import { ACCESS_MODES, PROVIDER_KINDS, WORKFLOW_TEMPLATES, type WorkflowTemplateName } from './types.js';
-import { resolveStateRelative } from '../legacy.js';
 
 const SHELL_METACHARS = /[;&|`$<>()\n\r]/;
 const FORBIDDEN_EXECUTABLES = new Set(['sh', 'bash', 'zsh', 'dash', 'cmd', 'cmd.exe', 'powershell', 'pwsh', 'eval']);
-const SENSITIVE_PATH_FRAGMENTS = ['.env', '.git', '.switchboard', '.preflight', '.pem', '.key', 'id_rsa', 'id_ed25519'];
+const SENSITIVE_PATH_FRAGMENTS = ['.env', '.git', '.switchboard', '.pem', '.key', 'id_rsa', 'id_ed25519'];
 
 const safeRelativeScopeSchema = z.string().min(1).max(300).refine(p => {
   const norm = p.replace(/\\/g, '/').trim();
@@ -100,13 +99,13 @@ export const orchestrationConfigSchema = z.object({
   })),
   workspace: z.object({
     allowed_write_paths: z.array(safeRelativeScopeSchema).default(['src', 'public', 'tests', 'scripts', 'docs']),
-    deny_write_paths: z.array(z.string().min(1).max(300)).default(['.env', '.switchboard', '.preflight', '.git']),
+    deny_write_paths: z.array(z.string().min(1).max(300)).default(['.env', '.switchboard', '.git']),
     allow_checkpoint_commits: z.boolean().default(true),
     branch_prefix: z.string().regex(/^[a-z0-9/_-]{2,40}$/).default('codex/run-'),
     worktrees_dir: z.string().min(1).max(200).default('.switchboard/worktrees'),
   }).strict().default(() => ({
     allowed_write_paths: ['src', 'public', 'tests', 'scripts', 'docs'],
-    deny_write_paths: ['.env', '.switchboard', '.preflight', '.git'],
+    deny_write_paths: ['.env', '.switchboard', '.git'],
     allow_checkpoint_commits: true,
     branch_prefix: 'codex/run-',
     worktrees_dir: '.switchboard/worktrees',
@@ -380,7 +379,7 @@ export function createDefaultOrchestrationConfig(): OrchestrationConfig {
     },
     workspace: {
       allowed_write_paths: ['src', 'public', 'tests', 'scripts', 'docs'],
-      deny_write_paths: ['.env', '.switchboard', '.preflight', '.git'],
+      deny_write_paths: ['.env', '.switchboard', '.git'],
       allow_checkpoint_commits: true,
       branch_prefix: 'codex/run-',
       worktrees_dir: '.switchboard/worktrees',
@@ -396,13 +395,12 @@ export function createDefaultOrchestrationConfig(): OrchestrationConfig {
 export const ORCHESTRATION_CONFIG_RELATIVE_PATH = '.switchboard/orchestration.json';
 
 export function loadOrchestrationConfig(cwd: string, explicitPath?: string): OrchestrationConfig {
-  const path = explicitPath ? resolve(explicitPath) : resolve(cwd, resolveStateRelative(cwd, ORCHESTRATION_CONFIG_RELATIVE_PATH));
-  const config = existsSync(path)
-    ? orchestrationConfigSchema.parse(JSON.parse(readFileSync(path, 'utf8')) as unknown)
-    : createDefaultOrchestrationConfig();
-  // Repositories still on the legacy `.preflight/` directory keep their worktrees there.
-  config.workspace.worktrees_dir = resolveStateRelative(cwd, config.workspace.worktrees_dir);
-  return config;
+  const path = explicitPath ? resolve(explicitPath) : resolve(cwd, ORCHESTRATION_CONFIG_RELATIVE_PATH);
+  if (!existsSync(path)) {
+    return createDefaultOrchestrationConfig();
+  }
+  const raw = JSON.parse(readFileSync(path, 'utf8')) as unknown;
+  return orchestrationConfigSchema.parse(raw);
 }
 
 /**

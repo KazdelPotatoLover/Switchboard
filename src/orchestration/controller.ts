@@ -18,7 +18,6 @@ import {
   type OrchestrationRunJournal,
 } from './journal.js';
 import { WORKFLOW_TEMPLATES, type WorkflowTemplateName } from './types.js';
-import { statePath } from '../legacy.js';
 
 export type LocalRunStartInput = {
   cwd: string;
@@ -62,7 +61,7 @@ export function isOrchestrationSubagentProcess(): boolean {
 }
 
 function spawnDetachedCli(cwd: string, runId: string, args: string[], token?: string): void {
-  const logDir = statePath(cwd, 'orchestration-logs');
+  const logDir = resolve(cwd, '.switchboard', 'orchestration-logs');
   mkdirSync(logDir, { recursive: true, mode: 0o700 });
   const logFd = openSync(resolve(logDir, `${runId}.log`), 'a', 0o600);
   const child = spawn(process.execPath, ['--import', 'tsx', CLI_PATH, ...args], {
@@ -137,7 +136,7 @@ export function launchLocalOrchestrationRun(
     if (!config.models[profile]) throw new Error(`VALIDATION_ERROR: Unknown model_profile "${profile}" in role_overrides`);
   }
 
-  const conn = existsSync(statePath(input.cwd, 'connection.json')) ? readConnection(input.cwd) : null;
+  const conn = existsSync(resolve(input.cwd, '.switchboard/connection.json')) ? readConnection(input.cwd) : null;
   const runId = randomUUID();
   const nowIso = new Date().toISOString();
 

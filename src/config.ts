@@ -2,7 +2,6 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { z } from 'zod';
 import type { Actor } from './domain/contracts.js';
-import { withLegacyEnv } from './legacy.js';
 
 export type AuthMode = 'local' | 'accounts';
 
@@ -82,7 +81,6 @@ function parseAllowedHosts(raw: string | undefined, fallback: string[]): string[
  * Never falls back from accounts mode to local file-token mode when configuration is missing or mixed.
  */
 export function resolveServerConfig(env: NodeJS.ProcessEnv): ServerConfig {
-  env = withLegacyEnv(env);
   const rawMode = env.SWITCHBOARD_AUTH_MODE?.trim();
   const isProd = env.NODE_ENV === 'production';
 

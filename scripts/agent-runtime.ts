@@ -3,9 +3,6 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { resolve } from 'node:path';
 import { AgentRuntime } from '../src/adapter/runtime.js';
-import { applyLegacyEnv } from '../src/legacy.js';
-
-applyLegacyEnv();
 
 const projectId = process.env.SWITCHBOARD_PROJECT_ID;
 const member = process.env.SWITCHBOARD_MEMBER ?? 'agent';

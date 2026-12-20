@@ -5,7 +5,6 @@ import { z } from 'zod';
 import { atomicWritePrivateFile } from '../client/connection.js';
 import { redact } from '../domain/contracts.js';
 import { WORKFLOW_RUN_STATES, WORKFLOW_TEMPLATES, type WorkflowRunState } from './types.js';
-import { resolveStateRelative } from '../legacy.js';
 
 export const ORCHESTRATION_RUNS_RELATIVE_DIR = '.switchboard/orchestration-runs';
 
@@ -213,7 +212,7 @@ export type OrchestrationRunJournal = z.infer<typeof orchestrationRunJournalSche
 
 export function runJournalPath(repoRoot: string, runId: string): string {
   z.uuid().parse(runId);
-  return resolve(repoRoot, resolveStateRelative(repoRoot, ORCHESTRATION_RUNS_RELATIVE_DIR), `${runId}.json`);
+  return resolve(repoRoot, ORCHESTRATION_RUNS_RELATIVE_DIR, `${runId}.json`);
 }
 
 /**
@@ -222,12 +221,12 @@ export function runJournalPath(repoRoot: string, runId: string): string {
  */
 export function runControlQueuePath(repoRoot: string, runId: string): string {
   z.uuid().parse(runId);
-  return resolve(repoRoot, resolveStateRelative(repoRoot, ORCHESTRATION_RUNS_RELATIVE_DIR), `${runId}.controls.json`);
+  return resolve(repoRoot, ORCHESTRATION_RUNS_RELATIVE_DIR, `${runId}.controls.json`);
 }
 
 export function lockRunJournal(repoRoot: string, lockName: string): () => void {
   const safeName = lockName.replace(/[^a-zA-Z0-9_.-]/g, '_');
-  const lockPath = resolve(repoRoot, resolveStateRelative(repoRoot, ORCHESTRATION_RUNS_RELATIVE_DIR), `${safeName}.lock`);
+  const lockPath = resolve(repoRoot, ORCHESTRATION_RUNS_RELATIVE_DIR, `${safeName}.lock`);
   mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 });
   const fd = openSync(lockPath, 'a', 0o600);
   const res = spawnSync('flock', ['-n', '3'], { stdio: ['ignore', 'ignore', 'pipe', fd] });
@@ -243,7 +242,7 @@ export function lockRunJournal(repoRoot: string, lockName: string): () => void {
  */
 export function lockControlQueue(repoRoot: string, runId: string): () => void {
   z.uuid().parse(runId);
-  const lockPath = resolve(repoRoot, resolveStateRelative(repoRoot, ORCHESTRATION_RUNS_RELATIVE_DIR), `ctrl-${runId}.lock`);
+  const lockPath = resolve(repoRoot, ORCHESTRATION_RUNS_RELATIVE_DIR, `ctrl-${runId}.lock`);
   mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 });
   const fd = openSync(lockPath, 'a', 0o600);
   const res = spawnSync('flock', ['-w', '3', '3'], { stdio: ['ignore', 'ignore', 'pipe', fd] });
@@ -284,7 +283,7 @@ function saveControlQueue(repoRoot: string, runId: string, commands: RunControlC
 }
 
 export function listLocalRunJournals(repoRoot: string): OrchestrationRunJournal[] {
-  const dir = resolve(repoRoot, resolveStateRelative(repoRoot, ORCHESTRATION_RUNS_RELATIVE_DIR));
+  const dir = resolve(repoRoot, ORCHESTRATION_RUNS_RELATIVE_DIR);
   if (!existsSync(dir)) return [];
   const results: OrchestrationRunJournal[] = [];
   for (const file of readdirSync(dir)) {

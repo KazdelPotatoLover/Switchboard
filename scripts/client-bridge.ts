@@ -1,9 +1,6 @@
 import { resolve } from 'node:path';
 import { readConnection } from '../src/client/connection.js';
 import { SwitchboardStdioBridge } from '../src/client/bridge.js';
-import { applyLegacyEnv } from '../src/legacy.js';
-
-applyLegacyEnv();
 
 function parseFlags(argv: string[]) {
   const flags: Record<string, string> = {};

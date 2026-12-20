@@ -7,7 +7,6 @@ import { buildSanitizedTestEnv, isPathWithinAllowedScopes, normalizeRepoRelative
 import type { TestCommandSpec } from './config.js';
 import { runProcessInGroup } from './process-tree.js';
 import type { TestReportArtifact } from './types.js';
-import { LEGACY_STATE_DIR_NAME, STATE_DIR_NAME } from '../legacy.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -59,7 +58,7 @@ export async function inspectRepoBaseline(cwd: string): Promise<RepoBaselineStat
     .map(l => l.trimEnd())
     .filter(Boolean)
     .map(l => l.slice(3).trim())
-    .filter(f => ![STATE_DIR_NAME, LEGACY_STATE_DIR_NAME].some(d => f === d || f === `${d}/` || f.startsWith(`${d}/`)));
+    .filter(f => f !== '.switchboard' && f !== '.switchboard/' && !f.startsWith('.switchboard/'));
   return {
     repo_root: repoRoot,
     head_sha: headSha,
