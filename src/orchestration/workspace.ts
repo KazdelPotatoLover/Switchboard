@@ -374,8 +374,14 @@ export async function runApprovedTestCommands(params: {
     const mappedIds = new Set<string>();
     // 1. Explicit config coverage on command spec
     for (const spec of params.commands) {
-      if (spec.covers_all_criteria) mappedIds.add(spec.id);
-      else if (spec.covers_criteria?.includes(index)) mappedIds.add(spec.id);
+      // An explicit covers_criteria list is a narrower declaration and must
+      // win over covers_all_criteria. This prevents one broad command from
+      // silently satisfying unrelated acceptance criteria.
+      if (spec.covers_criteria) {
+        if (spec.covers_criteria.includes(index)) mappedIds.add(spec.id);
+      } else if (spec.covers_all_criteria) {
+        mappedIds.add(spec.id);
+      }
     }
     // 2. Validated planner verification_plan mapping (only referencing approved executed commands)
     for (const cmdId of params.criterionCommandMap?.get(index) ?? []) {

@@ -155,4 +155,34 @@ describe('Git worktree & test execution isolation (B3)', () => {
       rmSync(repo, { recursive: true, force: true });
     }
   });
+
+  it('does not let a broad command claim a criterion explicitly excluded by its mapping', async () => {
+    const repo = createTempGitRepo();
+    try {
+      const report = await runApprovedTestCommands({
+        worktreePath: repo,
+        commands: [
+          {
+            id: 'broad',
+            label: 'Broad check',
+            command: process.execPath,
+            args: ['-e', 'console.log("PASS")'],
+            timeout_seconds: 10,
+            env_allowlist: [],
+            covers_all_criteria: true,
+            covers_criteria: [0],
+          },
+        ],
+        criteriaIndices: [0, 1],
+      });
+
+      expect(report.criteria_evidence).toHaveLength(2);
+      expect(report.criteria_evidence.find(c => c.criterion_index === 0)?.passed).toBe(true);
+      expect(report.criteria_evidence.find(c => c.criterion_index === 1)?.command_id).toBe('unmapped');
+      expect(report.missing_criteria_indices).toEqual([1]);
+      expect(report.overall_passed).toBe(false);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
 });
