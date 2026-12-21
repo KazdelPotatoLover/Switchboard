@@ -394,6 +394,29 @@ try {
     assert.equal(neon?.invocations, 2, '只计规划与 EOF 两次实际派发，握手失败不算调用');
   } finally { await Promise.all([firstProbe.dispose(), slowProbe.dispose()]); }
 
+  const gap = await mcpCall<{ change: { id: string } }>(entryClient, 'switchboard_begin_work', {
+    request_id: randomUUID(), project_id: projectId, conversation_key: randomUUID(), intent_key: randomUUID(),
+    title: '本地候选', objective: '新增 clamp 并补充测试，只交付本地候选', acceptance: ['新增 clamp','补充测试','不合并、不推送'],
+    likely_scope: ['src/app.ts'],
+  });
+  cfg.test_commands[0]!.covers_all_criteria = true;
+  const replay = new OrchestrationEngine(cfg, {
+    antigravity: new AntigravityACPAdapter({ binary: process.execPath, args: [MOCK_ACP], env: {
+      MOCK_ACP_EDIT_FILE: 'src/app.ts', MOCK_ACP_EDIT_CONTENT: 'export const fixed = true;',
+    } }),
+    codex: new CodexAppServerAdapter({ binary: process.execPath, args: [MOCK_CODEX], env: { MOCK_CODEX_SCENARIO: 'legacy_gap' } }),
+  }, reporter);
+  try {
+    const { journal: first } = await replay.run({ repoRoot: repo, projectId, changeId: gap.change.id });
+    assert.equal(first.state, 'waiting_input', first.waiting_reason ?? '');
+    const { journal: next } = await replay.resume({ repoRoot: repo, runId: first.run_id });
+    const inspected = await reporter.inspectRun({ runId: next.run_id, changeId: gap.change.id });
+    assert.deepEqual([inspected.run?.state, inspected.change.status], ['waiting_input','verifying']);
+    assert.deepEqual([first.budget_usage.model_tasks,next.budget_usage.model_tasks], [4,5]);
+    assert.deepEqual(next.steps.map(s => s.phase), ['planning','plan_review','implementing','testing','code_review','code_review']);
+    const rows = next.steps.find(s => s.phase === 'testing')!.artifact_summary.criteria_evidence as { command_id: string }[];
+    assert.deepEqual(rows.map(r => r.command_id), ['unit','unit','unit']);
+  } finally { await replay.dispose(); }
   await entryClient.close();
   console.log('✓ C1/C3/T06/T07/T08: DB migration 011, single-active-run fencing, seq gap guard, atomic completion, ETag 304, privacy isolation, stats, and memory adoption verified');
 } finally {

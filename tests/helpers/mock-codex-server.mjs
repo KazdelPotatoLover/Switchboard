@@ -78,6 +78,9 @@ function pickResponseText(promptText) {
   }
   const shaMatch = promptText.match(/CANDIDATE_SHA:\s*([0-9a-f]{7,40})/i);
   const sha = shaMatch ? shaMatch[1] : '0000000000000000000000000000000000000000';
+  if (scenario === 'legacy_gap') return JSON.stringify({
+    verdict: 'needs_input', reviewed_sha: sha, summary: '缺少全过程操作记录', questions_for_user: ['提供执行期间记录'],
+  });
   if (scenario === 'audit_defect') {
     return JSON.stringify({
       verdict: 'changes_requested',
