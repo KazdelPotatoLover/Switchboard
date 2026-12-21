@@ -530,6 +530,12 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
           `REPLAN_REQUIRED: Parent goal definition changed (${postClaim.change.goal_definition_version} -> ${postClaim.goal.definition_version}) before execution`,
         );
       }
+      if (params.claimedChangeVersion !== undefined && postClaim.change.version < params.claimedChangeVersion) {
+        if (snapAttempt === 0) continue;
+        throw new Error(
+          `STALE_VERSION: Server inspect returned older change version (${postClaim.change.version} < claimed ${params.claimedChangeVersion})`,
+        );
+      }
       if (params.claimedDefinitionVersion !== undefined && postClaim.change.definition_version !== params.claimedDefinitionVersion) {
         if (snapAttempt === 0) continue;
         throw new Error(

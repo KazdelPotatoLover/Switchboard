@@ -369,6 +369,53 @@ export class OrchestrationEngine {
     };
   }
 
+  private approveRepairRound(
+    repoRoot: string,
+    journal: OrchestrationRunJournal,
+    trigger: 'test_failure' | 'audit_changes_requested',
+    triggerStepId: string,
+  ): number {
+    const nextRound = journal.budget_usage.repairs + 1;
+    journal.budget_usage.repairs = nextRound;
+    journal.active_repair_round = {
+      round: nextRound,
+      trigger,
+      trigger_step_id: triggerStepId,
+      approved_at: new Date().toISOString(),
+    };
+    appendRunEvent(journal, 'budget.repair_approved', 'local_executor', {
+      round: nextRound,
+      trigger,
+      trigger_step_id: triggerStepId,
+      max_repairs: this.config.budgets.max_repairs,
+    });
+    saveRunJournal(repoRoot, journal);
+    return nextRound;
+  }
+
+  private async abandonStaleParallelSubtasks(
+    repoRoot: string,
+    journal: OrchestrationRunJournal,
+    lease?: ServerLeaseHandle,
+  ): Promise<void> {
+    if (journal.parallel_subtasks.length === 0) return;
+    if (this.reporter && lease) {
+      for (const st of journal.parallel_subtasks) {
+        if (st.change_id && st.status !== 'completed' && st.status !== 'abandoned') {
+          await this.reporter.bindSubtaskToRun({
+            journal,
+            lease,
+            subtaskId: st.subtask_id,
+            changeId: st.change_id,
+            status: 'abandoned',
+          }).catch(() => {});
+        }
+      }
+    }
+    journal.parallel_subtasks = [];
+    saveRunJournal(repoRoot, journal);
+  }
+
   private async flushPendingMemoryWrites(repoRoot: string, journal: OrchestrationRunJournal, lease?: ServerLeaseHandle): Promise<number> {
     if (!this.reporter || !lease) return 0;
     let remaining = 0;
@@ -744,25 +791,12 @@ export class OrchestrationEngine {
           }
         }
 
-        // Abandon any prior bound parallel subtasks on server before clearing them for replan (Section 6.1)
-        if (this.reporter && lease && journal.parallel_subtasks.length > 0) {
-          for (const st of journal.parallel_subtasks) {
-            if (st.change_id && st.status !== 'completed' && st.status !== 'abandoned') {
-              await this.reporter.bindSubtaskToRun({
-                journal,
-                lease,
-                subtaskId: st.subtask_id,
-                changeId: st.change_id,
-                status: 'abandoned',
-              }).catch(() => {});
-            }
-          }
-        }
+        // Abandon any prior bound parallel subtasks on server before clearing them for replan (Section 6.1 + R26)
+        await this.abandonStaleParallelSubtasks(repoRoot, journal, lease);
 
         journal.control_version += 1;
         journal.pending_completion = null;
         journal.active_repair_round = null;
-        journal.parallel_subtasks = [];
         markControlCommandOutcome(repoRoot, journal.run_id, cmd.id, 'applied', `Requirement updated to version ${journal.requirement_version}`);
         appendRunEvent(journal, 'control.correct', 'user_control', {
           control_id: cmd.id,
@@ -1090,7 +1124,44 @@ export class OrchestrationEngine {
 
     if (entry.mode === 'resume') {
       if (!preLoaded) throw new AdapterError('unknown', `Run ${entry.resumeParams.runId} not found in local journals`, false);
-      if (['completed', 'cancelled', 'failed'].includes(preLoaded.state)) {
+      if (preLoaded.state === 'completed') {
+        // R30: Allow idempotent post-completion memory flush when a completed run still has unsynced findings/feedback!
+        // Preserves terminal `completed` state, makes ZERO model calls, and never bumps run_epoch.
+        if (preLoaded.pending_memory_writes.some(m => !m.synced)) {
+          const unlockMemRun = lockRunJournal(repoRoot, `run-${preLoaded.run_id}`);
+          let memLease: ServerLeaseHandle | undefined;
+          try {
+            const latestCompleted = loadRunJournal(repoRoot, preLoaded.run_id) ?? preLoaded;
+            if (this.reporter && latestCompleted.pending_memory_writes.some(m => !m.synced)) {
+              memLease = await this.reporter.openExecutorSession({ projectId: latestCompleted.project_id });
+              await this.reporter.attachCompletedRunMemorySession?.({
+                runId: latestCompleted.run_id,
+                changeId: latestCompleted.change_id,
+                lease: memLease,
+              });
+              const remaining = await this.flushPendingMemoryWrites(repoRoot, latestCompleted, memLease);
+              if (remaining === 0 && latestCompleted.delivery_report && Array.isArray(latestCompleted.delivery_report.remaining_risks)) {
+                latestCompleted.delivery_report = {
+                  ...latestCompleted.delivery_report,
+                  remaining_risks: (latestCompleted.delivery_report.remaining_risks as string[]).filter(r => !r.includes('pending memory write(s) awaiting retry sync')),
+                };
+              }
+              saveRunJournal(repoRoot, latestCompleted);
+            }
+            const delivery = latestCompleted.delivery_report
+              ? deliveryReportArtifactSchema.parse({ ...latestCompleted.delivery_report, status: 'completed' })
+              : this.buildDeliveryReport(latestCompleted, [], null, null, []);
+            return { journal: latestCompleted, delivery };
+          } finally {
+            if (memLease && this.reporter) {
+              await this.reporter.closeSession(memLease, 'stopped').catch(() => {});
+            }
+            unlockMemRun();
+          }
+        }
+        throw new AdapterError('policy_blocked', `Run ${preLoaded.run_id} is already in terminal state "${preLoaded.state}" and cannot be resumed`, false);
+      }
+      if (['cancelled', 'failed'].includes(preLoaded.state)) {
         throw new AdapterError('policy_blocked', `Run ${preLoaded.run_id} is already in terminal state "${preLoaded.state}" and cannot be resumed`, false);
       }
       if (preLoaded.owner_pid && preLoaded.owner_pid !== process.pid && isPidAlive(preLoaded.owner_pid)) {
@@ -1449,9 +1520,12 @@ export class OrchestrationEngine {
                   if (keys.has(`${ev.run_epoch}:${ev.seq}`)) ev.synced = true;
                 }
               }
+              // R28: Reset `last_event_seq` strictly from THIS epoch (`remoteEpoch`) events ONLY — NEVER carry prior epoch seq!
+              const existingRemoteSeqs = journal.events.filter(e => e.run_epoch === remoteEpoch).map(e => e.seq);
+              const newRemoteSeqs = (pr.new_epoch_events ?? []).map(e => e.seq);
+              const allRemoteSeqs = [...existingRemoteSeqs, ...newRemoteSeqs];
+              journal.last_event_seq = allRemoteSeqs.length ? Math.max(...allRemoteSeqs) : 0;
               if (pr.new_epoch_events?.length) {
-                const maxNewSeq = Math.max(...pr.new_epoch_events.map(e => e.seq));
-                journal.last_event_seq = Math.max(journal.last_event_seq, maxNewSeq);
                 for (const ne of pr.new_epoch_events) {
                   if (!journal.events.some(e => e.run_epoch === remoteEpoch && e.seq === ne.seq)) {
                     journal.events.push({
@@ -1590,10 +1664,11 @@ export class OrchestrationEngine {
             saveRunJournal(repoRoot, journal);
           }
 
-          // Section 6.4: Flush any remaining >100 unsynced prior-epoch events immediately after resume succeeds!
+          // Section 6.4 + Standards #1: Flush any remaining >100 unsynced prior-epoch events immediately after resume succeeds!
+          // safeSync already tolerates transient network outages; surface non-transient server rejections explicitly.
           const curEpoch = journal.run_epoch;
           if (journal.events.some(e => !e.synced && e.run_epoch < curEpoch)) {
-            await this.safeSync(journal).catch(() => {});
+            await this.safeSync(journal);
             saveRunJournal(repoRoot, journal);
           }
 
@@ -1608,9 +1683,11 @@ export class OrchestrationEngine {
             });
             lease = claimed.lease;
             if (claimed.definitionChanged) {
+              // R26: Parent goal or task definition changed while paused/queued -> invalidate old parallel subtasks too!
               resumeForcedReplan = true;
               journal.pending_completion = null;
               journal.active_repair_round = null;
+              await this.abandonStaleParallelSubtasks(repoRoot, journal, lease);
             }
             requirement = {
               ...claimed.requirement,
@@ -1619,7 +1696,7 @@ export class OrchestrationEngine {
             };
           } catch (capErr) {
             if (capErr instanceof CapacityWaitAbortedError) {
-              return handleCapacityWaitAbort(capErr, journal);
+              return await handleCapacityWaitAbort(capErr, journal);
             }
             throw capErr;
           }
@@ -1820,7 +1897,7 @@ export class OrchestrationEngine {
             await this.safeSync(journal);
           } catch (startErr) {
             if (startErr instanceof CapacityWaitAbortedError) {
-              return handleCapacityWaitAbort(startErr, journal);
+              return await handleCapacityWaitAbort(startErr, journal);
             }
             throw startErr;
           }
@@ -1936,20 +2013,31 @@ export class OrchestrationEngine {
           journal!.lease_epoch = null;
         }
         saveRunJournal(repoRoot, journal!);
-        await this.safeSync(journal!).catch(() => {});
+        try {
+          await this.safeSync(journal!);
+          if (this.transientUnreachable) {
+            await this.safeSync(journal!).catch(() => {});
+          }
+        } catch (syncErr) {
+          appendRunEvent(journal!, 'run.sync_rejected', 'local_executor', {
+            target_state: state,
+            error: syncErr instanceof Error ? syncErr.message : String(syncErr),
+          });
+          saveRunJournal(repoRoot, journal!);
+        }
         return { journal: journal!, delivery };
       };
 
       // R10 + R20 + R21: Block immediately if narrowed effective write scope became empty or config is unreadable!
       if (scopeBlockedReason) {
-        return pauseForUser(scopeBlockedReason, 'waiting_input');
+        return await pauseForUser(scopeBlockedReason, 'waiting_input');
       }
 
       // R06 + R10 + R20 + R21: Immediately verify latest workspace policy & candidate worktree scope on resume BEFORE any test, audit, or pending completion replay!
       if (entry.mode === 'resume') {
         const resumePol = refreshEffectiveScope(journal, requirement, 'resume-worktree-check');
         if (!resumePol.ok) {
-          return pauseForUser(resumePol.reason, 'waiting_input');
+          return await pauseForUser(resumePol.reason, 'waiting_input');
         }
         const resumeScope = await verifyCandidateWorktreeScope({
           worktreePath: currentWorktree.worktree_path,
@@ -1959,7 +2047,7 @@ export class OrchestrationEngine {
           stageLabel: 'resume',
         });
         if (!resumeScope.ok) {
-          return pauseForUser(resumeScope.reason, 'waiting_input');
+          return await pauseForUser(resumeScope.reason, 'waiting_input');
         }
         lastChangedFiles = resumeScope.inspection.changed_files;
 
@@ -1990,7 +2078,7 @@ export class OrchestrationEngine {
               } catch (syncErr) {
                 if (!isTransientReporterError(syncErr)) {
                   saveRunJournal(repoRoot, journal);
-                  return pauseForUser(
+                  return await pauseForUser(
                     `Failed to reconcile prior-epoch running step ${targetStep.id} on server: ${syncErr instanceof Error ? syncErr.message : String(syncErr)}`,
                     isFatalFenceError(syncErr) ? 'recovery_required' : 'waiting_input',
                   );
@@ -1999,7 +2087,7 @@ export class OrchestrationEngine {
             }
           }
           saveRunJournal(repoRoot, journal);
-          return pauseForUser(
+          return await pauseForUser(
             `Detected ambiguous in-flight model step(s) from previous crashed run (${desc}); worktree HEAD=${curHead.slice(0, 12)}, dirty=${resumeScope.inspection.dirty}, changed=[${lastChangedFiles.join(', ')}]. Inspect the worktree and run resume again to safely retry without silent double-dispatch.`,
             'waiting_input',
           );
@@ -2020,31 +2108,18 @@ export class OrchestrationEngine {
           if (reconstructed.unapprovedFailure) {
             const uf = reconstructed.unapprovedFailure;
             if (templateName === 'audit_only') {
-              return pauseForUser(`Previous ${uf.trigger === 'test_failure' ? 'tests' : 'audit'} failed in audit_only mode: ${uf.reason}`, 'waiting_input');
+              return await pauseForUser(`Previous ${uf.trigger === 'test_failure' ? 'tests' : 'audit'} failed in audit_only mode: ${uf.reason}`, 'waiting_input');
             }
             if (journal.budget_usage.repairs >= this.config.budgets.max_repairs) {
               journal.active_repair_round = null;
               saveRunJournal(repoRoot, journal);
-              return pauseForUser(
+              return await pauseForUser(
                 `Repair budget (${this.config.budgets.max_repairs}) exhausted after ${uf.trigger === 'test_failure' ? 'test failure' : 'audit findings'}: ${uf.reason}. Fix code manually or increase budgets.max_repairs before resuming.`,
                 'waiting_input',
               );
             }
             // User explicitly increased max_repairs before resuming -> approve & persist new repair round cleanly!
-            repairRound = journal.budget_usage.repairs + 1;
-            journal.budget_usage.repairs = repairRound;
-            journal.active_repair_round = {
-              round: repairRound,
-              trigger: uf.trigger,
-              trigger_step_id: uf.step_id,
-              approved_at: new Date().toISOString(),
-            };
-            appendRunEvent(journal, 'budget.repair_approved', 'local_executor', {
-              round: repairRound,
-              trigger: uf.trigger,
-              max_repairs: this.config.budgets.max_repairs,
-            });
-            saveRunJournal(repoRoot, journal);
+            repairRound = this.approveRepairRound(repoRoot, journal, uf.trigger, uf.step_id);
             pendingRepairMode = true;
             hasImplementedCurrentVersion = false;
           } else if (
@@ -2073,7 +2148,7 @@ export class OrchestrationEngine {
         if (!resumeForcedReplan && journal.pending_completion && lease && this.reporter) {
           const replayPol = refreshEffectiveScope(journal, requirement, 'pending-completion-replay');
           if (!replayPol.ok) {
-            return pauseForUser(replayPol.reason, 'waiting_input');
+            return await pauseForUser(replayPol.reason, 'waiting_input');
           }
           const replayScope = await verifyCandidateWorktreeScope({
             worktreePath: currentWorktree.worktree_path,
@@ -2083,7 +2158,7 @@ export class OrchestrationEngine {
             stageLabel: 'pending-completion replay',
           });
           if (!replayScope.ok) {
-            return pauseForUser(replayScope.reason, 'waiting_input');
+            return await pauseForUser(replayScope.reason, 'waiting_input');
           }
           const pc = journal.pending_completion;
           const parsedTest = pc.test_report ? testReportArtifactSchema.safeParse(pc.test_report) : null;
@@ -2122,7 +2197,7 @@ export class OrchestrationEngine {
               if (!isTransientReporterError(replayErr)) {
                 journal.pending_completion = null;
                 saveRunJournal(repoRoot, journal);
-                return pauseForUser(`Pending completion replay rejected by server: ${replayErr instanceof Error ? replayErr.message : String(replayErr)}`, isFatalFenceError(replayErr) ? 'recovery_required' : 'waiting_input');
+                return await pauseForUser(`Pending completion replay rejected by server: ${replayErr instanceof Error ? replayErr.message : String(replayErr)}`, isFatalFenceError(replayErr) ? 'recovery_required' : 'waiting_input');
               }
               // Section 7.5: Keep `finalizing` state & preserve lease/pending_completion on transient network error!
               journal.state = 'finalizing';
@@ -2237,8 +2312,9 @@ export class OrchestrationEngine {
             task_definition_version: latest.change.definition_version,
           });
           invalidateForReplan();
+          await this.abandonStaleParallelSubtasks(repoRoot, journal!, lease);
           saveRunJournal(repoRoot, journal!);
-          await this.safeSync(journal!).catch(() => {});
+          await this.safeSync(journal!);
           return 'replan';
         } catch (err) {
           if (isTransientReporterError(err)) return 'fresh';
@@ -2334,7 +2410,7 @@ export class OrchestrationEngine {
               const postPlan = await checkFenceOrControl();
               if (typeof postPlan === 'object') return postPlan.stop;
               if (postPlan === 'replan') continue mainLoop;
-              if (!res.ok) return pauseForUser(`Planning failed (${res.errorCode}): ${res.reason}`);
+              if (!res.ok) return await pauseForUser(`Planning failed (${res.errorCode}): ${res.reason}`);
               plan = res.data;
               await afterStepHook?.('planning', journal, currentWorktree.worktree_path);
             }
@@ -2373,7 +2449,7 @@ export class OrchestrationEngine {
             const postRev = await checkFenceOrControl();
             if (typeof postRev === 'object') return postRev.stop;
             if (postRev === 'replan') continue mainLoop;
-            if (!revRes.ok) return pauseForUser(`Plan review failed (${revRes.errorCode}): ${revRes.reason}`);
+            if (!revRes.ok) return await pauseForUser(`Plan review failed (${revRes.errorCode}): ${revRes.reason}`);
             await afterStepHook?.('plan_review', journal, currentWorktree.worktree_path);
 
             if (revRes.data.verdict === 'approve') {
@@ -2381,10 +2457,10 @@ export class OrchestrationEngine {
               break;
             }
             if (revRes.data.verdict === 'needs_input') {
-              return pauseForUser(`Plan review needs user input: ${revRes.data.questions_for_user.join('; ') || revRes.data.summary}`);
+              return await pauseForUser(`Plan review needs user input: ${revRes.data.questions_for_user.join('; ') || revRes.data.summary}`);
             }
             if (journal.budget_usage.plan_revisions >= this.config.budgets.max_plan_revisions) {
-              return pauseForUser(`Plan revision budget (${this.config.budgets.max_plan_revisions}) exhausted: ${revRes.data.summary}`);
+              return await pauseForUser(`Plan revision budget (${this.config.budgets.max_plan_revisions}) exhausted: ${revRes.data.summary}`);
             }
             journal.budget_usage.plan_revisions += 1;
             saveRunJournal(repoRoot, journal);
@@ -2398,7 +2474,7 @@ export class OrchestrationEngine {
         // ---- STAGE 2: IMPLEMENTATION (SERIAL OR PARALLEL WITH WAVE DEPENDENCIES & LEASES) ----
         if (needsImplementation) {
           if (this.transientUnreachable) {
-            return pauseForUser('Switchboard server is temporarily unreachable; pausing before dispatching write work.', 'waiting_input');
+            return await pauseForUser('Switchboard server is temporarily unreachable; pausing before dispatching write work.', 'waiting_input');
           }
 
           // R19 #12: Verify authoritative server definitions did not drift before dispatching implementation!
@@ -2409,7 +2485,7 @@ export class OrchestrationEngine {
           // R20 + R21: Reload LATEST workspace write permissions before starting any write stage!
           const preImplPol = refreshEffectiveScope(journal, requirement, 'pre-implementation');
           if (!preImplPol.ok) {
-            return pauseForUser(preImplPol.reason, 'waiting_input');
+            return await pauseForUser(preImplPol.reason, 'waiting_input');
           }
 
           const hasPendingParallelSubtasks =
@@ -2422,17 +2498,20 @@ export class OrchestrationEngine {
           // R23 safety belt: NEVER dispatch a repair model call without an approved repair round within budget!
           if (!useParallelWaves && pendingRepairMode && !journal.active_repair_round) {
             if (journal.budget_usage.repairs >= this.config.budgets.max_repairs) {
-              return pauseForUser(`Repair budget (${this.config.budgets.max_repairs}) exhausted; refusing to dispatch unapproved repair model call.`, 'waiting_input');
+              return await pauseForUser(`Repair budget (${this.config.budgets.max_repairs}) exhausted; refusing to dispatch unapproved repair model call.`, 'waiting_input');
             }
-            repairRound = journal.budget_usage.repairs + 1;
-            journal.budget_usage.repairs = repairRound;
-            journal.active_repair_round = {
-              round: repairRound,
-              trigger: lastChangesRequestedAudit ? 'audit_changes_requested' : 'test_failure',
-              trigger_step_id: randomUUID(),
-              approved_at: new Date().toISOString(),
-            };
-            saveRunJournal(repoRoot, journal);
+            const realTriggerStep = [...journal.steps]
+              .reverse()
+              .find(s =>
+                (lastChangesRequestedAudit && s.phase === 'code_review') ||
+                (s.phase === 'testing' && s.status === 'failed'),
+              );
+            repairRound = this.approveRepairRound(
+              repoRoot,
+              journal,
+              lastChangesRequestedAudit ? 'audit_changes_requested' : 'test_failure',
+              realTriggerStep?.id ?? randomUUID(),
+            );
           }
 
           if (lease?.lease_id && this.reporter) {
@@ -2448,7 +2527,7 @@ export class OrchestrationEngine {
 
           if (useParallelWaves) {
             if (!this.config.workspace.allow_checkpoint_commits) {
-              return pauseForUser('parallel_split requires allow_checkpoint_commits: true to integrate subtask branches safely.', 'waiting_input');
+              return await pauseForUser('parallel_split requires allow_checkpoint_commits: true to integrate subtask branches safely.', 'waiting_input');
             }
             journal.state = 'implementing';
             saveRunJournal(repoRoot, journal);
@@ -2496,7 +2575,7 @@ export class OrchestrationEngine {
               const postSplit = await checkFenceOrControl();
               if (typeof postSplit === 'object') return postSplit.stop;
               if (postSplit === 'replan') continue mainLoop;
-              if (!splitRes.ok) return pauseForUser(`Parallel split planning failed: ${splitRes.reason}`);
+              if (!splitRes.ok) return await pauseForUser(`Parallel split planning failed: ${splitRes.reason}`);
               split = splitRes.data;
 
               // F7 + R20 + R21: Intersect EVERY subtask scope with LATEST effective run scope & deny list!
@@ -2507,14 +2586,14 @@ export class OrchestrationEngine {
                   preImplPol.denyWritePaths,
                 );
                 if (intersected.length === 0) {
-                  return pauseForUser(`Parallel subtask "${sub.subtask_id}" requested write paths outside authorized scope (${sub.allowed_write_paths.join(', ')})`);
+                  return await pauseForUser(`Parallel subtask "${sub.subtask_id}" requested write paths outside authorized scope (${sub.allowed_write_paths.join(', ')})`);
                 }
                 sub.allowed_write_paths = intersected;
               }
 
               const overlaps = detectParallelScopeOverlaps(split);
               if (overlaps.length > 0) {
-                return pauseForUser(`Parallel subtasks have overlapping write scopes (${overlaps.map(o => `${o.subtask_a}:${o.path_a} vs ${o.subtask_b}:${o.path_b}`).join('; ')}); resolve scopes before running in parallel.`);
+                return await pauseForUser(`Parallel subtasks have overlapping write scopes (${overlaps.map(o => `${o.subtask_a}:${o.path_a} vs ${o.subtask_b}:${o.path_b}`).join('; ')}); resolve scopes before running in parallel.`);
               }
             }
 
@@ -2593,7 +2672,7 @@ export class OrchestrationEngine {
               continue mainLoop;
             }
             if (parallelRes.kind === 'pause') {
-              return pauseForUser(parallelRes.reason, parallelRes.state ?? 'waiting_input');
+              return await pauseForUser(parallelRes.reason, parallelRes.state ?? 'waiting_input');
             }
 
             implArtifacts.push(...parallelRes.implArtifacts);
@@ -2625,7 +2704,7 @@ export class OrchestrationEngine {
                       invalidateForReplan();
                       continue mainLoop;
                     }
-                    return pauseForUser('Unable to reclaim primary lease after parallel integration due to project capacity saturation; resume once a slot opens.', 'waiting_input');
+                    return await pauseForUser('Unable to reclaim primary lease after parallel integration due to project capacity saturation; resume once a slot opens.', 'waiting_input');
                   }
                   throw reclaimErr;
                 }
@@ -2681,13 +2760,13 @@ export class OrchestrationEngine {
             const postImpl = await checkFenceOrControl();
             if (typeof postImpl === 'object') return postImpl.stop;
             if (postImpl === 'replan') continue mainLoop;
-            if (!implRes.ok) return pauseForUser(`Implementation failed (${implRes.errorCode}): ${implRes.reason}`);
+            if (!implRes.ok) return await pauseForUser(`Implementation failed (${implRes.errorCode}): ${implRes.reason}`);
             implArtifacts.push(implRes.data);
 
             // R21: Reload LATEST workspace permissions AFTER implementation & BEFORE creating checkpoint commit!
             const postImplPol = refreshEffectiveScope(journal, requirement, 'post-implementation');
             if (!postImplPol.ok) {
-              return pauseForUser(postImplPol.reason, 'waiting_input');
+              return await pauseForUser(postImplPol.reason, 'waiting_input');
             }
             const implScope = await verifyCandidateWorktreeScope({
               worktreePath: currentWorktree.worktree_path,
@@ -2697,7 +2776,7 @@ export class OrchestrationEngine {
               stageLabel: 'post-implementation',
             });
             if (!implScope.ok) {
-              return pauseForUser(implScope.reason, 'waiting_input');
+              return await pauseForUser(implScope.reason, 'waiting_input');
             }
             const inspection = implScope.inspection;
             lastChangedFiles = inspection.changed_files;
@@ -2741,7 +2820,7 @@ export class OrchestrationEngine {
           // R06 + R21: Reload LATEST workspace permissions & verify candidate worktree scope BEFORE running local tests!
           const preTestPol = refreshEffectiveScope(journal, requirement, 'pre-test');
           if (!preTestPol.ok) {
-            return pauseForUser(preTestPol.reason, 'waiting_input');
+            return await pauseForUser(preTestPol.reason, 'waiting_input');
           }
           const preTestScope = await verifyCandidateWorktreeScope({
             worktreePath: currentWorktree.worktree_path,
@@ -2751,7 +2830,7 @@ export class OrchestrationEngine {
             stageLabel: 'pre-test',
           });
           if (!preTestScope.ok) {
-            return pauseForUser(preTestScope.reason, 'waiting_input');
+            return await pauseForUser(preTestScope.reason, 'waiting_input');
           }
           lastChangedFiles = preTestScope.inspection.changed_files;
 
@@ -2825,7 +2904,7 @@ export class OrchestrationEngine {
             const postAbort = await checkFenceOrControl();
             if (typeof postAbort === 'object') return postAbort.stop;
             if (postAbort === 'replan') continue mainLoop;
-            return pauseForUser(`Local tests interrupted: ${msg}`, this.stopUnconfirmed ? 'recovery_required' : 'waiting_input');
+            return await pauseForUser(`Local tests interrupted: ${msg}`, this.stopUnconfirmed ? 'recovery_required' : 'waiting_input');
           } finally {
             this.activeTestAbort = null;
             this.activeTestPromise = null;
@@ -2868,26 +2947,18 @@ export class OrchestrationEngine {
           if (!testReport.overall_passed) {
             // F2: If criteria lack approved test commands, stop immediately instead of spinning repair loops!
             if (testReport.missing_criteria_indices.length > 0) {
-              return pauseForUser(`Insufficient verification coverage: acceptance criteria [${testReport.missing_criteria_indices.join(', ')}] have no approved test command mapping. Configure covers_criteria or add approved test commands.`, 'waiting_input');
+              return await pauseForUser(`Insufficient verification coverage: acceptance criteria [${testReport.missing_criteria_indices.join(', ')}] have no approved test command mapping. Configure covers_criteria or add approved test commands.`, 'waiting_input');
             }
             if (templateName === 'audit_only') {
-              return pauseForUser(`Local tests failed in audit_only mode: ${testStep.failure_message}`);
+              return await pauseForUser(`Local tests failed in audit_only mode: ${testStep.failure_message}`);
             }
             lastFailedTestReport = testReport;
             if (repairRound >= this.config.budgets.max_repairs) {
               journal.active_repair_round = null;
               saveRunJournal(repoRoot, journal);
-              return pauseForUser(`Repair budget (${this.config.budgets.max_repairs}) exhausted after test failure: ${testStep.failure_message}`);
+              return await pauseForUser(`Repair budget (${this.config.budgets.max_repairs}) exhausted after test failure: ${testStep.failure_message}`);
             }
-            repairRound++;
-            journal.budget_usage.repairs = repairRound;
-            journal.active_repair_round = {
-              round: repairRound,
-              trigger: 'test_failure',
-              trigger_step_id: testStep.id,
-              approved_at: new Date().toISOString(),
-            };
-            saveRunJournal(repoRoot, journal);
+            repairRound = this.approveRepairRound(repoRoot, journal, 'test_failure', testStep.id);
             pendingRepairMode = true;
             needsImplementation = true;
             continue mainLoop;
@@ -2912,7 +2983,7 @@ export class OrchestrationEngine {
           // R06 + R21: Reload LATEST workspace permissions & verify candidate worktree scope BEFORE code audit!
           const preAuditPol = refreshEffectiveScope(journal, requirement, 'pre-audit');
           if (!preAuditPol.ok) {
-            return pauseForUser(preAuditPol.reason, 'waiting_input');
+            return await pauseForUser(preAuditPol.reason, 'waiting_input');
           }
           const auditScope = await verifyCandidateWorktreeScope({
             worktreePath: currentWorktree.worktree_path,
@@ -2922,7 +2993,7 @@ export class OrchestrationEngine {
             stageLabel: 'pre-audit',
           });
           if (!auditScope.ok) {
-            return pauseForUser(auditScope.reason, 'waiting_input');
+            return await pauseForUser(auditScope.reason, 'waiting_input');
           }
           const diffInfo = auditScope.inspection;
           const curFp = await computeWorktreeFingerprint(currentWorktree.worktree_path);
@@ -2968,14 +3039,14 @@ export class OrchestrationEngine {
           const postAudit = await checkFenceOrControl();
           if (typeof postAudit === 'object') return postAudit.stop;
           if (postAudit === 'replan') continue mainLoop;
-          if (!auditRes.ok) return pauseForUser(`Code audit failed (${auditRes.errorCode}): ${auditRes.reason}`);
+          if (!auditRes.ok) return await pauseForUser(`Code audit failed (${auditRes.errorCode}): ${auditRes.reason}`);
           lastAudit = auditRes.data;
           await afterStepHook?.('code_review', journal, currentWorktree.worktree_path);
 
           // R21: Re-check LATEST workspace permissions immediately AFTER audit completes!
           const postAuditPol = refreshEffectiveScope(journal, requirement, 'post-audit');
           if (!postAuditPol.ok) {
-            return pauseForUser(postAuditPol.reason, 'waiting_input');
+            return await pauseForUser(postAuditPol.reason, 'waiting_input');
           }
           const postAuditScope = await verifyCandidateWorktreeScope({
             worktreePath: currentWorktree.worktree_path,
@@ -2985,22 +3056,22 @@ export class OrchestrationEngine {
             stageLabel: 'post-audit',
           });
           if (!postAuditScope.ok) {
-            return pauseForUser(postAuditScope.reason, 'waiting_input');
+            return await pauseForUser(postAuditScope.reason, 'waiting_input');
           }
 
           if (lastAudit.reviewed_sha !== diffInfo.head_sha && !diffInfo.head_sha.startsWith(lastAudit.reviewed_sha)) {
-            return pauseForUser(`Audit reviewed_sha (${lastAudit.reviewed_sha}) does not match candidate HEAD (${diffInfo.head_sha})`);
+            return await pauseForUser(`Audit reviewed_sha (${lastAudit.reviewed_sha}) does not match candidate HEAD (${diffInfo.head_sha})`);
           }
           if (lastAudit.verdict === 'needs_input') {
-            return pauseForUser(`Code audit needs user decision: ${lastAudit.questions_for_user.join('; ') || lastAudit.summary}`);
+            return await pauseForUser(`Code audit needs user decision: ${lastAudit.questions_for_user.join('; ') || lastAudit.summary}`);
           }
           if (lastAudit.verdict === 'changes_requested') {
             if (templateName === 'audit_only') {
-              return pauseForUser(`Audit requested changes: ${lastAudit.summary}`);
+              return await pauseForUser(`Audit requested changes: ${lastAudit.summary}`);
             }
             const issueSig = `${curFp.fingerprint}::${lastAudit.issues.map(i => `${i.id}:${i.file}:${i.summary}`).sort().join('|')}`;
             if (previousAuditIssueSignature && previousAuditIssueSignature.split('::')[1] === issueSig.split('::')[1]) {
-              return pauseForUser(`Repeated audit issues detected without resolution (${lastAudit.issues.map(i => i.id).join(', ')}); stopping early to avoid infinite loop.`);
+              return await pauseForUser(`Repeated audit issues detected without resolution (${lastAudit.issues.map(i => i.id).join(', ')}); stopping early to avoid infinite loop.`);
             }
             previousAuditIssueSignature = issueSig;
             lastChangesRequestedAudit = lastAudit;
@@ -3008,17 +3079,9 @@ export class OrchestrationEngine {
             if (repairRound >= this.config.budgets.max_repairs) {
               journal.active_repair_round = null;
               saveRunJournal(repoRoot, journal);
-              return pauseForUser(`Repair budget (${this.config.budgets.max_repairs}) exhausted after audit findings: ${lastAudit.summary}`);
+              return await pauseForUser(`Repair budget (${this.config.budgets.max_repairs}) exhausted after audit findings: ${lastAudit.summary}`);
             }
-            repairRound++;
-            journal.budget_usage.repairs = repairRound;
-            journal.active_repair_round = {
-              round: repairRound,
-              trigger: 'audit_changes_requested',
-              trigger_step_id: auditRes.step.id,
-              approved_at: new Date().toISOString(),
-            };
-            saveRunJournal(repoRoot, journal);
+            repairRound = this.approveRepairRound(repoRoot, journal, 'audit_changes_requested', auditRes.step.id);
             pendingRepairMode = true;
             needsImplementation = true;
             continue mainLoop;
@@ -3033,7 +3096,7 @@ export class OrchestrationEngine {
         // R06 + R21: Authoritative final scope gate using LATEST workspace permissions across BOTH committed & uncommitted changes!
         const finalPol = refreshEffectiveScope(journal, requirement, 'finalization');
         if (!finalPol.ok) {
-          return pauseForUser(finalPol.reason, 'waiting_input');
+          return await pauseForUser(finalPol.reason, 'waiting_input');
         }
         const finalScope = await verifyCandidateWorktreeScope({
           worktreePath: currentWorktree.worktree_path,
@@ -3043,7 +3106,7 @@ export class OrchestrationEngine {
           stageLabel: 'finalization',
         });
         if (!finalScope.ok) {
-          return pauseForUser(finalScope.reason, 'waiting_input');
+          return await pauseForUser(finalScope.reason, 'waiting_input');
         }
         lastChangedFiles = finalScope.inspection.changed_files;
 
@@ -3052,7 +3115,7 @@ export class OrchestrationEngine {
 
         // F2: audit_only template NEVER completes an open change; deliver read-only audit findings in waiting_input!
         if (templateName === 'audit_only') {
-          return pauseForUser(`Read-only audit finished with verdict "${lastAudit?.verdict ?? 'unknown'}" on ${finalHead.slice(0, 12)}. Open change remains active for implementation.`, 'waiting_input');
+          return await pauseForUser(`Read-only audit finished with verdict "${lastAudit?.verdict ?? 'unknown'}" on ${finalHead.slice(0, 12)}. Open change remains active for implementation.`, 'waiting_input');
         }
 
         // F6: When allow_checkpoint_commits is FALSE, never auto-commit, never loop infinitely, never fake committed SHA completion!
@@ -3064,7 +3127,7 @@ export class OrchestrationEngine {
             saveRunJournal(repoRoot, journal);
             continue mainLoop;
           }
-          return pauseForUser(
+          return await pauseForUser(
             `Patch verified (tests & audit passed, fingerprint=${finalFp.fingerprint.slice(0, 12)}) without creating a local commit because allow_checkpoint_commits=false. Inspect worktree branch "${currentWorktree.branch_name}" and commit manually to finalize.`,
             'waiting_input',
           );
@@ -3141,6 +3204,12 @@ export class OrchestrationEngine {
           const cmdSummary = lastTestReport.commands.map(c => c.command_display).join(' && ').slice(0, 200);
           for (const st of journal.parallel_subtasks) {
             if (st.status !== 'integrated' || !st.change_id || !st.change_version || !st.subtask_sha) continue;
+            if (st.goal_definition_version !== null && st.goal_definition_version !== requirement.requirement_version) {
+              return await pauseForUser(
+                `Subtask "${st.subtask_id}" was executed against stale goal_definition_version=${st.goal_definition_version} (current=${requirement.requirement_version}); refusing completion.`,
+                'waiting_input',
+              );
+            }
             // If a post-integration repair commit advanced finalHead, keep server subtask binding synchronized with finalHead
             if (st.integrated_sha !== finalHead && lease && this.reporter) {
               st.integrated_sha = finalHead;
@@ -3159,7 +3228,7 @@ export class OrchestrationEngine {
               const goalIdx = st.criteria_indices[subIdx]!;
               const matchedEv = lastTestReport.criteria_evidence.find(c => c.criterion_index === goalIdx);
               if (!matchedEv || !matchedEv.passed || !matchedEv.evidence.trim()) {
-                return pauseForUser(
+                return await pauseForUser(
                   `Subtask "${st.subtask_id}" acceptance criterion #${goalIdx} lacks verified passing evidence in the integrated test report; refusing to substitute unrelated criteria evidence.`,
                   'waiting_input',
                 );
@@ -3216,37 +3285,60 @@ export class OrchestrationEngine {
         };
         saveRunJournal(repoRoot, journal);
 
-        // Section 6.2: Authoritatively sync `finalizing` state to server BEFORE sending `completeRunAtomically`
-        // so server-side resume handover relies ONLY on server-confirmed `existing.state === 'finalizing'`!
-        await this.safeSync(journal).catch(() => {});
-
-        // R21: Final pre-send dynamic permission re-check right before transmitting completion!
-        const preSendPol = refreshEffectiveScope(journal, requirement, 'pre-complete-send');
-        if (!preSendPol.ok) {
+        // Section 6.2 + Standards #1: Authoritatively sync `finalizing` state to server BEFORE sending `completeRunAtomically`
+        // so server-side resume handover relies ONLY on server-confirmed `existing.state === 'finalizing'`.
+        // safeSync already tolerates transient network outages; explicit server rejections MUST NOT be swallowed!
+        try {
+          await this.safeSync(journal);
+        } catch (finSyncErr) {
           journal.pending_completion = null;
           saveRunJournal(repoRoot, journal);
-          return pauseForUser(preSendPol.reason, 'waiting_input');
+          return await pauseForUser(
+            `Server rejected finalizing state transition: ${finSyncErr instanceof Error ? finSyncErr.message : String(finSyncErr)}`,
+            isFatalFenceError(finSyncErr) ? 'recovery_required' : 'waiting_input',
+          );
         }
-        const preSendScope = await verifyCandidateWorktreeScope({
-          worktreePath: currentWorktree.worktree_path,
-          baseSha: journal.base_sha,
-          allowedWritePaths: preSendPol.effectiveRunScope,
-          denyWritePaths: preSendPol.denyWritePaths,
-          stageLabel: 'pre-complete-send',
-        });
-        if (!preSendScope.ok) {
+
+        // R21 + R25: Helper to re-verify LATEST workspace permissions & candidate worktree diff right before EVERY transmission!
+        const verifyLatestCompletionScope = async (stageLabel: string) => {
+          const activeJournal = journal!;
+          const pol = refreshEffectiveScope(activeJournal, requirement, stageLabel);
+          if (!pol.ok) return { ok: false as const, reason: pol.reason };
+          const scope = await verifyCandidateWorktreeScope({
+            worktreePath: currentWorktree.worktree_path,
+            baseSha: activeJournal.base_sha,
+            allowedWritePaths: pol.effectiveRunScope,
+            denyWritePaths: pol.denyWritePaths,
+            stageLabel,
+          });
+          if (!scope.ok) return { ok: false as const, reason: scope.reason };
+          return { ok: true as const };
+        };
+
+        // Initial pre-send scope check before memory flush / first completion transmission
+        const preSendCheck = await verifyLatestCompletionScope('pre-complete-send');
+        if (!preSendCheck.ok) {
           journal.pending_completion = null;
           saveRunJournal(repoRoot, journal);
-          return pauseForUser(preSendScope.reason, 'waiting_input');
+          return await pauseForUser(preSendCheck.reason, 'waiting_input');
         }
 
         // Flush memory writes BEFORE completeRunAtomically (while lease & session are still active!)
         await this.flushPendingMemoryWrites(repoRoot, journal, lease);
 
-        // F3: Server MUST confirm completion BEFORE local journal writes `completed`!
+        // F3 + R25: Server MUST confirm completion BEFORE local journal writes `completed`,
+        // and EVERY retry transmission MUST re-verify latest write-scope policy & candidate diff!
         if (lease && this.reporter && lastTestReport) {
           let serverConfirmed = false;
           for (let attempt = 0; attempt < 2 && !serverConfirmed; attempt++) {
+            if (attempt > 0) {
+              const retryScopeCheck = await verifyLatestCompletionScope(`pre-complete-retry-${attempt}`);
+              if (!retryScopeCheck.ok) {
+                journal.pending_completion = null;
+                saveRunJournal(repoRoot, journal);
+                return await pauseForUser(retryScopeCheck.reason, 'waiting_input');
+              }
+            }
             try {
               await this.reporter.completeRunAtomically({
                 journal,
@@ -3268,7 +3360,7 @@ export class OrchestrationEngine {
                     break;
                   }
                 } catch {
-                  // Still unreachable; next loop retries or pauses cleanly in finalizing/waiting_input
+                  // Still unreachable; next loop retries (after re-checking scope!) or pauses cleanly in finalizing
                 }
                 if (attempt === 1) {
                   // Leave journal in `finalizing` (NEVER `completed`!) and preserve lease for reconciliation on resume!
@@ -3282,7 +3374,7 @@ export class OrchestrationEngine {
               } else {
                 // Fatal fence / validation error (e.g. RUNTIME_EXPIRED, VERIFICATION_REQUIRED, STALE_VERSION) -> NEVER mark local completed!
                 const msg = err instanceof Error ? err.message : String(err);
-                return pauseForUser(`Server rejected completion: ${msg}`, isFatalFenceError(err) ? 'recovery_required' : 'waiting_input');
+                return await pauseForUser(`Server rejected completion: ${msg}`, isFatalFenceError(err) ? 'recovery_required' : 'waiting_input');
               }
             }
           }

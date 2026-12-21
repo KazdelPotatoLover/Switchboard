@@ -218,3 +218,148 @@ export async function reconcilePendingCancelsForChange(params: {
     }
   }
 }
+
+export type CompletedMemorySyncResult = {
+  run_id: string;
+  state: string;
+  synced: boolean;
+  flushed: number;
+  remaining: number;
+  error?: string;
+};
+
+/**
+ * R30: Idempotent post-completion memory flush for already-completed runs that retained
+ * unsynced `pending_memory_writes` (e.g. findings/feedback dropped during finalization).
+ * - Preserves terminal `completed` state (never bumps run_epoch or dispatches any model).
+ * - Uses scoped `attach_memory_session` strictly for THIS completed change_id.
+ * - Passes each write's deterministic `id` as `requestId` so repeated invocations write at most once.
+ */
+export async function syncCompletedRunMemoryWrites(params: {
+  cwd: string;
+  runId: string;
+  token?: string;
+  reporter?: OrchestrationServerReporter;
+}): Promise<CompletedMemorySyncResult> {
+  const unlock = lockRunJournal(params.cwd, `run-${params.runId}`);
+  let createdReporter: McpOrchestrationReporter | null = null;
+  let openedLease: Awaited<ReturnType<OrchestrationServerReporter['openExecutorSession']>> | null = null;
+  try {
+    const journal = loadRunJournal(params.cwd, params.runId);
+    if (!journal) {
+      return { run_id: params.runId, state: 'not_found', synced: false, flushed: 0, remaining: 0, error: `Run ${params.runId} not found` };
+    }
+    const unsynced = journal.pending_memory_writes.filter(m => !m.synced);
+    if (journal.state !== 'completed') {
+      return {
+        run_id: journal.run_id,
+        state: journal.state,
+        synced: false,
+        flushed: 0,
+        remaining: unsynced.length,
+        error: `sync-memory only applies to completed runs (current state="${journal.state}")`,
+      };
+    }
+    if (unsynced.length === 0) {
+      return { run_id: journal.run_id, state: 'completed', synced: true, flushed: 0, remaining: 0 };
+    }
+
+    let reporter = params.reporter;
+    if (!reporter) {
+      let conn;
+      try {
+        conn = readConnection(params.cwd);
+      } catch (err) {
+        const msg = `Cannot read .switchboard/connection.json: ${err instanceof Error ? err.message : String(err)}`;
+        return { run_id: journal.run_id, state: 'completed', synced: false, flushed: 0, remaining: unsynced.length, error: msg };
+      }
+      const token = params.token?.trim()
+        || process.env[conn.token_env_var]?.trim()
+        || process.env.SWITCHBOARD_AGENT_TOKEN?.trim()
+        || '';
+      if (!token) {
+        return {
+          run_id: journal.run_id,
+          state: 'completed',
+          synced: false,
+          flushed: 0,
+          remaining: unsynced.length,
+          error: `Missing token in ${conn.token_env_var}`,
+        };
+      }
+      createdReporter = new McpOrchestrationReporter(conn, token);
+      reporter = createdReporter;
+    }
+
+    const lease = await reporter.openExecutorSession({ projectId: journal.project_id });
+    openedLease = lease;
+    await reporter.attachCompletedRunMemorySession?.({
+      runId: journal.run_id,
+      changeId: journal.change_id,
+      lease,
+    });
+
+    let flushed = 0;
+    let remaining = 0;
+    let lastError: string | undefined;
+    for (const item of journal.pending_memory_writes) {
+      if (item.synced) continue;
+      try {
+        if (item.kind === 'feedback_use') {
+          const p = item.payload as { finding_id: string; outcome: 'adopted' | 'not_applicable' | 'retest' | 'refuted'; rationale: string };
+          await reporter.recordFeedbackUse({
+            changeId: journal.change_id,
+            sessionId: lease.session_id,
+            lease,
+            findingId: p.finding_id,
+            outcome: p.outcome,
+            rationale: p.rationale,
+            requestId: item.id,
+          });
+        } else if (item.kind === 'finding') {
+          const p = item.payload as { kind: string; content: string; conditions?: string };
+          await reporter.publishMemoryFindings({
+            changeId: journal.change_id,
+            sessionId: lease.session_id,
+            lease,
+            findings: [p],
+            requestId: item.id,
+          });
+        }
+        item.synced = true;
+        item.last_error = undefined;
+        flushed++;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        item.last_error = msg;
+        lastError = msg;
+        remaining++;
+      }
+      saveRunJournal(params.cwd, journal);
+    }
+
+    if (remaining === 0 && journal.delivery_report && Array.isArray(journal.delivery_report.remaining_risks)) {
+      journal.delivery_report = {
+        ...journal.delivery_report,
+        remaining_risks: (journal.delivery_report.remaining_risks as string[]).filter(r => !r.includes('pending memory write(s) awaiting retry sync')),
+      };
+      saveRunJournal(params.cwd, journal);
+    }
+
+    return {
+      run_id: journal.run_id,
+      state: 'completed',
+      synced: remaining === 0,
+      flushed,
+      remaining,
+      ...(lastError ? { error: lastError } : {}),
+    };
+  } finally {
+    if (openedLease && (params.reporter ?? createdReporter)) {
+      await (params.reporter ?? createdReporter)!.closeSession(openedLease, 'stopped').catch(() => {});
+    } else if (createdReporter) {
+      await createdReporter.closeSession().catch(() => {});
+    }
+    unlock();
+  }
+}

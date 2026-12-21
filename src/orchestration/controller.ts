@@ -14,6 +14,7 @@ import {
   listLocalRunJournals,
   loadControlQueue,
   loadRunJournal,
+  markControlCommandOutcome,
   saveRunJournal,
   type OrchestrationRunJournal,
 } from './journal.js';
@@ -332,21 +333,41 @@ export function applyLocalRunControl(input: LocalRunControlInput) {
   if (!ownerAlive && !duplicate) {
     if (input.action === 'cancel' && ['queued', 'paused', 'waiting_input', 'recovery_required', 'cancelling', 'finalizing'].includes(journal.state)) {
       const reason = input.reason ?? 'Cancelled by user';
+      // R27: Executor PID disappearing does NOT prove an unconfirmed writer subprocess stopped!
+      // NEVER overwrite `writer_stop_confirmed === false` or downgrade `recovery_required` on repeated cancel.
+      if (journal.pending_server_cancel?.writer_stop_confirmed === false) {
+        const msg = 'Cannot complete cancellation: previous cancel left local writer stop unconfirmed; inspect processes and worktree before reconciling.';
+        journal.state = 'recovery_required';
+        journal.waiting_reason = journal.waiting_reason ?? msg;
+        markControlCommandOutcome(input.cwd, journal.run_id, command.id, 'rejected', msg);
+        saveRunJournal(input.cwd, journal);
+        return {
+          run_id: journal.run_id,
+          state: journal.state,
+          control_version: journal.control_version,
+          queued_control_id: command.id,
+          control_status: 'rejected' as const,
+          duplicate,
+          cancel_sync_spawned: false,
+          resumed_worker_spawned: false,
+        };
+      }
       // R18: Determine server registration from persisted journal metadata, NEVER by guessing from connection.json parse errors!
       const wasRegisteredOnServer = isRunServerRegistered(journal);
       if (wasRegisteredOnServer) {
-        // R07 + R18: Do NOT claim final `cancelled` until the server confirms!
+        // R07 + R18 + R27: Do NOT claim final `cancelled` until the server confirms, and preserve any existing stable cancel request_id!
+        const existingPending = journal.pending_server_cancel;
         journal.control_version += 1;
         journal.state = 'cancelling';
         journal.server_cancel_confirmed = false;
         journal.waiting_reason = `Cancellation pending server sync: ${reason}`;
         journal.pending_server_cancel = {
-          request_id: input.request_id,
-          reason,
-          target_run_epoch: journal.confirmed_server_epoch ?? journal.run_epoch,
-          target_control_version: journal.control_version,
+          request_id: existingPending?.request_id ?? input.request_id,
+          reason: existingPending?.reason ?? reason,
+          target_run_epoch: existingPending?.target_run_epoch ?? (journal.confirmed_server_epoch ?? journal.run_epoch),
+          target_control_version: existingPending?.target_control_version ?? journal.control_version,
           writer_stop_confirmed: true,
-          created_at: new Date().toISOString(),
+          created_at: existingPending?.created_at ?? new Date().toISOString(),
         };
         saveRunJournal(input.cwd, journal);
         if (input.spawnWorker !== false && process.env.SWITCHBOARD_ORCH_NO_SPAWN !== '1') {

@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { readConnection } from '../client/connection.js';
 import { createDefaultOrchestrationConfig, loadOrchestrationConfig, ORCHESTRATION_CONFIG_RELATIVE_PATH, sanitizeConfigForWeb } from '../orchestration/config.js';
 import { applyLocalRunControl, getLocalRunStatus } from '../orchestration/controller.js';
-import { syncOfflineRunCancellation } from '../orchestration/control-sync.js';
+import { syncCompletedRunMemoryWrites, syncOfflineRunCancellation } from '../orchestration/control-sync.js';
 import { runOfflineDiagnostics } from '../orchestration/diagnostics.js';
 import { createAdaptersFromConfig, OrchestrationEngine } from '../orchestration/engine.js';
 import { loadRunJournal } from '../orchestration/journal.js';
@@ -78,6 +78,8 @@ async function main() {
       '  resume   --run-id <uuid> [--cwd <repo>]                 Resume a paused/waiting/recovery_required/finalizing run',
       '  pause    --run-id <uuid> --control-version <n> [--reason <text>]',
       '  cancel   --run-id <uuid> --control-version <n> [--reason <text>]',
+      '  sync-cancel --run-id <uuid> [--cwd <repo>]              Reconcile pending offline/outage cancellation with server',
+      '  sync-memory --run-id <uuid> [--cwd <repo>]              Idempotently flush unsynced findings/feedback for a completed run',
       '  correct  --run-id <uuid> --control-version <n> --objective <text> [--scope <a,b>]',
       '  export   --run-id <uuid> [--cwd <repo>]                 Export sanitized JSON delivery summary',
     ].join('\n'));
@@ -179,6 +181,10 @@ async function main() {
       console.log(JSON.stringify({ ...result, state: synced.state, server_synced: synced.synced, sync_error: synced.error }, null, 2));
       return;
     }
+    if (subcommand === 'cancel' && result.state === 'recovery_required') {
+      console.log(JSON.stringify({ ...result, server_synced: false, sync_error: 'Writer stop unconfirmed; refusing to cancel on server' }, null, 2));
+      return;
+    }
     console.log(JSON.stringify(result, null, 2));
     return;
   }
@@ -188,6 +194,15 @@ async function main() {
     if (!runId) throw new Error('--run-id is required');
     const result = await syncOfflineRunCancellation({ cwd, runId });
     console.log(JSON.stringify(result, null, 2));
+    return;
+  }
+
+  if (subcommand === 'sync-memory') {
+    const runId = strFlag(flags, 'run-id');
+    if (!runId) throw new Error('--run-id is required');
+    const result = await syncCompletedRunMemoryWrites({ cwd, runId });
+    console.log(JSON.stringify(result, null, 2));
+    if (!result.synced) process.exit(1);
     return;
   }
 

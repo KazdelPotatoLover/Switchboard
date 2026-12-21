@@ -168,12 +168,13 @@ export function reconstructResumeState(params: {
         planReviewApproved = false;
       }
     } else if (s.phase === 'implementing' || s.phase === 'repairing') {
+      const isMainWorktreeStep = s.subtask_id === '' && (journal.template !== 'parallel_split' || s.phase === 'repairing');
       if (s.status === 'completed' && versionMatches) {
         const parsed = implementationArtifactSchema.safeParse(s.artifact_summary);
         if (parsed.success) {
           implArtifacts.push(parsed.data);
-          if (journal.template !== 'parallel_split' && s.subtask_id === '') {
-            hasSerialImpl = true;
+          if (isMainWorktreeStep) {
+            if (journal.template !== 'parallel_split') hasSerialImpl = true;
             legacyInterruptedRepair = false;
             if (s.phase === 'repairing' && sawActiveRepairTrigger) {
               hasDurableApprovedRepair = false;
@@ -185,8 +186,8 @@ export function reconstructResumeState(params: {
             lastChangesRequestedAudit = null;
           }
         }
-      } else if (versionMatches && journal.template !== 'parallel_split' && s.subtask_id === '') {
-        hasSerialImpl = false;
+      } else if (versionMatches && isMainWorktreeStep) {
+        if (journal.template !== 'parallel_split') hasSerialImpl = false;
         if (s.phase === 'repairing' && s.status === 'interrupted' && journal.budget_usage.repairs >= 1) {
           legacyInterruptedRepair = true;
           unapprovedFailure = null;
@@ -297,9 +298,7 @@ export function reconstructResumeState(params: {
   return {
     plan,
     planReviewApproved,
-    hasImplementedCurrentVersion: journal.template === 'parallel_split'
-      ? hasParallelImpl
-      : (hasSerialImpl && !approvedInterruptedRepair),
+    hasImplementedCurrentVersion: (journal.template === 'parallel_split' ? hasParallelImpl : hasSerialImpl) && !approvedInterruptedRepair,
     approvedInterruptedRepair,
     unapprovedFailure,
     lastTestReport,
