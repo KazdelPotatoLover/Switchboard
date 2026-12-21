@@ -285,7 +285,7 @@ export async function executeParallelWaves(params: {
               subtaskId: subtask.subtask_id,
               title: st.title,
               taskAcceptance: subtask.criteria_indices.map(i => requirement.acceptance[i]?.text ?? subtask.objective),
-              goalCriteriaIndices: subtask.criteria_indices,
+              goalCriteriaIndices: subtask.criteria_indices.map(i=>requirement.acceptance[i]?.goal_criterion_index ?? i),
               allowedWritePaths: st.allowed_write_paths,
               existingChangeId: st.change_id,
               existingChangeVersion: st.change_version,

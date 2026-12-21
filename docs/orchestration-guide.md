@@ -9,6 +9,8 @@
 
 v2 支持 standard、quick_fix；audit_only 只读，不能完成开放工作；parallel_split 未适配，注册或接管时拒绝。旧版 status 返回 legacy_diagnosis，不回填历史。明确确认后在原会话用 correct，附 confirm_upgrade=true、conversation_key、完整 acceptance_contract 和纠正理由；旧执行已经写过文件时保留旧候选和缺口，不将新策略倒推至过去。需重做时先由原用户决定。已完成历史仅按原版本展示。
 
+普通并行任务提交 completed_subtasks 时，每个 verification.integration 须带 run_id、change_id、subtask_id、subtask_sha、test_step_id；服务端核对集成候选、最后释放租约的执行者与父目标验收映射。旧客户端缺少此引用时不能完成，不得手填结果或借用其他子任务的测试。保留旧候选和运行，升级执行器后重新核验集成候选。新旧版本协同升级前先暂停新增并行任务。
+
 在接入本地桥接并启用协同配置后，你可以在自己常用的编程对话中直接说：
 
 > 「用协同模式修复登录超时，保持现有接口。」

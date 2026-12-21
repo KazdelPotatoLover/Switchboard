@@ -146,6 +146,7 @@ export type CompletedSubtaskCompletionItem = {
   subtask_sha: string;
   summary: string;
   verification: {
+    integration: import('../domain/contracts.js').IntegrationProof;
     head_sha: string;
     command: string;
     result: 'passed';

@@ -37,6 +37,10 @@ export type FeedbackMeta = {
   reported_by: string;
 };
 const ruleRefs=z.array(z.object({rule_id:ruleId,evidence_id:id}).strict()).min(1).max(128);
+const integrationProof=z.object({
+  run_id:id,change_id:id,subtask_id:text.max(100),test_step_id:id,subtask_sha:z.string().regex(/^[0-9a-f]{40}$/i),
+}).strict();
+export type IntegrationProof=z.infer<typeof integrationProof>;
 export const verificationSchema = z.object({
   rule_refs:ruleRefs.optional(),
   head_sha: z.string().regex(/^[0-9a-f]{40}$/i),
@@ -256,7 +260,7 @@ export const schemas = {
       expected_version: z.number().int().positive(),
       subtask_sha: z.string().regex(/^[0-9a-f]{7,40}$/i),
       summary: text,
-      verification: verificationSchema,
+      verification: verificationSchema.extend({integration:integrationProof.optional()}),
     }).strict()).max(50).optional(),
   }).strict(),
   resolve_decision: z.object({ ...mutation, decision_id: id,
@@ -287,7 +291,7 @@ export type Actor = {
   model_name?: string;
   account?: ActorAuthContext;
 };
-export type Verification = z.infer<typeof verificationSchema> & { source: 'agent_report' };
+export type Verification = z.infer<typeof verificationSchema> & { source: 'agent_report'; integration?: IntegrationProof };
 export class DomainError extends Error {
   constructor(public code: string, message: string, public status: 400 | 401 | 403 | 404 | 409 | 413 | 503 = 400) {
     super(message);

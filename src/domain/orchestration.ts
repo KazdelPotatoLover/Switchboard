@@ -6,7 +6,7 @@ import * as t from '../db/schema.js';
 import { recordCompletionIsolationAndReleaseLease, validateChangeCompletion } from './completion.js';
 import { DomainError, redact, schemas, type Actor } from './contracts.js';
 import { Management } from './management.js';
-import { appendEvidence, checkEvidence } from './workflow-evidence.js';
+import { appendEvidence, checkEvidence, checkIntegratedProof } from './workflow-evidence.js';
 import { summarizeAuditEffects } from './audit-effects.js';
 import { publish } from './reliability.js';
 
@@ -501,6 +501,7 @@ export class OrchestrationDomain {
 
       const activeSubClaim = await this.management.currentClaim(subChange.id, projectId);
       const hasLiveSubClaim = Boolean(activeSubClaim && Date.parse(activeSubClaim.expires_at) > this.clock().getTime());
+      let worker=existingBinding.worker_session_id;
 
       if (sb.status === 'verifying') {
         if (subChange.status !== 'verifying') {
@@ -512,6 +513,10 @@ export class OrchestrationDomain {
         if (!sb.subtask_sha && !existingBinding.subtask_sha) {
           throw new DomainError('VALIDATION_ERROR', 'Marking subtask binding verifying requires subtask_sha', 400);
         }
+        const [last]=await this.db.select().from(t.claims).where(and(eq(t.claims.project_id,projectId),eq(t.claims.change_id,subChange.id)))
+          .orderBy(desc(t.claims.epoch)).limit(1);
+        if (!last?.released_at) throw new DomainError('VERIFICATION_REQUIRED','子任务执行会话缺少租约释放记录',409);
+        worker=last.session_id;
       } else if (sb.status === 'integrated') {
         if (!['verifying', 'integrated'].includes(existingBinding.status)) {
           throw new DomainError('INVALID_TRANSITION', `Subtask "${sb.subtask_id}" must reach verifying before integrated (current="${existingBinding.status}")`, 409);
@@ -523,6 +528,7 @@ export class OrchestrationDomain {
           throw new DomainError('LEASE_CONFLICT', `Subtask change ${sb.change_id} still has an active lease and cannot be marked integrated`, 409);
         }
         const resolvedSubSha = sb.subtask_sha ?? existingBinding.subtask_sha;
+        if (resolvedSubSha!==existingBinding.subtask_sha) throw new DomainError('SUBTASK_NOT_INTEGRATED','集成时不能替换子任务候选',409);
         const resolvedIntSha = sb.integrated_sha ?? existingBinding.integrated_sha;
         if (!resolvedSubSha || !resolvedIntSha) {
           throw new DomainError('VALIDATION_ERROR', 'Marking subtask binding integrated requires both subtask_sha and integrated_sha', 400);
@@ -541,6 +547,7 @@ export class OrchestrationDomain {
       }
 
       await this.db.update(t.workflowRunSubtasks).set({
+        worker_session_id:worker,
         status: sb.status,
         subtask_sha: sb.subtask_sha !== undefined ? sb.subtask_sha : existingBinding.subtask_sha,
         integrated_sha: sb.integrated_sha !== undefined ? sb.integrated_sha : existingBinding.integrated_sha,
@@ -832,6 +839,7 @@ export class OrchestrationDomain {
         if (sub.verification.head_sha !== rawInput.candidate_sha) {
           throw new DomainError('SHA_MISMATCH', `Subtask ${sub.change_id} verification.head_sha must match integrated candidate_sha`, 409);
         }
+        checkIntegratedProof(change,subChange,binding,sub.verification,latestTest,latestAudit);
         // Section 6.1: Subtask MUST have ZERO active unexpired leases before atomic parent-led completion!
         const activeSubClaim = await this.management.currentClaim(subChange.id, projectId);
         if (activeSubClaim && Date.parse(activeSubClaim.expires_at) > this.clock().getTime()) {

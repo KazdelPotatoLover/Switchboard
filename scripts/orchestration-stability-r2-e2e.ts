@@ -507,8 +507,17 @@ setTimeout(() => process.exit(0), 25000);
     const r9Children = await connection.client`SELECT id, status, verification FROM changes WHERE goal_id = ${workFull.goal.id} AND id != ${workFull.change.id}`;
     assert.equal(r9Children.length, 2, 'Expected 2 child subtasks');
     assert.deepEqual(r9Children.map(c => c.status), ['completed', 'completed'], 'R09: Both integrated subtasks must be completed');
+    const proofs=await connection.client`SELECT b.change_id,b.run_id,b.subtask_id,b.subtask_sha,b.worker_session_id,b.integrated_sha,s.id AS test_step_id,
+      s.candidate_sha FROM workflow_run_subtasks b JOIN workflow_steps s ON b.run_id=s.run_id AND b.project_id=s.project_id
+      JOIN workflow_runs r ON r.id=b.run_id WHERE r.change_id=${workFull.change.id} AND s.phase='testing' AND s.status='completed'`;
+    assert.equal(proofs.length,2);
     for (const c of r9Children) {
       assert.ok(c.verification && (c.verification as { result?: string }).result === 'passed', 'Each completed subtask must have real verification evidence');
+      const proof=proofs.find(p=>p.change_id===c.id)!;
+      assert.ok(proof.worker_session_id);
+      assert.equal(proof.integrated_sha,proof.candidate_sha);
+      assert.deepEqual(c.verification.integration,{run_id:proof.run_id,change_id:c.id,subtask_id:proof.subtask_id,
+        test_step_id:proof.test_step_id,subtask_sha:proof.subtask_sha},'A16: child proof must identify its own binding and final test');
     }
     const [r9Parent] = await connection.client`SELECT status FROM changes WHERE id = ${workFull.change.id}`;
     assert.equal(r9Parent?.status, 'completed');

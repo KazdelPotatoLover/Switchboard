@@ -494,6 +494,24 @@ try {
       completed_subtasks: [],
     }, 'SUBTASK_COMPLETION_MISSING');
 
+    // A16: the parent and child must both remain verifying on a foreign, missing or stale proof.
+    const parentProof={head_sha:sha,command:'ok',result:'passed',definition_version:1,goal_definition_version:1,
+      criteria:[{index:0,passed:true,evidence:'ok'}]};
+    const [test]=await connection.client`SELECT id FROM workflow_steps WHERE run_id=${runId} AND phase='testing'`;
+    const ref={run_id:runId,change_id:bound1.change.id,subtask_id:'sub-1',test_step_id:test!.id,subtask_sha:sha};
+    for (const integration of [undefined,{...ref,change_id:bound2.change.id,subtask_id:'sub-2'},{...ref,test_step_id:randomUUID()},ref]) {
+      await mcpExpectError(mcpClient,'switchboard_report_run',{
+        request_id:randomUUID(),operation:'complete',run_id:runId,change_id:parentWork.change.id,
+        session_id:sess1.session.id,runtime_id:sess1.runtime.instance_id,runtime_epoch:sess1.runtime.epoch,
+        lease_id:claimParent.claim.id,lease_epoch:claimParent.claim.epoch,run_epoch:1,control_version:1,
+        requirement_version:1,task_definition_version:1,candidate_sha:sha,expected_change_version:pVer.change.version,
+        verification:parentProof,completed_subtasks:[{change_id:bound1.change.id,expected_version:b1Rel.change.version,
+          subtask_sha:sha,summary:'A16',verification:{...parentProof,integration,head_sha:integration===ref?'b'.repeat(40):sha}}],
+      },integration===ref?'SHA_MISMATCH':'VERIFICATION_REQUIRED');
+      const rows=await connection.client`SELECT status FROM changes WHERE id IN (${bound1.change.id},${parentWork.change.id})`;
+      assert.deepEqual(rows.map(row=>row.status),['verifying','verifying']);
+    }
+
     // 6.2: Client sending `resume(state: 'finalizing')` while server state is `code_review` (NOT `finalizing`!)
     // MUST NOT release sess1's active primary lease!
     const sess2 = await mcpCall<{ session: { id: string }; runtime: { instance_id: string; epoch: number } }>(mcpClient, 'switchboard_manage_session', {

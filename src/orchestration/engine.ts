@@ -3439,6 +3439,10 @@ export class OrchestrationEngine {
         // NEVER fall back to criteria_evidence[0] when a subtask's criterion lacks exact verified passing evidence!
         const completedSubtasks: CompletedSubtaskCompletionItem[] = [];
         if (lastTestReport && journal.parallel_subtasks.length > 0) {
+          const integratedTest=journal.steps.filter(s=>s.phase==='testing').at(-1);
+          if (!integratedTest || integratedTest.status!=='completed' || integratedTest.candidate_sha!==finalHead || integratedTest.subtask_id) {
+            return await pauseForUser('缺少集成候选的最终验证');
+          }
           const cmdSummary = lastTestReport.commands.map(c => c.command_display).join(' && ').slice(0, 200);
           for (const st of journal.parallel_subtasks) {
             if (st.status !== 'integrated' || !st.change_id || !st.change_version || !st.subtask_sha) continue;
@@ -3483,6 +3487,7 @@ export class OrchestrationEngine {
               subtask_sha: st.subtask_sha,
               summary: st.summary ?? `Parallel subtask ${st.subtask_id} integrated into ${finalHead.slice(0, 12)}`,
               verification: {
+                integration:{run_id:journal.run_id,change_id:st.change_id,subtask_id:st.subtask_id,subtask_sha:st.subtask_sha,test_step_id:integratedTest.id},
                 head_sha: finalHead,
                 command: cmdSummary,
                 result: 'passed',

@@ -12,6 +12,27 @@ function requireFact(condition:unknown, reason:string):asserts condition {
 }
 const scope=(run:t.WorkflowRunRow)=>and(eq(t.workflowEvidence.project_id,run.project_id),eq(t.workflowEvidence.run_id,run.id));
 
+/** A child's indices refer to the goal, while the final test reports parent-local indices. */
+export function checkIntegratedProof(parent:t.Change,child:t.Change,binding:t.WorkflowRunSubtaskRow,
+  verification:NonNullable<Report['completed_subtasks']>[number]['verification'],test:t.WorkflowStepRow,audit:t.WorkflowStepRow) {
+  const ref=verification.integration;
+  requireFact(ref && binding.worker_session_id && ref.run_id===binding.run_id && ref.change_id===child.id &&
+    ref.subtask_id===binding.subtask_id && ref.subtask_sha===binding.subtask_sha && ref.test_step_id===test.id &&
+    !test.subtask_id && !audit.subtask_id && test.role==='local_test_runner' && test.runtime_kind==='deterministic_process' &&
+    test.completed_at && Date.parse(test.completed_at)<=Date.parse(audit.started_at),'子任务缺少独立归属或最终集成测试引用');
+  const parsed=testReportArtifactSchema.shape.criteria_evidence.safeParse(test.artifact_summary.criteria_evidence);
+  requireFact(parsed.success && child.goal_criteria_indices.length===verification.criteria.length,'缺少集成验收映射');
+  for (const c of verification.criteria) {
+    const goalIndex=child.goal_criteria_indices[c.index];
+    const index=goalIndex===undefined ? -1 : parent.lifecycle==='managed' ? parent.goal_criteria_indices.indexOf(goalIndex) : goalIndex;
+    const rows=parsed.data.filter(e=>e.criterion_index===index);
+    const row=rows[0];
+    requireFact(index>=0 && rows.length===1 && row?.passed && c.evidence===
+      row.evidence+' [subtask_sha='+ref.subtask_sha.slice(0,12)+', integrated_sha='+verification.head_sha.slice(0,12)+']',
+      '子任务验收项与集成测试不匹配');
+  }
+}
+
 export async function appendEvidence(db:QueryDatabase,run:t.WorkflowRunRow,change:t.Change,input:Report) {
   if (!input.evidence) return;
   requireFact(input.operation==='update' && (input.state==='code_review' || input.state==='finalizing') &&
