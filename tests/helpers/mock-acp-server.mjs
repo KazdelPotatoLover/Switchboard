@@ -310,6 +310,14 @@ async function handlePrompt(id, params) {
 
   // Optional file edit when running inside an integration worktree
   if (!planning && !promptText.includes('PARALLEL_SPLIT_ARTIFACT') && process.env.MOCK_ACP_EDIT_FILE && process.env.MOCK_ACP_EDIT_CONTENT !== undefined) {
+    if (process.env.SWITCHBOARD_ISOLATED && promptText.includes('bridge_clamp')) {
+      process.env.MOCK_ACP_EDIT_FILE='src/clamp.mjs';
+      process.env.MOCK_ACP_EDIT_CONTENT='export const clamp=(x,min,max)=>Math.max(min,Math.min(max,x));';
+      writeFileSync(resolve(session.cwd,'src/clamp.test.mjs'),[
+        'import {clamp} from "./clamp.mjs";', 'import assert from "node:assert/strict";', 'import test from "node:test";',
+        'for (const [x,expected] of [[-2,0],[-1,0],[0,0],[0.5,0.5],[1,1],[2,2],[3,2],[4,2]]) test(String(x),()=>assert.equal(clamp(x,0,2),expected));',
+      ].join('\n'));
+    }
     const isRepairPrompt = promptText.includes('Repair the verified issues');
     const content = isRepairPrompt && process.env.MOCK_ACP_REPAIR_EDIT_CONTENT !== undefined
       ? process.env.MOCK_ACP_REPAIR_EDIT_CONTENT

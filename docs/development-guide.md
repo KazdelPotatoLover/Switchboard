@@ -1,5 +1,7 @@
 # Switchboard 开发说明
 
+编排验收 v2 依赖迁移 017，先升级服务端再启用执行器。规则见 src/domain/acceptance.ts，执行边界见 src/orchestration/isolation.ts，事务校验见 src/domain/workflow-evidence.ts。使用独立 PostgreSQL、临时仓库和模拟协议复验：ONLY_CASE=A05 npm run test:orchestration-repair。记录与限制见[实施报告](orchestration-implementation-progress.md)。
+
 > 当前实现：多用户自托管协作服务（支持 `accounts` 持久化账号模式与 `local` 文件令牌模式），包含对话驱动协作、知识排序、可靠推进与 Docker Compose 生产部署。
 > 产品范围见[产品说明](product-spec.md)，生产部署见[部署指南](deployment-guide.md)，用户流程见[使用指南](user-guide.md)，安装命令见[README](../README.md)。
 

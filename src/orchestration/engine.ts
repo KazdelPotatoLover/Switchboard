@@ -3524,7 +3524,10 @@ export class OrchestrationEngine {
                 // Lost response / transient network error -> inspect server first before retrying same request_id!
                 try {
                   const checkSrv = await this.reporter.inspectRun({ runId: journal.run_id, changeId: journal.change_id });
-                  if (checkSrv.run?.state === 'completed') {
+                  if (checkSrv.run?.state === 'completed' && (!journal.acceptance_contract ||
+                    (checkSrv.run.id===journal.run_id && checkSrv.run.candidate_sha===lastTestReport.candidate_sha &&
+                      checkSrv.run.task_definition_version===journal.task_definition_version && checkSrv.run.requirement_version===journal.requirement_version &&
+                      checkSrv.change.id===journal.change_id && checkSrv.change.status==='completed'))) {
                     serverConfirmed = true;
                     break;
                   }

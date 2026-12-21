@@ -3,6 +3,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import type { ConnectionConfig } from '../client/connection.js';
 import { modelNameSchema } from '../domain/contracts.js';
+import { currentRecords } from './collect.js';
 import type { OrchestrationRunJournal, RunStepRecord } from './journal.js';
 import type { DeliveryReportArtifact, RequirementSnapshot, TestReportArtifact, WorkflowTemplateName } from './types.js';
 
@@ -1156,6 +1157,8 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
     }
 
     const totalIterations = Math.max(1, currentBatches.length, priorBatches.length);
+    const evidence=journal.acceptance_contract && ['code_review','finalizing'].includes(journal.state)
+      ? currentRecords(journal,journal.candidate_sha ?? '',journal.worktree_fingerprint ?? '') : [];
     const confirmedModel = step?.model_verified && !step.subtask_id && !step.artifact_summary.reconnecting &&
       step.phase !== 'testing' && step.runtime_kind !== 'deterministic_process'
       ? modelNameSchema.safeParse(step.actual_model).data : undefined;
@@ -1167,6 +1170,7 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
       await this.call('switchboard_report_run', {
         operation: 'update',
         run_id: journal.run_id,
+        ...(isLast && evidence.length ? {evidence} : {}),
         change_id: journal.change_id,
         ...(journal.executor_session_id ? { session_id: journal.executor_session_id, ...this.runtimeFence(leaseOverride) } : {}),
         ...(journal.lease_id && journal.lease_epoch ? { lease_id: journal.lease_id, lease_epoch: journal.lease_epoch } : {}),
@@ -1560,6 +1564,14 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
       .sort((a, b) => a.seq - b.seq)
       .slice(0, 50);
 
+    const rules=params.journal.acceptance_contract?.rules;
+    const rows=currentRecords(params.journal,params.testReport.candidate_sha,params.testReport.worktree_fingerprint ?? '');
+    const refs=rules?.map(r=>{
+      const e=rows.find(row=>row.rule_id===r.id && row.summary!=='file_manifest');
+      if (!e || !['verified','enforced'].includes(e.judgment)) throw new Error('缺少必要证据：'+r.id);
+      return {rule_id:r.id,evidence_id:e.evidence_id};
+    });
+    const indices=[...new Set(rules?.map(r=>r.criterion_index).filter(i=>i!==null))].sort((a,b)=>a-b);
     await this.call('switchboard_report_run', {
       operation: 'complete',
       run_id: params.journal.run_id,
@@ -1580,11 +1592,13 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
       completion_summary: params.journal.acceptance_contract ? '已验证本地候选' : params.summary,
       verification: {
         head_sha: params.testReport.candidate_sha,
-        command: params.testReport.commands.map(c => c.command_display).join(' && ').slice(0, 200),
+        command: rules ? 'approved_tests' : params.testReport.commands.map(c => c.command_display).join(' && ').slice(0, 200),
         result: 'passed',
         definition_version: params.lease.definition_version,
         goal_definition_version: params.lease.goal_definition_version,
-        criteria: params.testReport.criteria_evidence.map(c => ({
+        rule_refs:refs,
+        criteria: rules && refs ? indices.map(index=>({index,passed:true,evidence:'verified_rules',
+          rule_refs:refs.filter((_,i)=>rules[i]!.criterion_index===index)})) : params.testReport.criteria_evidence.map(c => ({
           index: c.criterion_index,
           passed: c.passed,
           evidence: c.evidence,

@@ -25,6 +25,7 @@ export type CompletionCheckInput = {
    * transaction where the parent change's active primary lease was already verified.
    */
   skipLeaseCheck?: boolean;
+  validatedWorkflowEvidence?: boolean;
 };
 
 export async function loadBlockingDecisions(db: QueryDatabase, actor: Actor, change: t.Change) {
@@ -50,6 +51,9 @@ export async function validateChangeCompletion(input: CompletionCheckInput): Pro
   const { db, actor, management, change, goal, sessionId, expectedVersion, leaseId, leaseEpoch, verification } = input;
 
   await management.ready(goal);
+  if ((change.acceptance_contract || goal.acceptance_contract) && !input.validatedWorkflowEvidence) {
+    throw new DomainError('VERIFICATION_REQUIRED','受限工作必须通过编排事务验证规则和执行历史',409);
+  }
 
   if (change.lifecycle === 'managed') {
     if (!input.skipLeaseCheck) {

@@ -517,11 +517,15 @@ export class Management {
     const ids = changes.map(c => c.id);
     const children = changes.filter(c => c.parent_run_id).map(c => c.id);
     const scope = pid ? eq(r.project_id, pid) : eq(r.repo, this.actor.repo);
+    const phaseInfo={revision:sql<string>`${r}.xmin::text`,wait:r.waiting_reason,failure:r.failure_reason,
+      collection:sql<string | null>`(select event_type from ${t.workflowEvents} e where e.run_id=${r.id} and e.project_id=${r.project_id} and e.event_type like 'evidence.%' order by e.run_epoch desc,e.seq desc limit 1)`};
     const [parents, bindings] = await Promise.all([this.db.selectDistinctOn([r.change_id], {
+      ...phaseInfo,
       id: r.id, project: r.project_id, change: r.change_id, epoch: r.run_epoch,
       state: r.state, executor: r.executor_session_id, updated: r.updated_at,
     }).from(r).where(and(scope, inArray(r.change_id, ids))).orderBy(r.change_id, desc(r.started_at), desc(r.id)),
     children.length ? this.db.select({
+      ...phaseInfo,
       id: r.id, project: r.project_id, change: b.change_id, epoch: r.run_epoch, subtask: b.subtask_id,
       state: r.state, executor: b.worker_session_id, updated: r.updated_at,
     }).from(b).innerJoin(r, and(eq(r.id, b.run_id), eq(r.project_id, b.project_id)))
@@ -607,6 +611,10 @@ export class Management {
         ...(attached ? {
           model_name: model?.name ?? null,
           orchestration: {
+            id:run.id, revision:run.revision,
+            notice:run.state==='code_review' && run.collection==='evidence.collecting' ? '正在补证' :
+              run.state==='finalizing' ? '等待同步' : run.state==='failed' && run.failure==='已确认违反限制' ? run.failure :
+              run.state==='waiting_input' && run.wait && ['缺少历史证据','需要业务决定','补证未解决','缺少隔离能力','等待本地核查'].includes(run.wait) ? run.wait : null,
             state: run.subtask && (closed(c.status) || c.status === 'verifying') ? c.status : run.state,
             reconnecting, model_phase: model?.phase ?? null,
             model_source: !model ? 'unconfirmed' : current ? 'current_verified' : 'last_verified',

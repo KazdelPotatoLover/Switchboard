@@ -6,6 +6,7 @@ import * as t from '../db/schema.js';
 import { recordCompletionIsolationAndReleaseLease, validateChangeCompletion } from './completion.js';
 import { DomainError, redact, schemas, type Actor } from './contracts.js';
 import { Management } from './management.js';
+import { appendEvidence, checkEvidence } from './workflow-evidence.js';
 import { publish } from './reliability.js';
 
 const TERMINAL_STATES = ['completed', 'cancelled', 'failed'] as const;
@@ -454,6 +455,7 @@ export class OrchestrationDomain {
       }
     }
 
+    await appendEvidence(this.db,existing,change,rawInput);
     // Section 7.1 + Round 4 Section 6.1: Authoritative subtask-to-run binding verification.
     // Bindings MUST be established at creation time via `switchboard_start_work(workflow_run_id, subtask_id)`.
     // Ordinary run updates may ONLY advance status/SHAs of an ALREADY bound subtask owned by THIS run
@@ -578,6 +580,9 @@ export class OrchestrationDomain {
         eq(t.workflowSteps.subtask_id, s.subtask_id),
       ));
       const sanitizedArtifact = stripLocalSensitiveFields(s.artifact_summary) as Record<string, unknown>;
+      if (change.acceptance_contract && foundStep && foundStep.status!=='running') {
+        throw new DomainError('VERIFICATION_REQUIRED','不能改写已结束的受限步骤',409);
+      }
       const sanitizedUsage = s.usage ? stripLocalSensitiveFields(s.usage) as Record<string, unknown> : null;
       const stepTaskDefVersion = s.task_definition_version ?? change.definition_version;
 
@@ -747,6 +752,7 @@ export class OrchestrationDomain {
 
       // Unified domain completion validation for primary change (shared with switchboard_report_progress)
       const { verified, isolation } = await validateChangeCompletion({
+        validatedWorkflowEvidence:change.acceptance_contract ? await checkEvidence(this.db,existing,change,rawInput,latestTest,latestAudit,allSteps) : false,
         db: this.db,
         actor: this.actor,
         management: this.management,

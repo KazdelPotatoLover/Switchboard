@@ -1,5 +1,7 @@
 import { z } from 'zod';
 import { contractSchema } from './acceptance.js';
+import { boundEvidenceSchema } from '../orchestration/types.js';
+import { ruleId } from './acceptance.js';
 
 const id = z.uuid();
 const text = z.string().trim().min(1).max(2000);
@@ -34,10 +36,12 @@ export type FeedbackMeta = {
   report_source: 'agent_report';
   reported_by: string;
 };
+const ruleRefs=z.array(z.object({rule_id:ruleId,evidence_id:id}).strict()).min(1).max(128);
 export const verificationSchema = z.object({
+  rule_refs:ruleRefs.optional(),
   head_sha: z.string().regex(/^[0-9a-f]{40}$/i),
   command: text, result: z.enum(['passed', 'failed']),
-  criteria: z.array(z.object({ index: z.number().int().min(0), passed: z.boolean(), evidence: text })).min(1).max(30),
+  criteria: z.array(z.object({ index: z.number().int().min(0), passed: z.boolean(), evidence: text, rule_refs:ruleRefs.optional() })).min(1).max(30),
   definition_version: z.number().int().positive().optional(), goal_definition_version: z.number().int().positive().optional(),
   isolated_decisions: z.array(z.object({ decision_id: id, mitigation: text, evidence: text }).strict()).max(100).optional(),
 });
@@ -170,6 +174,7 @@ export const schemas = {
   switchboard_search_findings: z.object({ query: z.string().trim().min(1).max(200).optional(), project_id: id.optional(), goal_id: id.optional(), change_id: id.optional(), finding_id: id.optional(),
     kind: findingKind.optional(), cursor: z.string().max(300).optional(), limit: z.number().int().min(1).max(50).default(20) }).strict(),
   switchboard_report_run: z.object({
+    evidence:z.array(boundEvidenceSchema).min(1).max(256).optional(),
     ...mutation,
     operation: z.enum(['register', 'inspect', 'resume', 'update', 'complete', 'attach_memory_session']),
     run_id: id,

@@ -726,6 +726,9 @@ function renderStatusBar() {
   const negotiating = project.summary.negotiating_decisions ?? 0;
 
   bar.append(el("span", "status-chip", `进行中 ${project.summary.active_changes} · 完成 ${project.summary.completed_changes}`));
+  for (const c of project.changes) {
+    if (c.orchestration?.notice) bar.append(el('span','status-chip warn',c.title+' · '+c.orchestration.notice));
+  }
   const waitingRuns = (orchestrationRunsData?.runs ?? []).filter(
     run => run.project_id === activeOrchestrationProjectId() && run.state === "waiting_input",
   );
@@ -1799,7 +1802,8 @@ function renderOrchestrationDrawer(body) {
       const curModel = cur ? stepModelLabel(cur, cur.reconnecting) : '等待步骤';
       card.append(el("p", "small muted", `当前阶段：${cur ? (orchStateLabels[cur.phase] ?? cur.phase) : "-"} · 模型：${curModel} · 返修：${run.repair_count} 次`));
       if (run.latest_audit_verdict) {
-        card.append(el("p", "small", `最近审计：${run.latest_audit_verdict === "pass" ? "通过" : run.latest_audit_verdict === "changes_requested" ? "退回修复" : "待用户决策"}`));
+        const verdict = {pass:'通过',changes_requested:'退回修复',missing_evidence:'缺少证据',policy_violation:'疑似违反限制，待核实',needs_input:'需要业务决定'};
+        card.append(el('p','small','最近审计：'+(verdict[run.latest_audit_verdict] ?? '未核实')));
       }
       if (run.candidate_branch) {
         card.append(el("p", "orch-mono muted", `${run.candidate_branch}${run.candidate_sha ? ` @ ${run.candidate_sha.slice(0, 12)}` : ""}`));

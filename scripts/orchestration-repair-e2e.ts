@@ -16,6 +16,7 @@ import { SwitchboardStdioBridge } from '../src/client/bridge.js';
 import { connectDatabase } from '../src/db/client.js';
 import { migrate } from '../src/db/migrate.js';
 import { CollaborationService } from '../src/domain/service.js';
+import { defineAcceptance } from '../src/domain/acceptance.js';
 import { createDefaultOrchestrationConfig, ORCHESTRATION_CONFIG_RELATIVE_PATH } from '../src/orchestration/config.js';
 import { appendRunEvent, listLocalRunJournals, loadRunJournal, saveRunJournal } from '../src/orchestration/journal.js';
 import { McpOrchestrationReporter } from '../src/orchestration/server-reporter.js';
@@ -138,7 +139,7 @@ try {
       server_url: `${baseUrl}/mcp`,
       instance_id: instanceId,
       user_id: alice.user.id,
-      membership_id: undefined,
+      membership_id: project.membership_id,
       credential_id: cred.credential.id,
       repo_binding_version: 1,
       project_id: project.id,
@@ -167,6 +168,37 @@ try {
   };
 
   // ==========================================================================
+  if (!onlyCase || onlyCase==='A05') {
+    const repo=setupRepoWorkspace('switchboard-clamp-',[{id:'unit',label:'clamp',command:process.execPath,args:['--test','src/clamp.test.mjs'],timeout_seconds:15,env_allowlist:[]}]);
+    const path=join(repo,ORCHESTRATION_CONFIG_RELATIVE_PATH);
+    const cfg=JSON.parse(readFileSync(path,'utf8'));
+    cfg.providers.antigravity.isolated_stdio_module=MOCK_ACP;
+    cfg.providers.codex.isolated_stdio_module=MOCK_CODEX;
+    cfg.test_commands[0].covers_all_criteria=true;
+    writeFileSync(path,JSON.stringify(cfg));
+    const bridge=new SwitchboardStdioBridge({cwd:repo,token:cred.token,clientId:randomUUID(),log:()=>{}});
+    try {
+      const acceptance=['实现 clamp','新增八项边界测试','不合并、不推送'];
+      const begin=await bridge.handleCallTool('switchboard_begin_work',{request_id:randomUUID(),project_id:project.id,conversation_key:randomUUID(),intent_key:randomUUID(),
+        title:'bridge_clamp',objective:'bridge_clamp 本地候选',acceptance,likely_scope:['src'],acceptance_contract:defineAcceptance(acceptance,'本地候选',undefined,['src'])});
+      assert.ok(!begin.isError,begin.content[0]?.text);
+      const changeId=(begin.structuredContent as {data:{change:{id:string}}}).data.change.id;
+      const start=await bridge.handleCallTool('switchboard_run_start',{request_id:randomUUID(),change_id:changeId,template:'standard'});
+      assert.ok(!start.isError,start.content[0]?.text);
+      const id=(start.structuredContent as {data:{run_id:string}}).data.run_id;
+      let j=loadRunJournal(repo,id)!;
+      for (const until=Date.now()+25000;Date.now()<until && !['completed','failed','waiting_input','cancelled'].includes(j.state);) {
+        await new Promise(r=>setTimeout(r,100));
+        j=loadRunJournal(repo,id)!;
+      }
+      assert.equal(j.state,'completed',j.waiting_reason ?? j.failure_reason ?? j.state);
+      assert.deepEqual(j.steps.map(s=>s.phase),['planning','plan_review','implementing','testing','code_review']);
+      assert.equal(j.evidence?.length,4);
+      assert.equal(j.collections?.length ?? 0,0);
+      assert.equal(j.steps.at(-1)?.candidate_sha,j.candidate_sha);
+      console.log('✓ A01/A05 bridge → detached CLI → isolated clamp tests → atomic completion');
+    } finally { await bridge.shutdown(); }
+  }
   // R01: Real requirement propagation + per-criterion evidence enforcement
   // ==========================================================================
   if (!onlyCase || onlyCase === 'R01') {

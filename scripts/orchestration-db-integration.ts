@@ -431,6 +431,42 @@ try {
     await assert.rejects(connection.client`INSERT INTO workflow_evidence(project_id,run_id,rule_id,evidence_id,record)
       VALUES (${randomUUID()},${next.run_id},'guard',${randomUUID()},'{}')`, { code: '23503' });
   } finally { await replay.dispose(); }
+  const okWork=await mcpCall<{change:{id:string}}>(entryClient,'switchboard_begin_work',{
+    ...intake,request_id:randomUUID(),conversation_key:randomUUID(),intent_key:randomUUID(),title:'受控验证',objective:'验证本地候选',
+  });
+  const complete=reporter.completeRunAtomically.bind(reporter);
+  let rejected=0;
+  reporter.completeRunAtomically=async p=>{
+    const j=p.journal;
+    const [rt]=await connection.client`SELECT instance_id, epoch FROM session_runtimes WHERE session_id = ${j.executor_session_id}`;
+    const criteria=[0,1,2].map(index=>({index,passed:true,evidence:'unit'}));
+    const verification={head_sha:j.candidate_sha,command:'unit',result:'passed',definition_version:j.task_definition_version,goal_definition_version:j.requirement_version,criteria};
+    for (const v of [verification,{...verification,criteria:[criteria[0],criteria[0],criteria[1]]},
+      {...verification,rule_refs:j.evidence!.map(e=>({rule_id:e.rule_id,evidence_id:randomUUID()}))}]) {
+      await assert.rejects(mcpCall(entryClient,'switchboard_report_run',{
+        operation:'complete',request_id:randomUUID(),run_id:j.run_id,change_id:j.change_id,session_id:j.executor_session_id,
+        runtime_id:rt!.instance_id,runtime_epoch:Number(rt!.epoch),lease_id:p.lease.lease_id,lease_epoch:p.lease.lease_epoch,
+        run_epoch:j.run_epoch,control_version:j.control_version,candidate_sha:j.candidate_sha,candidate_branch:j.candidate_branch,
+        requirement_version:j.requirement_version,task_definition_version:j.task_definition_version,expected_change_version:p.lease.change_version,
+        verification:v,completion_summary:'无效证据',state:'completed',
+      }),/VERIFICATION_REQUIRED/);
+      const info=await reporter.inspectRun({runId:j.run_id,changeId:j.change_id});
+      assert.deepEqual([info.run?.state,info.change.status],['finalizing','verifying']);
+      rejected++;
+    }
+    await complete(p);
+    assert.equal(j.state,'finalizing');
+    throw new Error('ECONNRESET: A12 模拟已提交但响应丢失');
+  };
+  const good=new OrchestrationEngine(cfg,undefined,reporter);
+  try {
+    const {journal:j}=await good.run({repoRoot:repo,projectId,changeId:okWork.change.id});
+    assert.equal(j.state,'completed',j.waiting_reason ?? j.failure_reason ?? 'A05');
+    assert.equal(rejected,3);
+    const records=await connection.client`SELECT record FROM workflow_evidence WHERE run_id=${j.run_id}`;
+    assert.equal(records.length,4);
+    assert.ok(records.every(r=>r.record.candidate_sha===j.candidate_sha));
+  } finally { await good.dispose(); }
   await entryClient.close();
   console.log('✓ C1/C3/T06/T07/T08: DB migration 011, single-active-run fencing, seq gap guard, atomic completion, ETag 304, privacy isolation, stats, and memory adoption verified');
 } finally {

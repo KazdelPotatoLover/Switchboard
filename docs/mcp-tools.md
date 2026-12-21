@@ -1,5 +1,9 @@
 # Switchboard MCP 工具速查
 
+受限本地候选：begin_work 的 acceptance_contract v2 保留原索引，功能规则列 command_ids，执行限制分别列 no_push、no_merge 或 write_scope。仅执行器在 code_review / finalizing 以 update 幂等追加 evidence，complete 的 verification.rule_refs 引用所有规则，criteria 各自引用对应子集；缺少任一项返回 VERIFICATION_REQUIRED。不能用普通进度、模型判断或事后快照替代。
+
+允许等待的客户端跟踪同一 run_id；补证不要求用户重发指令。纠正用原会话、原工作和最新 expected_control_version，提供原因与新规则。仅独立需求使用新 intent_key。等待同步不计完成，先 inspect，再决定是否重放同一请求。网页只观察与追溯，不授权执行。
+
 下表对应 HTTP 接口。可用工具和参数以 `tools/list` 为准：在 `accounts` 模式下，`/mcp` 仅接受项目级 Agent Bearer Token，且按当前凭据能力动态过滤 `tools/list`（普通 Agent 凭据不暴露项目管理工具，仅当项目 `owner` 为该凭据开启规划权限时才暴露 `switchboard_manage_milestone` 与 `switchboard_manage_goal`）。本地桥接自行维护会话，隐藏 `switchboard_manage_session`。完整字段约束见[输入定义](../src/domain/contracts.ts)与[权限策略清单](../src/domain/permissions.ts)。
 
 | MCP 工具 | 用途 |

@@ -295,6 +295,7 @@ export function getLocalRunStatus(cwd: string, runId?: string, sinceSeq = 0, con
     change_id: journal.change_id,
     template: journal.template,
     state: journal.state,
+    sync_pending:!!journal.pending_completion || journal.events.some(e=>!e.synced),
     run_epoch: journal.run_epoch,
     control_version: journal.control_version,
     requirement_version: journal.requirement_version,

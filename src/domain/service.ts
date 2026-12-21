@@ -1599,6 +1599,8 @@ export class CollaborationService {
         throw new DomainError('PROJECT_NOT_FOUND', 'Project not found', 404);
       }
       if (effectiveProjectId) await new Management(db, actor, this.clock).project(effectiveProjectId);
+      const [workflow]=await db.select({revision:sql<string>`coalesce(sum(xmin::text::bigint),0)::text`})
+        .from(t.workflowRuns).where(actor.account && effectiveProjectId ? eq(t.workflowRuns.project_id,effectiveProjectId) : eq(t.workflowRuns.repo,actor.repo));
       if (actor.account && effectiveProjectId) {
         const [ev, proj, del, cl, rt] = await Promise.all([
           db.select({
@@ -1625,6 +1627,7 @@ export class CollaborationService {
         ]);
         const raw = JSON.stringify({
           p: effectiveProjectId,
+          workflow,
           u: actor.account.user_id,
           m: actor.account.membership_id,
           r: actor.account.project_role,
@@ -1661,6 +1664,7 @@ export class CollaborationService {
       ]);
       const raw = JSON.stringify({
         p: projectId ?? null,
+        workflow,
         r: actor.member,
         ev: ev[0],
         proj: proj[0],
