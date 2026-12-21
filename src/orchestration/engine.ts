@@ -3101,7 +3101,7 @@ export class OrchestrationEngine {
             lastTestReport ? `Verified Local Test Report:\n${JSON.stringify(lastTestReport)}` : '',
             `Changed Files:\n${JSON.stringify(diffInfo.changed_files)}`,
             `Git Diff:\n${diffInfo.diff_text}`,
-            'Return ONLY JSON matching: { verdict: "pass"|"changes_requested"|"needs_input", reviewed_sha, summary, issues: [{ id, severity, file, line?, summary, rationale, reproduction?, affected_criteria, verification_method, evidence }], resolved_previous_issue_ids, questions_for_user }.',
+            'Return ONLY JSON matching: { verdict: "pass"|"changes_requested"|"missing_evidence"|"policy_violation"|"needs_input", reviewed_sha, summary, issues: [{ id, severity, file, line?, summary, rationale, reproduction?, affected_criteria, verification_method, evidence }], resolved_previous_issue_ids, questions_for_user }.',
           ].filter(Boolean).join('\n\n');
 
           const auditRes = await this.runModelStep({
@@ -3145,6 +3145,12 @@ export class OrchestrationEngine {
           }
           if (lastAudit.verdict === 'needs_input') {
             return await pauseForUser(`Code audit needs user decision: ${lastAudit.questions_for_user.join('; ') || lastAudit.summary}`);
+          }
+          if (lastAudit.verdict === 'missing_evidence') {
+            return await pauseForUser(`Code audit lacks recoverable evidence: ${lastAudit.summary}`, 'waiting_input');
+          }
+          if (lastAudit.verdict === 'policy_violation') {
+            return await pauseForUser(`Code audit confirmed a policy violation: ${lastAudit.summary}`, 'failed');
           }
           if (lastAudit.verdict === 'changes_requested') {
             if (templateName === 'audit_only') {

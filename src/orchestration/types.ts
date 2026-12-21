@@ -415,7 +415,7 @@ export const auditIssueSchema = z.object({
 export type AuditIssue = z.infer<typeof auditIssueSchema>;
 
 export const auditArtifactSchema = z.object({
-  verdict: z.enum(['pass', 'changes_requested', 'needs_input']),
+  verdict: z.enum(['pass', 'changes_requested', 'missing_evidence', 'policy_violation', 'needs_input']),
   reviewed_sha: z.string().min(7).max(64),
   summary: z.string().min(1).max(2000),
   issues: z.array(auditIssueSchema).default([]),
@@ -452,7 +452,7 @@ export const deliveryReportArtifactSchema = z.object({
   candidate_sha: z.string().nullable(),
   changed_files: z.array(z.string()),
   tests_passed: z.boolean(),
-  audit_verdict: z.enum(['pass', 'changes_requested', 'needs_input', 'not_run']),
+  audit_verdict: z.enum(['pass', 'changes_requested', 'missing_evidence', 'policy_violation', 'needs_input', 'not_run']),
   repair_rounds: z.number().int().min(0),
   remaining_risks: z.array(z.string()),
   feedback_outcomes: z.array(z.object({
