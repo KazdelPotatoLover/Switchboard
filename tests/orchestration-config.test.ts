@@ -1,10 +1,20 @@
 import { describe, expect, it } from 'vitest';
 import {
   assertProviderAllowedForProject,
+  buildInitialScopePolicy,
+  computeEffectiveScopePolicy,
   createDefaultOrchestrationConfig,
+  intersectWriteScopes,
+  loadLatestWorkspaceScopePolicy,
   orchestrationConfigSchema,
+  resolvePersistedScopePolicy,
   sanitizeConfigForWeb,
 } from '../src/orchestration/config.js';
+import { reconstructResumeState } from '../src/orchestration/state-reconstruct.js';
+import type { OrchestrationRunJournal } from '../src/orchestration/journal.js';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {
   auditArtifactSchema,
   extractAndParseStructuredJson,
@@ -140,5 +150,222 @@ describe('orchestration config & structured contracts (A3)', () => {
     expect(report.mode).toBe('offline');
     expect(report.providers.every(p => p.online_probed === false)).toBe(true);
     expect(report.checks.some(c => c.id === 'git')).toBe(true);
+  });
+
+  it('distinguishes explicit empty write scope from unspecified scope and never widens permissions on repeated resumes (R20)', () => {
+    // undefined/null means unspecified -> workspace allowed minus denied
+    expect(intersectWriteScopes(undefined, ['src', 'docs'], ['.env'])).toEqual(['src', 'docs']);
+    expect(intersectWriteScopes(null, ['src', 'docs'], ['docs'])).toEqual(['src']);
+    // Explicit empty array MUST remain empty (never expand!)
+    expect(intersectWriteScopes([], ['docs'], [])).toEqual([]);
+    expect(intersectWriteScopes(['src'], ['docs'], [])).toEqual([]);
+
+    // Original ceiling ['src'] -> narrowed to ['docs'] -> empty -> re-expanded to ['src', 'docs'] restores ONLY ['src']!
+    const initial = buildInitialScopePolicy(undefined, ['src'], ['.env']);
+    expect(initial.original_paths).toEqual(['src']);
+    expect(initial.authorized_paths).toEqual(['src']);
+    expect(initial.effective_empty).toBe(false);
+
+    const afterNarrow = computeEffectiveScopePolicy(initial, ['docs'], ['.env']);
+    expect(afterNarrow.effective_paths).toEqual([]);
+    expect(afterNarrow.effective_empty).toBe(true);
+    expect(afterNarrow.authorized_paths).toEqual(['src']);
+
+    // Second & third consecutive evaluations with ['docs'] MUST stay empty!
+    const afterSecondResume = computeEffectiveScopePolicy(afterNarrow, ['docs'], ['.env']);
+    expect(afterSecondResume.effective_paths).toEqual([]);
+    expect(afterSecondResume.effective_empty).toBe(true);
+
+    // Expanding local config to ['src', 'docs'] restores ['src'] ONLY, NEVER grants 'docs'!
+    const afterReexpand = computeEffectiveScopePolicy(afterSecondResume, ['src', 'docs'], ['.env']);
+    expect(afterReexpand.effective_paths).toEqual(['src']);
+    expect(afterReexpand.effective_empty).toBe(false);
+
+    // Legacy journal without scope_policy and empty allowed_write_paths MUST fail closed!
+    const legacyAmbiguous = resolvePersistedScopePolicy(undefined, []);
+    expect(legacyAmbiguous.legacyAmbiguous).toBe(true);
+    expect(legacyAmbiguous.policy.effective_empty).toBe(true);
+
+    const legacyKnown = resolvePersistedScopePolicy(undefined, ['src']);
+    expect(legacyKnown.legacyAmbiguous).toBe(false);
+    expect(legacyKnown.policy.authorized_paths).toEqual(['src']);
+  });
+
+  it('fails closed when dynamically reloading missing or corrupt workspace config (R21)', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sb-policy-'));
+    try {
+      const missing = loadLatestWorkspaceScopePolicy(dir);
+      expect(missing.ok).toBe(false);
+
+      const customPath = join(dir, 'custom-orch.json');
+      writeFileSync(customPath, '{ invalid json', 'utf8');
+      const corrupt = loadLatestWorkspaceScopePolicy(dir, customPath);
+      expect(corrupt.ok).toBe(false);
+
+      const cfg = createDefaultOrchestrationConfig();
+      cfg.workspace.allowed_write_paths = ['docs'];
+      cfg.workspace.deny_write_paths = ['.env', 'docs/secret'];
+      writeFileSync(customPath, JSON.stringify(cfg), 'utf8');
+      const valid = loadLatestWorkspaceScopePolicy(dir, customPath);
+      expect(valid.ok).toBe(true);
+      if (valid.ok) {
+        expect(valid.policy.allowed_write_paths).toEqual(['docs']);
+        expect(valid.policy.deny_write_paths).toEqual(['.env', 'docs/secret']);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('separates unapproved test failures from approved interrupted repairs and preserves failure context (R23)', () => {
+    const sha = 'a'.repeat(40);
+    const baseJournal: OrchestrationRunJournal = {
+      version: 1,
+      run_id: '11111111-1111-4111-8111-111111111111',
+      server_registered: true,
+      project_id: '22222222-2222-4222-8222-222222222222',
+      goal_id: '33333333-3333-4333-8333-333333333333',
+      change_id: '44444444-4444-4444-8444-444444444444',
+      repo: 'org/repo',
+      member: 'alice',
+      template: 'standard',
+      state: 'waiting_input',
+      run_epoch: 1,
+      control_version: 1,
+      requirement_version: 1,
+      task_definition_version: 1,
+      base_sha: sha,
+      candidate_branch: 'codex/run-test',
+      candidate_sha: sha,
+      worktree_path: null,
+      worktree_fingerprint: 'fp-1',
+      executor_session_id: null,
+      lease_id: null,
+      lease_epoch: null,
+      owner_pid: 0,
+      waiting_reason: 'Repair budget (0) exhausted',
+      failure_reason: null,
+      budget: { max_repairs: 0 },
+      budget_usage: { model_tasks: 2, plan_revisions: 0, repairs: 0, elapsed_ms: 100 },
+      role_overrides: {},
+      allowed_write_paths: ['src'],
+      prohibited_changes: [],
+      active_repair_round: null,
+      server_cancel_confirmed: false,
+      provider_sessions: {},
+      last_event_seq: 0,
+      steps: [
+        {
+          id: '55555555-5555-4555-8555-555555555555',
+          run_epoch: 1,
+          phase: 'implementing',
+          attempt: 1,
+          subtask_id: '',
+          role: 'implementer_backend',
+          provider_id: 'antigravity',
+          runtime_kind: 'antigravity_acp',
+          requested_model: 'Hydrogen',
+          actual_model: 'Hydrogen',
+          model_verified: true,
+          input_version: 1,
+          task_definition_version: 1,
+          status: 'completed',
+          artifact_summary: { summary: 'impl', changed_files_claimed: ['src/app.ts'], unresolved_items: [], used_feedback: [], recommended_test_ids: [], addressed_issue_ids: [] },
+          candidate_sha: sha,
+          duration_ms: 10,
+          usage: null,
+          failure_code: null,
+          failure_message: null,
+          started_at: '2026-01-01T00:00:01.000Z',
+          completed_at: '2026-01-01T00:00:02.000Z',
+        },
+        {
+          id: '66666666-6666-4666-8666-666666666666',
+          run_epoch: 1,
+          phase: 'testing',
+          attempt: 1,
+          subtask_id: '',
+          role: 'local_test_runner',
+          provider_id: 'local',
+          runtime_kind: 'deterministic_process',
+          requested_model: 'local-test-runner',
+          actual_model: 'local-test-runner',
+          model_verified: true,
+          input_version: 1,
+          task_definition_version: 1,
+          status: 'failed',
+          artifact_summary: {
+            candidate_sha: sha,
+            worktree_dirty: false,
+            worktree_fingerprint: 'fp-1111111',
+            overall_passed: false,
+            commands: [{ command_id: 'unit', command_display: 'node check', exit_code: 1, timed_out: false, passed: false, duration_ms: 5, output_excerpt: 'FAIL', truncated: false, failure_category: 'nonzero_exit' }],
+            criteria_evidence: [{ criterion_index: 0, passed: false, command_id: 'unit', evidence: 'exit=1' }],
+            missing_criteria_indices: [],
+            executed_at: '2026-01-01T00:00:04.000Z',
+          },
+          candidate_sha: sha,
+          duration_ms: 10,
+          usage: null,
+          failure_code: 'nonzero_exit',
+          failure_message: 'unit failed',
+          started_at: '2026-01-01T00:00:03.000Z',
+          completed_at: '2026-01-01T00:00:04.000Z',
+        },
+      ],
+      events: [],
+      pending_controls: [],
+      pending_memory_writes: [],
+      parallel_subtasks: [],
+      pending_resume: null,
+      pending_server_cancel: null,
+      pending_completion: null,
+      delivery_report: null,
+      started_at: '2026-01-01T00:00:00.000Z',
+      updated_at: '2026-01-01T00:00:04.000Z',
+      completed_at: null,
+    };
+    const req = {
+      project_id: baseJournal.project_id,
+      goal_id: baseJournal.goal_id,
+      change_id: baseJournal.change_id,
+      title: 't',
+      objective: 'o',
+      acceptance: [{ index: 0, text: 'a' }],
+      prohibited_changes: [],
+      allowed_write_paths: ['src'],
+      requirement_version: 1,
+      task_definition_version: 1,
+      related_work_ids: [],
+      relevant_feedback: [],
+    };
+
+    // Unapproved test failure on unchanged worktree -> approvedInterruptedRepair=false, unapprovedFailure present, failure context preserved!
+    const recSame = reconstructResumeState({ journal: baseJournal, requirement: req, worktreeHead: sha, worktreeFingerprint: 'fp-1111111' });
+    expect(recSame.approvedInterruptedRepair).toBe(false);
+    expect(recSame.unapprovedFailure?.trigger).toBe('test_failure');
+    expect(recSame.lastFailedTestReport?.overall_passed).toBe(false);
+
+    // Manual user fix changes worktree fingerprint -> unapprovedFailure cleared & implementation considered present -> ready to re-test!
+    const recManualFix = reconstructResumeState({ journal: baseJournal, requirement: req, worktreeHead: sha, worktreeFingerprint: 'fp-2-manual-fix' });
+    expect(recManualFix.approvedInterruptedRepair).toBe(false);
+    expect(recManualFix.unapprovedFailure).toBeNull();
+    expect(recManualFix.hasImplementedCurrentVersion).toBe(true);
+
+    // Approved interrupted repair round -> approvedInterruptedRepair=true, unapprovedFailure=null, failure context still preserved!
+    const approvedJournal: OrchestrationRunJournal = {
+      ...baseJournal,
+      budget_usage: { ...baseJournal.budget_usage, repairs: 1 },
+      active_repair_round: {
+        round: 1,
+        trigger: 'test_failure',
+        trigger_step_id: '66666666-6666-4666-8666-666666666666',
+        approved_at: '2026-01-01T00:00:05.000Z',
+      },
+    };
+    const recApproved = reconstructResumeState({ journal: approvedJournal, requirement: req, worktreeHead: sha, worktreeFingerprint: 'fp-1111111' });
+    expect(recApproved.approvedInterruptedRepair).toBe(true);
+    expect(recApproved.unapprovedFailure).toBeNull();
+    expect(recApproved.lastFailedTestReport?.overall_passed).toBe(false);
   });
 });

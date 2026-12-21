@@ -32,6 +32,7 @@
     "test:orchestration-repair": "node --env-file=.env --import tsx scripts/orchestration-repair-e2e.ts",
     "test:orchestration-stability-r2": "node --env-file=.env --import tsx scripts/orchestration-stability-r2-e2e.ts",
     "test:orchestration-stability-r3": "node --env-file=.env --import tsx scripts/orchestration-stability-r3-e2e.ts",
+    "test:orchestration-stability-r4": "node --env-file=.env --import tsx scripts/orchestration-stability-r4-e2e.ts",
     "test:orchestration-ui": "node --env-file=.env --import tsx scripts/orchestration-browser.ts",
     "test:knowledge": "node --env-file=.env --import tsx scripts/knowledge-coordination-integration.ts",
     "test:management": "node --env-file=.env --import tsx scripts/management-integration.ts",
@@ -52,7 +53,7 @@
     "test:runtime-faults": "node --env-file=.env --import tsx scripts/runtime-faults.ts",
     "test:runtime-real": "node --env-file=.env --import tsx scripts/runtime-control-real.ts",
     "metrics:report": "node --env-file=.env --import tsx scripts/collaboration-metrics.ts",
-    "verify": "npm run typecheck && npm run lint && npm test && npm run build && npm run test:integration && npm run test:isolation && npm run test:accounts && npm run test:isolation-full && npm run test:import-drill && npm run test:security-load && npm run test:orchestration-db && npm run test:orchestration-repair && npm run test:orchestration-stability-r2 && npm run test:orchestration-stability-r3 && npm run test:management && npm run test:knowledge && npm run test:conversation && npm run test:onboarding && npm run test:bridge-faults && npm run test:dedup && npm run test:knowledge-ranking && npm run test:truncation && npm run test:perf && npm run test:reliability && npm run test:runtime-faults && npm run test:ui && npm run test:accounts-ui && npm run test:orchestration-ui && npm run test:management-ui && npm run test:canvas-scale"
+    "verify": "npm run typecheck && npm run lint && npm test && npm run build && npm run test:integration && npm run test:isolation && npm run test:accounts && npm run test:isolation-full && npm run test:import-drill && npm run test:security-load && npm run test:orchestration-db && npm run test:orchestration-repair && npm run test:orchestration-stability-r2 && npm run test:orchestration-stability-r3 && npm run test:orchestration-stability-r4 && npm run test:management && npm run test:knowledge && npm run test:conversation && npm run test:onboarding && npm run test:bridge-faults && npm run test:dedup && npm run test:knowledge-ranking && npm run test:truncation && npm run test:perf && npm run test:reliability && npm run test:runtime-faults && npm run test:ui && npm run test:accounts-ui && npm run test:orchestration-ui && npm run test:management-ui && npm run test:canvas-scale"
   },
   "dependencies": {
     "@hono/node-server": "2.1.3",

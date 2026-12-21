@@ -59,18 +59,24 @@ async function waitForFile(path: string, timeoutMs = 20000): Promise<void> {
   throw new Error(`Timed out waiting for barrier file ${path}`);
 }
 
+const activeChildren = new Set<ReturnType<typeof spawn>>();
+
 function spawnCli(args: string[], env: Record<string, string>) {
   const child = spawn(process.execPath, ['--import', 'tsx', CLI_ENTRY, ...args], {
     cwd: resolve('.'),
     env: { ...process.env, ...env },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
+  activeChildren.add(child);
   let stdout = '';
   let stderr = '';
   child.stdout.on('data', d => { stdout += String(d); });
   child.stderr.on('data', d => { stderr += String(d); });
   const done = new Promise<{ code: number | null; stdout: string; stderr: string }>((res) => {
-    child.on('exit', code => res({ code, stdout, stderr }));
+    child.on('exit', code => {
+      activeChildren.delete(child);
+      res({ code, stdout, stderr });
+    });
   });
   return { child, done };
 }
@@ -971,6 +977,10 @@ try {
   await mcpClient.close();
   console.log('\nALL ROUND 3 STABILITY E2E SCENARIOS PASSED (Migration 014 + Section 7 + Scenarios A–I + R10–R18)');
 } finally {
+  for (const ch of activeChildren) {
+    try { ch.kill('SIGKILL'); } catch { /* ignore */ }
+  }
+  activeChildren.clear();
   if (server) await new Promise<void>(r => server!.close(() => r()));
   for (const d of tempDirs) rmSync(d, { recursive: true, force: true });
   await connection.client.unsafe(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`).catch(() => {});
