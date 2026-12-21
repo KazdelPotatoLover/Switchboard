@@ -126,6 +126,26 @@ function makeTestConfig() {
 }
 
 describe('真实协议故障回归（仅模拟子进程）', () => {
+  it('A10：受限任务显式撤销所有写入授权时不能恢复为旧范围',async()=>{
+    const repo=makeTempRepo(),cfg=makeTestConfig(),requirement=makeRequirement();
+    requirement.acceptance_contract=defineAcceptance(['功能'],'本地候选',undefined,['src'])!;
+    cfg.providers.antigravity!.isolated_stdio_module=MOCK_ACP;
+    cfg.providers.codex!.isolated_stdio_module=MOCK_CODEX;
+    const engine=new OrchestrationEngine(cfg);
+    try {
+      const {journal}=await engine.run({repoRoot:repo,requirement,afterStepHook(phase,j){
+        if (phase==='planning' && j.control_version===1) enqueueRunControlCommand(repo,j.run_id,{
+          id:randomUUID(),action:'correct',expected_control_version:1,reason:'撤销本次写入授权',
+          correction:{allowed_write_paths:[],replan:true},created_at:new Date().toISOString(),applied:false,
+        });
+      }});
+      expect(journal.scope_policy?.authorized_paths).toEqual([]);
+      expect(journal.state).toBe('waiting_input');
+      const {journal:next}=await engine.resume({repoRoot:repo,runId:journal.run_id,requirement});
+      expect(next.steps.some(s=>s.phase==='implementing')).toBe(false);
+      expect(next.allowed_write_paths).toEqual([]);
+    } finally { await engine.dispose(); rmSync(repo,{recursive:true,force:true}); }
+  });
   it('A04：被拒工具产生独立的脱敏事实，不产生已发生的违规',async()=>{
     const repo=makeTempRepo(),cfg=makeTestConfig(),requirement=makeRequirement();
     requirement.objective='deny_probe';

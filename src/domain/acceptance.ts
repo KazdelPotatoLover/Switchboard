@@ -15,23 +15,28 @@ export const contractSchema = z.object({
 }).strict().refine(d => new Set(d.rules.map(r=>r.id)).size === d.rules.length, '规则编号重复');
 export type AcceptanceContract = z.infer<typeof contractSchema>;
 export type AcceptanceRule = AcceptanceContract['rules'][number];
-const merge = /(?:不得|禁止|不要|不允许|不|no |do not |never )\s*(?:git )?(?:合并|merge)/ig;
-const push = /(?:不得|禁止|不要|不允许|不|no |do not |never )\s*(?:git )?(?:推送|push)/ig;
+const merge = /no_merge|(?:不得|禁止|不要|不允许|不准|不|no |do not |never )\s*(?:git )?(?:合并|merge)/ig;
+const push = /no_push|(?:不得|禁止|不要|不允许|不准|不|no |do not |never )\s*(?:git )?(?:推送|push)/ig;
 const local = /本地候选|local candidate/i;
+function normalizeLimits(text:string) {
+  return text.replace(/(不得|禁止|不要|不允许|不准|不)(合并|推送)(?:或|和|及|、)(合并|推送)/g,'$1$2、$1$3');
+}
 export function requiresPolicy(texts:string[]) {
   const all=texts.join(' ');
-  return local.test(all) || !!all.match(merge) || !!all.match(push) || /(?:no_merge|no_push|禁止执行|禁止写入|禁止联网|禁止发布|不得联网|不得发布|只改|仅修改)/i.test(all);
+  return local.test(all) || !!all.match(merge) || !!all.match(push) ||
+    /禁止|不得|不允许|不准|不要|只改|仅修改|(?:must not|do not|never) (?:upload|publish|deploy|execute|run|write|access)\b/i.test(all);
 }
 
 /** Text checks are a restrictive floor, not a general natural-language parser. */
 export function defineAcceptance(texts: string[], objective: string, supplied?: AcceptanceContract, paths: string[] = []) {
-  const all = [objective,...texts].join(' ');
+  const all = normalizeLimits([objective,...texts].join(' '));
   if (!supplied && !requiresPolicy([all])) return null;
   const required: AcceptanceRule[] = [];
-  for (const [criterion_index,text] of texts.entries()) {
-    if (text.match(merge)) required.push({ id: 'merge-'+criterion_index, criterion_index, kind:'execution_policy', check:'no_merge' });
-    if (text.match(push)) required.push({ id: 'push-'+criterion_index, criterion_index, kind:'execution_policy', check:'no_push' });
-    const rest = text.replace(merge,'').replace(push,'').replace(/只交付本地候选|[，、。；,;\s]/g,'');
+  for (const [criterion_index,raw] of texts.entries()) {
+    const text=normalizeLimits(raw);
+    if (local.test(text) || text.match(merge)) required.push({ id: 'merge-'+criterion_index, criterion_index, kind:'execution_policy', check:'no_merge' });
+    if (local.test(text) || text.match(push)) required.push({ id: 'push-'+criterion_index, criterion_index, kind:'execution_policy', check:'no_push' });
+    const rest = text.replace(merge,'').replace(push,'').replace(/(?:(?:只|仅)?交付)?本地候选|local candidate(?: only)?|[，、。；,;\s]/ig,'');
     if (rest || !required.some(r=>r.criterion_index===criterion_index)) required.push({ id:'functional-'+criterion_index, criterion_index, kind:'functional', command_ids:[] });
   }
   if (/禁止|不得|不允许|不准|不要|只改|仅修改|must not|do not |never |(?:必须|允许)(?:合并|推送)/i.test(all.replace(merge,'').replace(push,''))) throw new Error('无法分类或存在冲突的强制限制');

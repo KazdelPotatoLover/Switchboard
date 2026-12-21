@@ -14,6 +14,14 @@ const record = (rule_id: string, judgment: 'verified' | 'unknown' = 'verified') 
 });
 
 describe('orchestration evidence contract', () => {
+  it('A02：单列本地交付与未识别的强制限制不得降级为功能测试',()=>{
+    for (const label of ['只交付本地候选','local candidate','no_push','no_merge','禁止合并和推送']) {
+      const ruleSet=defineAcceptance(['功能',label],'')!.rules;
+      expect(ruleSet.filter(r=>r.kind==='functional').map(r=>r.criterion_index),label).toEqual([0]);
+      expect(ruleSet.some(r=>r.kind==='execution_policy' && r.criterion_index===1)).toBe(true);
+    }
+    expect(()=>defineAcceptance(['禁止上传数据'],'')).toThrow();
+  });
   it('T24：控制取消结束等待，重复控制不重复计入人工介入',()=>{
     const events=['run.waiting_input','control.cancel','control.cancel'].map((event_type,i)=>({run_id:'a',event_type,category:null,created_at:new Date(i*1000).toISOString()}));
     const {total}=summarizeAuditEffects([{id:'a',template:'standard',state:'cancelled'}],[],events,5000);

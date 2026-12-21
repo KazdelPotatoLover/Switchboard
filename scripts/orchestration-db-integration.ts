@@ -436,6 +436,27 @@ try {
     await assert.rejects(connection.client`INSERT INTO workflow_evidence(project_id,run_id,rule_id,evidence_id,record)
       VALUES (${randomUUID()},${next.run_id},'guard',${randomUUID()},'{}')`, { code: '23503' });
   } finally { await replay.dispose(); }
+  const decision={...intake,request_id:randomUUID(),conversation_key:randomUUID(),intent_key:randomUUID(),title:'反向区间',objective:'decision_probe'};
+  const original=await mcpCall<{change:{id:string};goal:{id:string}}>(entryClient,'switchboard_begin_work',decision);
+  const deciding=new OrchestrationEngine(cfg,undefined,reporter);
+  try {
+    const {journal}=await deciding.run({repoRoot:repo,projectId,changeId:original.change.id});
+    assert.equal(journal.state,'waiting_input');
+    assert.match(journal.waiting_reason ?? '',/反向区间应报错还是交换上下界/);
+    enqueueRunControlCommand(repo,journal.run_id,{action:'correct',id:randomUUID(),expected_control_version:journal.control_version,
+      reason:'用户选择反向区间报错',applied:false,created_at:new Date().toISOString(),
+      correction:{conversation_key:decision.conversation_key,objective:'反向区间报错',replan:true}});
+    const {journal:after}=await deciding.resume({repoRoot:repo,runId:journal.run_id});
+    assert.equal(after.state,'completed',after.waiting_reason ?? after.failure_reason ?? 'A14');
+    assert.equal(after.run_id,journal.run_id);
+    assert.equal(after.goal_id,original.goal.id);
+    assert.equal(after.change_id,original.change.id);
+    assert.equal(after.requirement_version,journal.requirement_version+1);
+    assert.equal(after.task_definition_version,journal.task_definition_version+1);
+    assert.equal(after.steps.filter(s=>s.phase==='code_review').length,2);
+    const [history]=await connection.client`SELECT policy_history FROM workflow_runs WHERE id=${after.run_id}`;
+    assert.equal(history?.policy_history.length,2);
+  } finally { await deciding.dispose(); }
   for (const fault of ['before_audit','before_import']) {
     const work=await mcpCall<{change:{id:string}}>(entryClient,'switchboard_begin_work',{
       ...intake,request_id:randomUUID(),conversation_key:randomUUID(),intent_key:randomUUID(),title:'断连测试',objective:'验证本地候选',

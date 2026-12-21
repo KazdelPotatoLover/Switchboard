@@ -723,7 +723,7 @@ export class OrchestrationEngine {
           return 'waiting_input';
         }
         const prevScopePolicy = journal.scope_policy ? { ...journal.scope_policy } : undefined;
-        if (cmd.correction.allowed_write_paths?.length) {
+        if (cmd.correction.allowed_write_paths && (cmd.correction.allowed_write_paths.length || journal.acceptance_contract)) {
           // F1/F4/R20/R21: Strictly intersect user-revised authorization with LATEST local workspace policy;
           // corrections can NEVER widen local workspace authorization and fail closed if config is unreadable!
           const latestWs = getLatestWorkspacePolicy
@@ -742,7 +742,7 @@ export class OrchestrationEngine {
             latestWs.allowed_write_paths,
             latestWs.deny_write_paths,
           );
-          if (intersected.length === 0) {
+          if (intersected.length === 0 && !journal.acceptance_contract) {
             markControlCommandOutcome(repoRoot, journal.run_id, cmd.id, 'rejected', 'Correction allowed_write_paths has empty intersection with local workspace allowlist');
             journal.state = 'waiting_input';
             journal.waiting_reason = 'Correction blocked: requested allowed_write_paths has empty intersection with local workspace allowlist.';
@@ -757,7 +757,7 @@ export class OrchestrationEngine {
             authorized_paths: [...intersected],
             source: 'user_correction',
             effective_paths: [...intersected],
-            effective_empty: false,
+            effective_empty: intersected.length===0,
             policy_version: basePolicy.policy_version + 1,
           };
           requirement.allowed_write_paths = [...intersected];

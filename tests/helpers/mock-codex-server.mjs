@@ -78,6 +78,9 @@ function pickResponseText(promptText) {
   }
   const shaMatch = promptText.match(/CANDIDATE_SHA:\s*([0-9a-f]{7,40})/i);
   const sha = shaMatch ? shaMatch[1] : '0000000000000000000000000000000000000000';
+  if (promptText.includes('decision_probe')) return JSON.stringify({
+    verdict:'needs_input',reviewed_sha:sha,summary:'反向区间影响结果',questions_for_user:['反向区间应报错还是交换上下界？'],
+  });
   if (promptText.includes('manifest_probe') && (!promptText.includes('FILE_MANIFEST:') || promptText.includes('repeat_probe'))) return JSON.stringify({
     verdict:'missing_evidence', reviewed_sha:sha, summary:'缺清单', evidence_requests:[{rule_id:'functional-0',type:'file_manifest',reason:promptText.includes('FILE_MANIFEST:')?'再次核对':'核对文件'}],
   });
