@@ -138,7 +138,28 @@ describe('真实协议故障回归（仅模拟子进程）', () => {
       expect(mock.calls).toBe(0);
     } finally { await engine.dispose(); rmSync(repo,{recursive:true,force:true}); }
   });
-  it('T01：旧版三项共用 unit，恢复会为同一缺口重复支付审计预算', async () => {
+  it.each(['manifest_probe','manifest_probe repeat_probe','violation_probe','budget_manifest_probe'])('A06/A07/A08/A09：%s',async objective=>{
+    const repo=makeTempRepo(), cfg=makeTestConfig(), requirement=makeRequirement();
+    requirement.objective=objective;
+    requirement.acceptance_contract=defineAcceptance(['功能'],'本地候选',undefined,['src'])!;
+    cfg.providers.antigravity!.isolated_stdio_module=MOCK_ACP;
+    cfg.providers.codex!.isolated_stdio_module=MOCK_CODEX;
+    if (objective.startsWith('budget')) cfg.evidence_limits={max_rounds:0,max_seconds:10};
+    const engine=new OrchestrationEngine(cfg);
+    try {
+      const {journal:j}=await engine.run({repoRoot:repo,requirement});
+      const collect=objective.startsWith('manifest');
+      expect(j.steps.map(s=>s.phase),j.waiting_reason ?? '').toEqual(['planning','plan_review','implementing','testing','code_review',...(collect?['code_review']:[])]);
+      expect(j.collections?.length ?? 0).toBe(collect?1:0);
+      if (objective==='manifest_probe') expect(j.state,j.waiting_reason ?? '').toBe('completed');
+      else {
+        expect(j.state).toBe('waiting_input');
+        const {journal:next}=await engine.resume({repoRoot:repo,runId:j.run_id,requirement});
+        expect(next.budget_usage.model_tasks).toBe(j.budget_usage.model_tasks);
+      }
+    } finally { await engine.dispose(); rmSync(repo,{recursive:true,force:true}); }
+  });
+  it('T01：旧版三项共用 unit，恢复不能为同一缺口重复支付审计预算', async () => {
     const repo = makeTempRepo();
     const cfg = makeTestConfig();
     cfg.test_commands[0]!.covers_all_criteria = true;
@@ -156,8 +177,8 @@ describe('真实协议故障回归（仅模拟子进程）', () => {
       expect(first.steps.find(s => s.phase === 'testing')?.artifact_summary.criteria_evidence).toMatchObject(
         [0,1,2].map(criterion_index => ({ criterion_index, command_id: 'unit', passed: true })));
       const { journal } = await engine.resume({ repoRoot: repo, runId: first.run_id, requirement });
-      expect(journal.steps.map(s => s.phase)).toEqual(['planning','plan_review','implementing','testing','code_review','code_review']);
-      expect([first.budget_usage.model_tasks,journal.budget_usage.model_tasks,journal.state]).toEqual([4,5,'waiting_input']);
+      expect(journal.steps.map(s => s.phase)).toEqual(['planning','plan_review','implementing','testing','code_review']);
+      expect([first.budget_usage.model_tasks,journal.budget_usage.model_tasks,journal.state]).toEqual([4,4,'waiting_input']);
     } finally { await engine.dispose(); rmSync(repo, { recursive: true, force: true }); }
   });
   it.each(['停机未确认', '只读残留'])('%s：换执行器也不能绕过原运行保护', async mode => {

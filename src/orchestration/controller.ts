@@ -306,6 +306,8 @@ export function getLocalRunStatus(cwd: string, runId?: string, sinceSeq = 0, con
     stop_unconfirmed: hasUnconfirmedStop(journal),
     read_only_check_pending: !!journal.read_only_fingerprint,
     budget_usage: journal.budget_usage,
+    evidence_collection:{rounds:journal.collections?.length ?? 0, remaining:Math.max(0,(config.evidence_limits?.max_rounds ?? 2)-(journal.collections?.length ?? 0)),
+      result:journal.collections?.at(-1)?.result ?? null, material:journal.collections?.at(-1)?.material ?? null},
     role_overrides: journal.role_overrides,
     controls: controls.map(c => ({
       id: c.id,

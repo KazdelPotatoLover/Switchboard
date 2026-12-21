@@ -26,6 +26,7 @@ export const runStepRecordSchema = z.object({
   task_definition_version: z.number().int().positive().default(1),
   status: z.enum(['running', 'completed', 'failed', 'interrupted', 'waiting_input', 'skipped']),
   artifact_summary: z.record(z.string(), z.unknown()).default({}),
+  audit_binding:z.object({fingerprint:z.string().length(32),evidence_ids:z.array(z.uuid()).max(256)}).strict().optional(),
   candidate_sha: z.string().nullable().default(null),
   duration_ms: z.number().int().min(0).nullable().default(null),
   usage: z.record(z.string(), z.unknown()).nullable().default(null),

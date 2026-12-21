@@ -34,7 +34,7 @@ export function policyGap(j: Journal, repo: string, report: TestReportArtifact |
     if (rule.kind==='functional' && !report.rule_results?.some(r=>r.rule_id===rule.id && r.status==='passed')) return '缺少功能验证：'+rule.id;
     const previous=j.evidence?.filter(r=>r.rule_id===rule.id && r.candidate_sha===report.candidate_sha && r.worktree_fingerprint===report.worktree_fingerprint && r.requirement_version===j.requirement_version && r.task_definition_version===j.task_definition_version && r.policy_version===j.scope_policy?.policy_version && r.summary!=='file_manifest');
     if (previous?.some(e=>e.judgment==='violated' || e.judgment==='unknown')) return gap;
-    if (previous?.length) continue;
+    if (previous?.some(e=>e.step_id===test.id)) continue;
     if (delivery) return gap;
     const functional=rule.kind==='functional';
     (j.evidence??=[]).push(boundEvidenceSchema.parse({version:2, evidence_id:randomUUID(),rule_id:rule.id,step_id:test.id,

@@ -390,8 +390,9 @@ export type EvidenceRecord = z.infer<typeof evidenceRecordSchema>;
 export const evidenceRequestSchema = z.object({ rule_id: ruleId, type: z.enum(['file_manifest','policy_interval']), reason: z.string().trim().min(1).max(300) }).strict();
 export const collectionResultSchema = z.object({ key: z.string().length(64), round: z.number().int().min(1).max(2),
   requests: z.array(evidenceRequestSchema).min(1).max(30), result: z.enum(['pending','added','unavailable','unchanged']),
-  material: z.string().length(64).optional() }).strict();
+  started_at:z.iso.datetime().optional(), material: z.string().length(64).optional() }).strict();
 export const boundEvidenceSchema = evidenceRecordSchema.extend({
+  material:z.string().regex(/^[a-f0-9]{64}$/).optional(),
   version: z.literal(2), rule_id: ruleId, project_id: z.uuid(), change_id: z.uuid(), run_id: z.uuid(), run_epoch: z.number().int().positive(),
   subtask_id: z.string().max(64), requirement_version: z.number().int().positive(), task_definition_version: z.number().int().positive(),
   policy_version: z.number().int().positive(), base_sha: z.string().regex(/^[a-f0-9]{40}$/), candidate_sha: z.string().regex(/^[a-f0-9]{40}$/),
@@ -429,13 +430,16 @@ export const auditIssueSchema = z.object({
 export type AuditIssue = z.infer<typeof auditIssueSchema>;
 
 export const auditArtifactSchema = z.object({
+  evidence_requests:z.array(evidenceRequestSchema).min(1).max(30).optional(),
+  evidence_ids:z.array(z.uuid()).min(1).max(256).optional(),
   verdict: z.enum(['pass', 'changes_requested', 'missing_evidence', 'policy_violation', 'needs_input']),
   reviewed_sha: z.string().min(7).max(64),
   summary: z.string().min(1).max(2000),
   issues: z.array(auditIssueSchema).default([]),
   resolved_previous_issue_ids: z.array(z.string().min(1).max(64)).default([]),
   questions_for_user: z.array(z.string().min(1).max(500)).default([]),
-}).strict();
+}).strict().refine(a=>(a.verdict==='missing_evidence')===!!a.evidence_requests &&
+  (a.verdict!=='policy_violation' || !!a.evidence_ids),'缺少必要证明引用或请求格式错误');
 export type AuditArtifact = z.infer<typeof auditArtifactSchema>;
 
 export const parallelSubtaskSchema = z.object({

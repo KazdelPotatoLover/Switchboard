@@ -12,6 +12,15 @@ import {
   type TestReportArtifact,
 } from './types.js';
 
+export function previousAudit(j:OrchestrationRunJournal, sha:string, fingerprint:string) {
+  const step=j.steps.filter(s=>['testing','code_review','implementing','repairing'].includes(s.phase)).at(-1);
+  if (!step || step.phase!=='code_review' || step.status!=='completed' || step.candidate_sha!==sha ||
+      step.input_version!==j.requirement_version || step.task_definition_version!==j.task_definition_version ||
+      (step.audit_binding && step.audit_binding.fingerprint!==fingerprint)) return;
+  const parsed=auditArtifactSchema.safeParse(step.artifact_summary);
+  if (parsed.success && sha.startsWith(parsed.data.reviewed_sha)) return {audit:parsed.data,seen:step.audit_binding?.evidence_ids ?? []};
+}
+
 export type UnapprovedFailureInfo = {
   trigger: 'test_failure' | 'audit_changes_requested';
   step_id: string;
@@ -254,6 +263,7 @@ export function reconstructResumeState(params: {
         if (
           parsed.success &&
           parsed.data.verdict === 'pass' &&
+          (!journal.acceptance_contract || s.audit_binding?.fingerprint===worktreeFingerprint) &&
           parsed.data.reviewed_sha === worktreeHead &&
           s.candidate_sha === worktreeHead
         ) {

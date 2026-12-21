@@ -78,7 +78,13 @@ function pickResponseText(promptText) {
   }
   const shaMatch = promptText.match(/CANDIDATE_SHA:\s*([0-9a-f]{7,40})/i);
   const sha = shaMatch ? shaMatch[1] : '0000000000000000000000000000000000000000';
-  if (scenario === 'legacy_gap') return JSON.stringify({
+  if (promptText.includes('manifest_probe') && (!promptText.includes('FILE_MANIFEST:') || promptText.includes('repeat_probe'))) return JSON.stringify({
+    verdict:'missing_evidence', reviewed_sha:sha, summary:'缺清单', evidence_requests:[{rule_id:'functional-0',type:'file_manifest',reason:promptText.includes('FILE_MANIFEST:')?'再次核对':'核对文件'}],
+  });
+  if (promptText.includes('violation_probe')) return JSON.stringify({
+    verdict:'policy_violation', reviewed_sha:sha, summary:'疑似推送', evidence_ids:[promptText.match(/"evidence_id":"([a-f0-9-]+)"/)?.[1]],
+  });
+  if (scenario === 'legacy_gap' && (!process.env.SWITCHBOARD_ISOLATED || promptText.includes('新增 clamp 并补充测试'))) return JSON.stringify({
     verdict: 'needs_input', reviewed_sha: sha, summary: '缺少全过程操作记录', questions_for_user: ['提供执行期间记录'],
   });
   if (scenario === 'audit_defect') {

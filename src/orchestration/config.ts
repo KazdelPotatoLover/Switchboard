@@ -95,6 +95,7 @@ export const resilienceSchema = z.object({
 export type Resilience = z.infer<typeof resilienceSchema>;
 
 export const orchestrationConfigSchema = z.object({
+  evidence_limits: z.object({max_rounds:z.number().int().min(0).max(2),max_seconds:z.number().int().min(0).max(30)}).strict().optional(),
   version: z.literal(1),
   resilience: resilienceSchema.prefault({}),
   enabled: z.boolean().default(false),

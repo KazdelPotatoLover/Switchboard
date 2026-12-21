@@ -32,8 +32,9 @@ export function publicStep(step:RunStepRecord) {
     rule_results, reconnecting, activity, evidence_ids }=step.artifact_summary;
   const commands=step.phase==='testing' ? (step.artifact_summary as Partial<TestReportArtifact>).commands?.map(
     ({ command_id, passed, exit_code, timed_out, duration_ms })=>({ command_id, passed, exit_code, timed_out, duration_ms })) : undefined;
-  return { ...step, failure_message:null, artifact_summary:{ verdict,reviewed_sha,candidate_sha,worktree_fingerprint,worktree_dirty,
-    overall_passed,missing_criteria_indices,rule_results,commands,reconnecting,activity,evidence_ids } };
+  const {audit_binding,...rest}=step;
+  return { ...rest, failure_message:null, artifact_summary:{ verdict,reviewed_sha,candidate_sha,worktree_fingerprint:audit_binding?.fingerprint ?? worktree_fingerprint,worktree_dirty,
+    overall_passed,missing_criteria_indices,rule_results,commands,reconnecting,activity,evidence_ids:audit_binding?.evidence_ids ?? evidence_ids } };
 }
 
 function publicDelivery(d:Record<string,unknown>|null) {

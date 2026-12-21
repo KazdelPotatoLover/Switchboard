@@ -423,8 +423,8 @@ try {
     const { journal: next } = await replay.resume({ repoRoot: repo, runId: first.run_id });
     const inspected = await reporter.inspectRun({ runId: next.run_id, changeId: gap.change.id });
     assert.deepEqual([inspected.run?.state, inspected.change.status], ['waiting_input','verifying']);
-    assert.deepEqual([first.budget_usage.model_tasks,next.budget_usage.model_tasks], [4,5]);
-    assert.deepEqual(next.steps.map(s => s.phase), ['planning','plan_review','implementing','testing','code_review','code_review']);
+    assert.deepEqual([first.budget_usage.model_tasks,next.budget_usage.model_tasks], [4,4]);
+    assert.deepEqual(next.steps.map(s => s.phase), ['planning','plan_review','implementing','testing','code_review']);
     const rows = next.steps.find(s => s.phase === 'testing')!.artifact_summary.criteria_evidence as { command_id: string }[];
     assert.deepEqual(rows.map(r => r.command_id), ['unit','unit']);
     assert.equal(next.acceptance_contract?.rules.length,4);
