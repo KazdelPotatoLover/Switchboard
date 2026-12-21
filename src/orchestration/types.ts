@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { contractSchema, ruleId } from '../domain/acceptance.js';
 
 export const PROVIDER_KINDS = ['antigravity_acp', 'codex_app_server', 'company_gpt_api'] as const;
 export type ProviderKind = (typeof PROVIDER_KINDS)[number];
@@ -248,6 +249,7 @@ export const artifactHeaderSchema = z.object({
 });
 
 export const requirementSnapshotSchema = z.object({
+  acceptance_contract: contractSchema.optional(),
   project_id: z.uuid(),
   goal_id: z.uuid(),
   change_id: z.uuid(),
@@ -343,6 +345,7 @@ export const testCommandOutcomeSchema = z.object({
 }).strict();
 
 export const testReportArtifactSchema = z.object({
+  rule_results: z.array(z.object({ rule_id: ruleId, status: z.enum(['passed','failed','unmapped','not_run']), command_ids: z.array(z.string().max(64)) }).strict()).optional(),
   candidate_sha: z.string().min(7).max(64),
   worktree_dirty: z.boolean(),
   worktree_fingerprint: z.string().min(7).max(80).optional(),
@@ -384,9 +387,18 @@ export const evidenceRecordSchema = z.object({
 }).strict();
 export type EvidenceRecord = z.infer<typeof evidenceRecordSchema>;
 
-export const evidenceCollectionSchema = z.object({
-  records: z.array(evidenceRecordSchema),
-}).strict();
+export const evidenceRequestSchema = z.object({ rule_id: ruleId, type: z.enum(['file_manifest','policy_interval']), reason: z.string().trim().min(1).max(300) }).strict();
+export const collectionResultSchema = z.object({ key: z.string().length(64), round: z.number().int().min(1).max(2),
+  requests: z.array(evidenceRequestSchema).min(1).max(30), result: z.enum(['pending','added','unavailable','unchanged']),
+  material: z.string().length(64).optional() }).strict();
+export const boundEvidenceSchema = evidenceRecordSchema.extend({
+  version: z.literal(2), rule_id: ruleId, project_id: z.uuid(), change_id: z.uuid(), run_id: z.uuid(), run_epoch: z.number().int().positive(),
+  subtask_id: z.string().max(64), requirement_version: z.number().int().positive(), task_definition_version: z.number().int().positive(),
+  policy_version: z.number().int().positive(), base_sha: z.string().regex(/^[a-f0-9]{40}$/), candidate_sha: z.string().regex(/^[a-f0-9]{40}$/),
+  worktree_fingerprint: z.string().regex(/^[a-f0-9]{32}$/), start: z.iso.datetime(), end: z.iso.datetime(),
+  source: z.enum(['local_executor','test_runner']), summary: z.enum(['no_push','no_merge','write_scope','functional','file_manifest']),
+}).strict().refine(e => Date.parse(e.start)<=Date.parse(e.end) && Date.parse(e.end)<=Date.parse(e.collected_at));
+export type BoundEvidence = z.infer<typeof boundEvidenceSchema>;
 
 export function validateEvidenceCoverage(records: EvidenceRecord[], requiredRuleIds: string[]): {
   ok: boolean;
@@ -397,7 +409,9 @@ export function validateEvidenceCoverage(records: EvidenceRecord[], requiredRule
   for (const record of records) byRule.set(record.rule_id, [...(byRule.get(record.rule_id) ?? []), record]);
   const missing = requiredRuleIds.filter(ruleId => !byRule.has(ruleId));
   const unknown = records.filter(record => record.judgment === 'unknown').map(record => record.rule_id);
-  return { ok: missing.length === 0 && unknown.length === 0, missing, unknown };
+  const ok = requiredRuleIds.length > 0 && !missing.length && !unknown.length && records.every(r =>
+    r.judgment !== 'violated' && (r.source === 'local_executor' || r.source === 'test_runner' || r.source === 'git_fact'));
+  return { ok, missing, unknown };
 }
 
 export const auditIssueSchema = z.object({

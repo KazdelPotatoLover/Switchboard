@@ -26,6 +26,20 @@ function createTempGitRepo(): string {
 }
 
 describe('Git worktree & test execution isolation (B3)', () => {
+  it('A02：规则筛选优先于显式覆盖、全覆盖、计划和单项回退', async () => {
+    const repo = createTempGitRepo();
+    try {
+      for (const mapping of [{ covers_all_criteria: true },{ covers_criteria: [0] },{}, { covers_criteria: [] }]) {
+        const report = await runApprovedTestCommands({ worktreePath: repo, criteriaIndices: [0],
+          commands: [{ id: 'unit', label: '单测', command: process.execPath, args: ['-v'], env_allowlist: [], timeout_seconds: 5, ...mapping }],
+          criterionCommandMap: 'covers_criteria' in mapping ? new Map([[0,['unit']]]) : undefined,
+          rules: [{ kind: 'execution_policy', criterion_index: 0, id: 'deny', check: 'no_push' }],
+        });
+        expect(report.criteria_evidence).toEqual([]);
+        expect(report.overall_passed).toBe(false);
+      }
+    } finally { rmSync(repo, { recursive: true, force: true }); }
+  });
   it('isolates edits in run worktree without touching user dirty files, validates scope/symlinks, and runs deterministic tests', async () => {
     const repo = createTempGitRepo();
     const outsideFile = join(tmpdir(), `switchboard-outside-${Date.now()}.txt`);

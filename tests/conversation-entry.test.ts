@@ -6,6 +6,7 @@ import type { Change } from '../src/db/schema.js';
 
 function makeChange(overrides: Partial<Change> = {}): Change {
   return {
+    acceptance_contract: null,
     id: randomUUID(),
     repo: 'test/repo',
     project_id: 'proj-1',

@@ -1,6 +1,8 @@
 import { pgTable, uuid, text, boolean, integer, jsonb, timestamp, primaryKey, index, uniqueIndex, foreignKey, type AnyPgColumn } from 'drizzle-orm/pg-core';
 import type { FeedbackMeta, Verification, decisionEvidenceSchema } from '../domain/contracts.js';
 import type { z } from 'zod';
+import type { AcceptanceContract } from '../domain/acceptance.js';
+import type { BoundEvidence } from '../orchestration/types.js';
 const identity = () => ({ id: uuid('id').primaryKey(), repo: text('repo').notNull(), created_at: timestamp('created_at', { withTimezone: true, mode: 'string' }).notNull().defaultNow() });
 export const instanceSettings = pgTable('instance_settings', {
   id: boolean('id').primaryKey().default(true),
@@ -125,6 +127,7 @@ export const milestones = pgTable('milestones', {
   due_date: text('due_date'), state: text('state').notNull().default('planned'), version: integer('version').notNull().default(1),
 });
 export const goals = pgTable('goals', {
+  acceptance_contract: jsonb('acceptance_contract').$type<AcceptanceContract>(),
   model_name: text('model_name'),
   ...identity(), title: text('title').notNull(), objective: text('objective').notNull(),
   acceptance: jsonb('acceptance').$type<string[]>().notNull(), created_by: text('created_by').notNull(),
@@ -159,6 +162,7 @@ export const changes = pgTable('changes', {
   updated_at: timestamp('updated_at', { withTimezone: true, mode: 'string' }).notNull().defaultNow(),
   lifecycle: text('lifecycle').notNull().default('legacy'), task_acceptance: jsonb('task_acceptance').$type<string[]>().notNull().default([]),
   goal_criteria_indices: jsonb('goal_criteria_indices').$type<number[]>().notNull().default([]),
+  acceptance_contract: jsonb('acceptance_contract').$type<AcceptanceContract>(),
   definition_version: integer('definition_version').notNull().default(1), goal_definition_version: integer('goal_definition_version').notNull().default(1),
   claim_epoch: integer('claim_epoch').notNull().default(0),
   parent_run_id: uuid('parent_run_id'),
@@ -292,6 +296,7 @@ export const deliveries = pgTable('event_deliveries', {
 });
 
 export const workflowRuns = pgTable('workflow_runs', {
+  policy_history: jsonb('policy_history').$type<{ goal: number; task: number; contract: AcceptanceContract }[]>(),
   id: uuid('id').primaryKey(),
   repo: text('repo').notNull(),
   project_id: uuid('project_id').notNull().references(() => projects.id),
@@ -323,6 +328,12 @@ export const workflowRuns = pgTable('workflow_runs', {
   updated_at: timestamp('updated_at', { withTimezone: true, mode: 'string' }).defaultNow().notNull(),
   completed_at: timestamp('completed_at', { withTimezone: true, mode: 'string' }),
 });
+
+export const workflowEvidence = pgTable('workflow_evidence', {
+  project_id: uuid('project_id').notNull(), run_id: uuid('run_id').notNull(), rule_id: text('rule_id').notNull(),
+  evidence_id: uuid('evidence_id').notNull(), record: jsonb('record').$type<BoundEvidence>().notNull(),
+}, t => [primaryKey({ columns: [t.project_id,t.run_id,t.rule_id,t.evidence_id] }),
+  foreignKey({ columns: [t.project_id,t.run_id], foreignColumns: [workflowRuns.project_id,workflowRuns.id] })]);
 
 export const workflowSteps = pgTable('workflow_steps', {
   id: uuid('id').primaryKey(),

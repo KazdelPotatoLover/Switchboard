@@ -1,3 +1,4 @@
+import { defineAcceptance, taskContract } from './acceptance.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { and, asc, eq, gt, inArray, desc, isNull, isNotNull, notInArray, or, sql } from 'drizzle-orm';
 import { z } from 'zod';
@@ -385,6 +386,9 @@ export class CollaborationService {
               eq(t.goals.intent_key, data.intent_key),
             ),
         );
+        let contract;
+        try { contract = defineAcceptance(data.acceptance, data.objective, data.acceptance_contract); }
+        catch { throw new DomainError('INVALID_ACCEPTANCE','验收规则缺失、冲突或无法分类'); }
         let goal: typeof t.goals.$inferSelect;
         let change: t.Change;
         let sessionId: string;
@@ -395,7 +399,7 @@ export class CollaborationService {
             .limit(1);
           const sameGoal = existingGoal.title === data.title && existingGoal.objective === data.objective && canonical(existingGoal.acceptance) === canonical(data.acceptance);
           const sameChange = Boolean(initialChange) && initialChange!.title === taskTitle && canonical(initialChange!.likely_scope) === canonical(data.likely_scope) && canonical(initialChange!.error_fingerprints) === canonical(data.error_fingerprints);
-          if (!sameGoal || !sameChange) {
+          if (!sameGoal || !sameChange || canonical(existingGoal.acceptance_contract) !== canonical(contract)) {
             throw new DomainError('INTENT_CONFLICT', 'This conversation intent is already registered with different content; use switchboard_update_intent to update your goal or supply a new intent_key', 409);
           }
           goal = existingGoal;
@@ -448,6 +452,7 @@ export class CollaborationService {
             title: data.title,
             objective: data.objective,
             acceptance: data.acceptance,
+            acceptance_contract: contract,
             created_by: actor.member,
             created_by_user_id: actor.account?.user_id ?? null,
             model_name: actor.model_name,
@@ -474,6 +479,7 @@ export class CollaborationService {
             summary: taskTitle,
             lifecycle: 'managed',
             task_acceptance: data.acceptance,
+            acceptance_contract: contract,
             goal_criteria_indices: data.acceptance.map((_, i) => i),
             goal_definition_version: goal.definition_version,
             updated_at: timestamp,
@@ -504,17 +510,23 @@ export class CollaborationService {
         const project = await management.project(g.project_id);
         if (project.state !== 'active') throw new DomainError('PROJECT_ARCHIVED', 'Cannot update intent in an archived project', 409);
         management.version(g.version, data.expected_version);
-        const definitionChanged = (data.acceptance !== undefined && JSON.stringify(data.acceptance) !== JSON.stringify(g.acceptance)) || (data.objective !== undefined && data.objective !== g.objective);
+        let contract;
+        try { contract = defineAcceptance(data.acceptance ?? g.acceptance, data.objective ?? g.objective, data.acceptance_contract ?? g.acceptance_contract ?? undefined); }
+        catch { throw new DomainError('INVALID_ACCEPTANCE','纠正后需要完整一致的规则'); }
+        if (contract && (data.conversation_key !== g.conversation_key || !data.correction_reason)) throw new DomainError('FORBIDDEN','需要原会话及纠正理由',403);
+        if (g.acceptance_contract && contract?.execution_policy.allowed_write_paths.some(p => !g.acceptance_contract!.execution_policy.allowed_write_paths.some(base => p===base || p.startsWith(base+'/')))) throw new DomainError('FORBIDDEN','不能扩大原始写入授权',403);
+        const definitionChanged = canonical(contract)!==canonical(g.acceptance_contract) || (data.acceptance !== undefined && JSON.stringify(data.acceptance) !== JSON.stringify(g.acceptance)) || (data.objective !== undefined && data.objective !== g.objective);
         const [goal] = await db.update(t.goals).set({
           title: data.title ?? g.title,
           objective: data.objective ?? g.objective,
           acceptance: data.acceptance ?? g.acceptance,
+          acceptance_contract: contract,
           plan_state: data.plan_state ?? g.plan_state,
           version: g.version + 1,
           definition_version: g.definition_version + (definitionChanged ? 1 : 0),
         }).where(eq(t.goals.id, g.id)).returning();
         if (!goal) throw new Error('Missing updated goal');
-        await this.record(db, actor, 'goal.updated', g.id, { before: g, after: goal, origin_source: 'agent_report' });
+        await this.record(db, actor, 'goal.updated', g.id, { before: g, after: goal, origin_source: 'agent_report', reason: data.correction_reason });
         return { goal };
       }
       case 'switchboard_register_goal': {
@@ -622,6 +634,7 @@ export class CollaborationService {
             summary: data.title,
             lifecycle: data.mode ? 'managed' : 'legacy',
             task_acceptance: data.task_acceptance ?? [],
+            acceptance_contract: taskContract(goal.acceptance_contract, data.task_acceptance ?? [], data.goal_criteria_indices ?? []),
             goal_criteria_indices: data.goal_criteria_indices ?? [],
             goal_definition_version: goal.definition_version,
             parent_run_id: boundRunId,

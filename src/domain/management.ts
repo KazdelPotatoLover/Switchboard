@@ -1,3 +1,4 @@
+import { taskContract } from './acceptance.js';
 import { publish } from './reliability.js';
 import { randomUUID } from 'node:crypto';
 import { and, desc, eq, gt, inArray, isNull, or, sql } from 'drizzle-orm';
@@ -399,11 +400,15 @@ export class Management {
       if (!participation) throw new DomainError('FORBIDDEN', 'You are not participating in this task', 403);
     }
     const indices = d.goal_criteria_indices ?? c.goal_criteria_indices;
+    if ((c.acceptance_contract || g.acceptance_contract) && (!isCreator || !g.acceptance_contract || indices.some((idx,i)=>g.acceptance[idx] !== (d.task_acceptance ?? c.task_acceptance)[i]))) {
+      throw new DomainError('FORBIDDEN', '受限任务须由原创建者按目标索引同步',403);
+    }
     this.criteria(indices, g);
     if (d.depends_on_change_ids) await this.setDependencies(c, d.depends_on_change_ids);
     const [change] = await this.db.update(t.changes).set({
       title: d.title ?? c.title,
       task_acceptance: d.task_acceptance ?? c.task_acceptance,
+      acceptance_contract: taskContract(g.acceptance_contract, d.task_acceptance ?? c.task_acceptance, indices),
       goal_criteria_indices: indices,
       definition_version: c.definition_version + 1,
       goal_definition_version: g.definition_version,
@@ -467,6 +472,7 @@ export class Management {
         this.version(g.version, d.expected_version);
         if (d.milestone_id && d.milestone_id !== g.milestone_id) await this.milestone(d.milestone_id, g.project_id);
         const updates = { title: d.title, objective: d.objective, acceptance: d.acceptance, plan_state: d.plan_state, priority: d.priority, rank: d.rank, milestone_id: d.milestone_id, owner: d.owner, due_date: d.due_date };
+        if (g.acceptance_contract && (d.acceptance || d.objective)) throw new DomainError('FORBIDDEN','受限目标须由原对话纠正',403);
         const definitionChanged = (d.acceptance !== undefined && JSON.stringify(d.acceptance) !== JSON.stringify(g.acceptance)) || (d.objective !== undefined && d.objective !== g.objective);
         const [goal] = await this.db.update(t.goals).set({ ...updates, version: g.version + 1, definition_version: g.definition_version + (definitionChanged ? 1 : 0) }).where(eq(t.goals.id, g.id)).returning();
         await this.event('goal.updated', g.id, { before: g, after: goal });

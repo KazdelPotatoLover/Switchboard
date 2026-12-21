@@ -5,6 +5,7 @@ import type * as t from '../src/db/schema.js';
 
 function makeGoal(overrides: Partial<typeof t.goals.$inferSelect> = {}): typeof t.goals.$inferSelect {
   return {
+    acceptance_contract: null,
     id: randomUUID(),
     repo: 'test/repo',
     created_at: '2026-01-01T00:00:00.000Z',
@@ -35,6 +36,7 @@ function makeGoal(overrides: Partial<typeof t.goals.$inferSelect> = {}): typeof 
 
 function makeChange(goalId: string, overrides: Partial<t.Change> = {}): t.Change {
   return {
+    acceptance_contract: null,
     id: randomUUID(),
     repo: 'test/repo',
     project_id: 'proj-1',

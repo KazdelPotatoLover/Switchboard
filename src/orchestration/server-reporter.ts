@@ -56,6 +56,7 @@ export type ServerRunInspection = {
     definition_version: number;
     goal_definition_version: number;
     task_acceptance: string[];
+    acceptance_contract?: RequirementSnapshot['acceptance_contract'] | null;
     goal_criteria_indices: number[];
     likely_scope: string[];
   };
@@ -64,6 +65,7 @@ export type ServerRunInspection = {
     title: string;
     objective: string;
     acceptance: string[];
+    conversation_key?: string | null;
     plan_state: string;
     version: number;
     definition_version: number;
@@ -271,6 +273,8 @@ export interface OrchestrationServerReporter {
     modelName?: string;
   }): Promise<number>;
   applyServerCorrection(params: {
+    conversationKey?: string;
+    contract?: RequirementSnapshot['acceptance_contract'];
     goalId: string;
     changeId: string;
     lease: ServerLeaseHandle;
@@ -349,7 +353,8 @@ function buildRequirementFromServer(params: {
     parent_goal_title: goal.title,
     objective: goal.objective,
     acceptance,
-    prohibited_changes: [],
+    ...(change.acceptance_contract ? { acceptance_contract: change.acceptance_contract } : {}),
+    prohibited_changes: change.acceptance_contract ? ['no_merge','no_push'] : [],
     allowed_write_paths: [],
     hint_scope: change.likely_scope,
     requirement_version: goal.definition_version,
@@ -1196,6 +1201,8 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
   }
 
   async applyServerCorrection(params: {
+    conversationKey?: string;
+    contract?: RequirementSnapshot['acceptance_contract'];
     goalId: string;
     changeId: string;
     lease: ServerLeaseHandle;
@@ -1204,11 +1211,12 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
     prohibitedReason?: string;
     prohibitedConditions?: string;
   }) {
-    if (params.objective || params.acceptance?.length) {
+    if (params.objective || params.acceptance?.length || params.contract) {
       const prevGoalDefVer = params.lease.goal_definition_version;
       const updated = await this.call<{ goal: ServerRunInspection['goal'] }>('switchboard_update_intent', {
         goal_id: params.goalId,
         expected_version: params.lease.goal_version,
+        ...(params.contract ? { conversation_key: params.conversationKey, acceptance_contract: params.contract, correction_reason: params.prohibitedConditions } : {}),
         ...(params.objective ? { objective: params.objective } : {}),
         ...(params.acceptance?.length ? { acceptance: params.acceptance } : {}),
       });

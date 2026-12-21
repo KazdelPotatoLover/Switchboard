@@ -221,6 +221,7 @@ export class OrchestrationDomain {
       }
 
       const [run] = await this.db.insert(t.workflowRuns).values({
+        policy_history: change.acceptance_contract ? [{ goal: goal.definition_version, task: change.definition_version, contract: change.acceptance_contract }] : null,
         id: rawInput.run_id,
         repo: this.actor.repo,
         project_id: projectId,
@@ -911,6 +912,9 @@ export class OrchestrationDomain {
     const snapshot = rawInput.config_snapshot
       ? stripLocalSensitiveFields(rawInput.config_snapshot) as Record<string, unknown> : existing.config_snapshot;
     const [updatedRun] = await this.db.update(t.workflowRuns).set({
+      ...(change.acceptance_contract && change.goal_definition_version===goal.definition_version && existing.policy_history?.at(-1)?.task !== change.definition_version ? {
+        policy_history: [...(existing.policy_history ?? []), { goal: goal.definition_version, task: change.definition_version, contract: change.acceptance_contract }],
+      } : {}),
       executor_session_id: nextExecutorSessionId,
       state: nextState,
       run_epoch: existing.run_epoch,

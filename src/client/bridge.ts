@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { contractSchema } from '../domain/acceptance.js';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
@@ -80,6 +81,8 @@ const LOCAL_ORCHESTRATION_TOOLS: Tool[] = [
           properties: {
             objective: { type: 'string' },
             acceptance: { type: 'array', items: { type: 'string' } },
+            conversation_key: { type: 'string' },
+            acceptance_contract: { type: 'object', description: '完整的版本 2 验收定义' },
             allowed_write_paths: { type: 'array', items: { type: 'string' } },
             prohibited_changes: { type: 'array', items: { type: 'string' } },
             replan: { type: 'boolean' },
@@ -353,6 +356,9 @@ export class SwitchboardStdioBridge {
 
   private enrichArgs(name: string, rawArgs: Record<string, unknown>): Record<string, unknown> {
     const args: Record<string, unknown> = { ...rawArgs };
+    if (['switchboard_begin_work','switchboard_update_intent'].includes(name) && args.acceptance_contract !== undefined) {
+      args.acceptance_contract = contractSchema.parse(args.acceptance_contract);
+    }
     if (name === 'switchboard_get_project' && !args.project_id) {
       args.project_id = this.connection.project_id;
     }

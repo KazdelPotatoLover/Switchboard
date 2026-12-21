@@ -304,6 +304,7 @@ export async function runApprovedTestCommands(params: {
   worktreePath: string;
   commands: TestCommandSpec[];
   criteriaIndices: number[];
+  rules?: import('../domain/acceptance.js').AcceptanceRule[];
   criterionCommandMap?: Map<number, string[]>;
   signal?: AbortSignal;
 }): Promise<TestReportArtifact> {
@@ -370,7 +371,10 @@ export async function runApprovedTestCommands(params: {
   const missingCriteriaIndices: number[] = [];
   const criteriaEvidence: TestReportArtifact['criteria_evidence'] = [];
 
+  const ruleResults: NonNullable<TestReportArtifact['rule_results']> = [];
   for (const index of params.criteriaIndices) {
+    const rules = params.rules?.filter(r => r.kind === 'functional' && r.criterion_index === index);
+    if (rules && !rules.length) continue;
     const mappedIds = new Set<string>();
     // 1. Explicit config coverage on command spec
     for (const spec of params.commands) {
@@ -400,11 +404,23 @@ export async function runApprovedTestCommands(params: {
       }
     }
 
+    const requiredIds = rules?.flatMap(r => r.kind==='functional' ? r.command_ids : []) ?? [];
+    for (const id of requiredIds) {
+      const spec = specById.get(id);
+      if (spec && (!spec.covers_criteria || spec.covers_criteria.includes(index))) mappedIds.add(id);
+    }
+    for (const r of rules ?? []) {
+      if (r.kind!=='functional') continue;
+      const ids = r.command_ids.length ? r.command_ids : [...mappedIds];
+      const status = ids.some(id=>!outcomeById.has(id)) ? 'not_run' : !ids.length || ids.some(id=>!mappedIds.has(id)) ? 'unmapped'
+        : ids.every(id=>outcomeById.get(id)?.passed) ? 'passed' : 'failed';
+      ruleResults.push({ rule_id:r.id, command_ids:ids, status });
+    }
     const coveredOutcomes = [...mappedIds]
       .map(id => outcomeById.get(id))
       .filter((o): o is NonNullable<typeof o> => Boolean(o));
 
-    if (coveredOutcomes.length === 0) {
+    if (coveredOutcomes.length === 0 || requiredIds.some(id=>!mappedIds.has(id))) {
       missingCriteriaIndices.push(index);
       criteriaEvidence.push({
         criterion_index: index,
@@ -440,6 +456,7 @@ export async function runApprovedTestCommands(params: {
     missing_criteria_indices: missingCriteriaIndices,
     commands: outcomes,
     criteria_evidence: criteriaEvidence,
+    ...(params.rules ? { rule_results: ruleResults } : {}),
     executed_at: new Date().toISOString(),
   };
 }

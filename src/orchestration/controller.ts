@@ -46,6 +46,8 @@ export type LocalRunControlInput = {
   request_id: string;
   reason?: string;
   correction?: {
+    conversation_key?: string;
+    acceptance_contract?: import('../domain/acceptance.js').AcceptanceContract;
     objective?: string;
     acceptance?: string[];
     allowed_write_paths?: string[];

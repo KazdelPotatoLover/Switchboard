@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { contractSchema } from './acceptance.js';
 
 const id = z.uuid();
 const text = z.string().trim().min(1).max(2000);
@@ -54,6 +55,7 @@ export const schemas = {
     project_id: id,
     conversation_key: id,
     intent_key: id,
+    acceptance_contract: contractSchema.optional(),
     title: text.max(200),
     objective: text,
     acceptance: z.array(text.max(500)).min(1).max(30),
@@ -64,13 +66,14 @@ export const schemas = {
     session_id: id.optional(),
   }).strict(),
   switchboard_update_intent: z.object({ ...mutation,
+    conversation_key: id.optional(), acceptance_contract: contractSchema.optional(), correction_reason: text.max(500).optional(),
     goal_id: id,
     expected_version: z.number().int().positive(),
     title: text.max(200).optional(),
     objective: text.optional(),
     acceptance: z.array(text.max(500)).min(1).max(30).optional(),
     plan_state: z.enum(['ready', 'paused', 'cancelled']).optional(),
-  }).strict().refine(d => d.title !== undefined || d.objective !== undefined || d.acceptance !== undefined || d.plan_state !== undefined, 'Provide at least one intent field to update'),
+  }).strict().refine(d => d.acceptance_contract || d.title !== undefined || d.objective !== undefined || d.acceptance !== undefined || d.plan_state !== undefined, 'Provide at least one intent field to update'),
   switchboard_register_goal: z.object({ ...mutation,
     title: text.max(200), objective: text, acceptance: z.array(text.max(500)).min(1).max(30),
     project_id: id.optional(), milestone_id: id.optional(), plan_state: z.enum(['backlog', 'ready']).optional(), priority: z.number().int().min(1).max(4).optional(),

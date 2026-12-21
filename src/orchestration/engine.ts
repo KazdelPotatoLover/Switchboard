@@ -756,9 +756,12 @@ export class OrchestrationEngine {
         }
 
         if (this.reporter && lease) {
-          if (cmd.correction.objective || cmd.correction.acceptance?.length || cmd.correction.prohibited_changes?.length) {
+          if (cmd.correction.objective || cmd.correction.acceptance?.length || cmd.correction.prohibited_changes?.length || cmd.correction.acceptance_contract) {
             try {
+              if (journal.acceptance_contract && (!cmd.reason || !cmd.correction.conversation_key || cmd.correction.prohibited_changes?.some(s=>!['no_push','no_merge'].includes(s)))) throw new Error('需要原会话、理由及可验证的限制');
               const updated = await this.reporter.applyServerCorrection({
+                conversationKey: cmd.correction.conversation_key,
+                contract: cmd.correction.acceptance_contract ?? journal.acceptance_contract,
                 goalId: requirement.goal_id,
                 changeId: requirement.change_id,
                 lease,
@@ -773,6 +776,7 @@ export class OrchestrationEngine {
                 prohibited_changes: journal.prohibited_changes,
               });
               journal.requirement_version = requirement.requirement_version;
+              journal.acceptance_contract = requirement.acceptance_contract;
               journal.task_definition_version = requirement.task_definition_version ?? lease.definition_version;
             } catch (err) {
               // R05 #10: NEVER silently continue with the old objective when correction fails to sync (e.g. STALE_VERSION conflict)!
@@ -1984,6 +1988,12 @@ export class OrchestrationEngine {
       }
 
       if (resumeEarlyStop) return resumeEarlyStop;
+      if (journal.acceptance_contract && !requirement.acceptance_contract) throw new AdapterError('policy_blocked','不能丢弃已有强制规则');
+      if (requirement.acceptance_contract) {
+        journal.acceptance_contract = requirement.acceptance_contract;
+        journal.prohibited_changes = requirement.prohibited_changes = [...new Set([...journal.prohibited_changes,'no_push','no_merge'])];
+        saveRunJournal(repoRoot,journal);
+      }
 
       if (!isDeepStrictEqual(journal.budget, this.config.budgets)) {
         const previous = journal.budget;
@@ -2366,12 +2376,14 @@ export class OrchestrationEngine {
             parent_goal_title: latest.goal.title,
             objective: latest.goal.objective,
             acceptance: refreshedAcceptance,
+            acceptance_contract: latest.change.acceptance_contract ?? undefined,
             hint_scope: latest.change.likely_scope,
             requirement_version: latest.goal.definition_version,
             task_definition_version: latest.change.definition_version,
             goal_definition_version: latest.goal.definition_version,
           });
           journal!.requirement_version = latest.goal.definition_version;
+          journal!.acceptance_contract = requirement.acceptance_contract;
           journal!.task_definition_version = latest.change.definition_version;
           journal!.pending_completion = null;
           if (lease) {
@@ -2964,6 +2976,7 @@ export class OrchestrationEngine {
             worktreePath: currentWorktree.worktree_path,
             commands: selectedTestCmds,
             criteriaIndices: requirement.acceptance.map(a => a.index),
+            rules: requirement.acceptance_contract?.rules,
             criterionCommandMap: this.buildCriterionCommandMap(plan),
             signal: abortCtrl.signal,
           });

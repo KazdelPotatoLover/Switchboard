@@ -6,6 +6,7 @@
 - 身份维护：为当前对话维护稳定 UUID `conversation_key`，为每个独立需求维护 `intent_key`；重试同一写操作复用原 `request_id`。用户纠正原需求时调用 `switchboard_update_intent` 更新原目标；提出独立新需求时使用新的 `intent_key`。对话重启或压缩后，先查询已登记的目标/工作再继续，避免重复登记。
 - 模型标注：能确认当前模型名或 ID 时，在登记、认领、汇报和发布反馈等写操作中传入 `model_name`，切换模型后同步更新。未知时省略，禁止用客户端名称、成员账号或猜测值代填。
 - 标准步骤：
+  - 本地候选用 acceptance_contract（acceptance_version: 2）逐项列出 rules：功能项提供 id、原始 criterion_index、kind=functional 和 command_ids；不合并、不推送分别用 execution_policy 的 no_merge、no_push，独立限制索引为 null。execution_policy 中 allow_merge/allow_push 均为 false，allowed_write_paths 为明确授权的相对路径，空集禁止写。纠正须附原 conversation_key、correction_reason 和完整新规则。未知限制先澄清。
   1. 调查或改代码前先调用 `switchboard_begin_work`（附 `project_id`、`conversation_key`、`intent_key`、清晰 `acceptance` 和预估 `likely_scope`）。
   2. 先阅读返回的 `related_work` 与 `knowledge`（历史 Findings / 踩坑 / 用户否定方向）：
      - 若存在相关/重叠工作，调用 `switchboard_record_relation`（仅在服务端工具列表存在时调用）明确区分、合作、依赖或复用；

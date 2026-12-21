@@ -2,6 +2,8 @@ import { spawnSync } from 'node:child_process';
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { z } from 'zod';
+import { contractSchema } from '../domain/acceptance.js';
+import { boundEvidenceSchema, collectionResultSchema } from './types.js';
 import { atomicWritePrivateFile, readConnection, type ConnectionConfig } from '../client/connection.js';
 import { redact } from '../domain/contracts.js';
 import { WORKFLOW_RUN_STATES, WORKFLOW_TEMPLATES, type WorkflowRunState } from './types.js';
@@ -51,6 +53,8 @@ export const runControlCommandSchema = z.object({
   expected_control_version: z.number().int().positive(),
   reason: z.string().max(1000).optional(),
   correction: z.object({
+    conversation_key: z.uuid().optional(),
+    acceptance_contract: contractSchema.optional(),
     objective: z.string().max(4000).optional(),
     acceptance: z.array(z.string().max(500)).optional(),
     allowed_write_paths: z.array(z.string().max(300)).optional(),
@@ -242,6 +246,9 @@ export const orchestrationRunJournalSchema = z.object({
   role_overrides: z.record(z.string(), z.string()).default({}),
   config_path: z.string().optional(),
   scope_policy: writeScopePolicySchema.optional(),
+  acceptance_contract: contractSchema.optional(),
+  evidence: z.array(boundEvidenceSchema).optional(),
+  collections: z.array(collectionResultSchema).max(2).optional(),
   allowed_write_paths: z.array(z.string()).default([]),
   prohibited_changes: z.array(z.string()).default([]),
   active_repair_round: activeRepairRoundSchema.nullable().default(null),
