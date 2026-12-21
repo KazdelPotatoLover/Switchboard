@@ -726,6 +726,23 @@ function renderStatusBar() {
   const negotiating = project.summary.negotiating_decisions ?? 0;
 
   bar.append(el("span", "status-chip", `进行中 ${project.summary.active_changes} · 完成 ${project.summary.completed_changes}`));
+  const waitingRuns = (orchestrationRunsData?.runs ?? []).filter(
+    run => run.project_id === activeOrchestrationProjectId() && run.state === "waiting_input",
+  );
+  if (waitingRuns.length) {
+    const first = waitingRuns[0];
+    const phase = orchStateLabels[first.current_step?.phase];
+    const label = waitingRuns.length === 1 && phase ? `${phase} · 等待人工处理` : `${waitingRuns.length} 条协同运行等待人工处理`;
+    const chip = el("button", "status-chip warn", label);
+    chip.type = "button";
+    chip.addEventListener("click", () => {
+      selectedOrchRunId = first.id;
+      orchSubtab = "runs";
+      if (drawerState?.mode === "orchestration") void loadOrchestrationData();
+      else openDrawer({ mode: "orchestration" });
+    });
+    bar.append(chip);
+  }
   if (uncoordFiles.length) {
     const first = uncoordFiles[0];
     const chip = el("button", "status-chip warn", `⚠ ${uncoordFiles.length} 处范围重叠（待协调）：${first.file}`);
@@ -1643,7 +1660,7 @@ setInterval(async () => {
   if (orchestrationRunsData?.runs.every(r => ['completed', 'cancelled', 'failed'].includes(r.state)) &&
     Date.now() - orchestrationRunsData.loadedAt < 30000) return;
   refreshingOrchestration = true;
-  try { await loadOrchestrationData(true); } finally { refreshingOrchestration = false; }
+  try { await loadOrchestrationData({ quiet: true }); } finally { refreshingOrchestration = false; }
 }, 5000);
 
 async function loadOrchestrationStats(projectId) {
@@ -1661,15 +1678,16 @@ async function loadOrchestrationStats(projectId) {
   if (drawerState?.mode === 'orchestration' && orchSubtab === 'stats') renderDrawer();
 }
 
-async function loadOrchestrationData(quiet = false) {
+async function loadOrchestrationData({ listOnly = false, quiet = listOnly } = {}) {
   const projectId = activeOrchestrationProjectId();
   if (!projectId) {
+    $("orch-badge").textContent = "0";
     orchestrationRunsData = { loading: false, runs: [] };
     orchestrationStatsData = { loading: false, stats: null };
     if (drawerState?.mode === "orchestration") renderDrawer();
     return;
   }
-  if (orchSubtab === 'stats') return loadOrchestrationStats(projectId);
+  if (!listOnly && orchSubtab === 'stats') return loadOrchestrationStats(projectId);
   const reqId = ++orchRequest;
   const gen = sessionGeneration;
   if (!quiet) {
@@ -1678,20 +1696,26 @@ async function loadOrchestrationData(quiet = false) {
   }
   try {
     const runsRes = await api(`/api/v1/projects/${encodeURIComponent(projectId)}/runs`);
-    if (reqId !== orchRequest || gen !== sessionGeneration) return;
+    if (reqId !== orchRequest || gen !== sessionGeneration || projectId !== activeOrchestrationProjectId()) return;
     const runs = runsRes.runs ?? [];
     orchestrationRunsData = { loading: false, runs, loadedAt: Date.now() };
     if ($("orch-badge")) $("orch-badge").textContent = String(runs.length);
+    renderStatusBar();
     if (runs.length > 0 && (!selectedOrchRunId || !runs.some((r) => r.id === selectedOrchRunId))) {
       selectedOrchRunId = runs[0].id;
     }
     if (!runs.length) { selectedOrchRunId = null; orchestrationDetailData = null; }
+    if (listOnly) return;
     if ((!quiet || !selectedOrchRunId) && drawerState?.mode === "orchestration") renderDrawer();
     if (selectedOrchRunId && orchSubtab === "runs") {
       await loadOrchestrationRunDetail(projectId, selectedOrchRunId, quiet);
     }
   } catch (error) {
-    if (reqId !== orchRequest || gen !== sessionGeneration) return;
+    if (reqId !== orchRequest || gen !== sessionGeneration || projectId !== activeOrchestrationProjectId()) return;
+    if (listOnly) {
+      $("orch-badge").textContent = "–";
+      return;
+    }
     orchestrationRunsData = { loading: false, runs: [], error: error.message };
     if (drawerState?.mode === "orchestration") renderDrawer();
   }
@@ -2432,6 +2456,9 @@ function renderAll() {
   renderCanvas();
   renderStatusBar();
   renderDrawer();
+  // Refresh the run count with each new atlas snapshot, without fetching private details.
+  if (drawerState?.mode !== "orchestration" || orchSubtab === "stats") void loadOrchestrationData({ listOnly: true });
+  else if (!orchestrationRunsData) void loadOrchestrationData();
 }
 
 async function fetchFindingsData(params) {

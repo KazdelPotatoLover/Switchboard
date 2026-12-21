@@ -152,11 +152,23 @@ try {
   const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
   const page = await context.newPage();
   let statsRequests = 0;
+  let detailRequests = 0;
   let conditionalDetails = 0;
   page.on('request', req => {
     if (req.url().endsWith('/orchestration/stats')) statsRequests++;
+    if (req.url().includes('/runs/')) detailRequests++;
     if (req.url().includes('/runs/') && req.headers()['if-none-match']) conditionalDetails++;
   });
+
+  // Replay an audit waiting for input on first load. Opening the drawer fetches the real completed run.
+  await page.route('**/api/v1/projects/*/runs', async route => {
+    const response = await route.fetch();
+    const json = await response.json();
+    const run = json.data.runs[0];
+    run.state = 'waiting_input';
+    run.current_step.phase = 'code_review';
+    await route.fulfill({ response, json });
+  }, { times: 1 });
 
   // 1. Alice signs in and inspects Orchestration drawer (Runs, Config, Stats)
   await page.goto(baseUrl);
@@ -165,9 +177,14 @@ try {
   await page.click('#account-login-form button[type="submit"], #account-login-form button.primary');
   await page.waitForSelector('#workspace:not([hidden])');
 
-  await page.click('#btn-orchestration');
+  await page.waitForFunction(() => document.querySelector('#orch-badge')?.textContent === '1', null, { timeout: 3500 });
+  assert.equal(detailRequests, 0, '画板无需预取运行详情');
+  assert.equal(statsRequests, 0);
+  const waiting = page.getByRole('button', { name: '独立审计 · 等待人工处理' });
+  await waiting.click({ timeout: 3500 });
   await page.waitForSelector('.orch-run-card');
   await page.waitForSelector('.orch-step-card');
+  await waiting.waitFor({ state: 'hidden', timeout: 3500 });
 
   const runsText = await page.locator('#drawer-body').innerText();
   assert.equal(statsRequests, 0, '运行页不应读取全项目统计');
