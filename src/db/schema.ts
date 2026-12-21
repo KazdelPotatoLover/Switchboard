@@ -1,4 +1,4 @@
-import { pgTable, uuid, text, boolean, integer, jsonb, timestamp, primaryKey, index, uniqueIndex } from 'drizzle-orm/pg-core';
+import { pgTable, uuid, text, boolean, integer, jsonb, timestamp, primaryKey, index, uniqueIndex, foreignKey, type AnyPgColumn } from 'drizzle-orm/pg-core';
 import type { FeedbackMeta, Verification, decisionEvidenceSchema } from '../domain/contracts.js';
 import type { z } from 'zod';
 const identity = () => ({ id: uuid('id').primaryKey(), repo: text('repo').notNull(), created_at: timestamp('created_at', { withTimezone: true, mode: 'string' }).notNull().defaultNow() });
@@ -162,14 +162,21 @@ export const changes = pgTable('changes', {
   definition_version: integer('definition_version').notNull().default(1), goal_definition_version: integer('goal_definition_version').notNull().default(1),
   claim_epoch: integer('claim_epoch').notNull().default(0),
   parent_run_id: uuid('parent_run_id'),
-}, t => [index('changes_repo_idx').on(t.repo, t.updated_at)]);
+}, t => [
+  index('changes_repo_idx').on(t.repo, t.updated_at),
+  foreignKey({
+    name: 'changes_project_parent_run_fk',
+    columns: [t.project_id, t.parent_run_id],
+    foreignColumns: [workflowRuns.project_id, workflowRuns.id],
+  }),
+]);
 export const dependencies = pgTable('change_dependencies', {
   project_id: uuid('project_id').notNull().references(() => projects.id),
-  change_id: uuid('change_id').notNull().references(() => changes.id), depends_on_id: uuid('depends_on_id').notNull().references(() => changes.id),
+  change_id: uuid('change_id').notNull().references((): AnyPgColumn => changes.id), depends_on_id: uuid('depends_on_id').notNull().references(() => changes.id),
 }, t => [primaryKey({ columns: [t.change_id, t.depends_on_id] })]);
 export const claims = pgTable('work_claims', {
   ...identity(), project_id: uuid('project_id').notNull().references(() => projects.id),
-  change_id: uuid('change_id').notNull().references(() => changes.id), session_id: uuid('session_id').notNull().references(() => sessions.id),
+  change_id: uuid('change_id').notNull().references((): AnyPgColumn => changes.id), session_id: uuid('session_id').notNull().references(() => sessions.id),
   member: text('member').notNull(),
   user_id: uuid('user_id').references(() => users.id),
   membership_id: uuid('membership_id').references(() => projectMemberships.id),
@@ -179,12 +186,12 @@ export const claims = pgTable('work_claims', {
 });
 export const changeSessions = pgTable('change_sessions', {
   project_id: uuid('project_id').notNull().references(() => projects.id),
-  change_id: uuid('change_id').notNull().references(() => changes.id), session_id: uuid('session_id').notNull().references(() => sessions.id),
+  change_id: uuid('change_id').notNull().references((): AnyPgColumn => changes.id), session_id: uuid('session_id').notNull().references(() => sessions.id),
 }, t => [primaryKey({ columns: [t.change_id, t.session_id] })]);
 export const findings = pgTable('findings', {
   model_name: text('model_name'),
   ...identity(), project_id: uuid('project_id').notNull().references(() => projects.id),
-  change_id: uuid('change_id').notNull().references(() => changes.id),
+  change_id: uuid('change_id').notNull().references((): AnyPgColumn => changes.id),
   session_id: uuid('session_id').notNull().references(() => sessions.id),
   author_user_id: uuid('author_user_id').references(() => users.id),
   kind: text('kind').notNull(), content: text('content').notNull(), confidence: jsonb('confidence').$type<number>().notNull(),
@@ -210,7 +217,7 @@ export const decisionReviews = pgTable('decision_reviews', {
   ...identity(), project_id: uuid('project_id').notNull().references(() => projects.id),
   decision_id: uuid('decision_id').notNull().references(() => decisions.id),
   review_epoch: integer('review_epoch').notNull(), review_round: integer('review_round').notNull(),
-  change_id: uuid('change_id').notNull().references(() => changes.id), session_id: uuid('session_id').notNull().references(() => sessions.id),
+  change_id: uuid('change_id').notNull().references((): AnyPgColumn => changes.id), session_id: uuid('session_id').notNull().references(() => sessions.id),
   member: text('member').notNull(), user_id: uuid('user_id').references(() => users.id),
   stance: text('stance').notNull(), option_id: uuid('option_id'),
   rationale: text('rationale').notNull(), evidence: jsonb('evidence').$type<z.infer<typeof decisionEvidenceSchema>>().notNull(),
@@ -242,7 +249,7 @@ export const workRelations = pgTable('work_relations', {
 export const findingFeedbackUses = pgTable('finding_feedback_uses', {
   model_name: text('model_name'),
   ...identity(), project_id: uuid('project_id').notNull().references(() => projects.id),
-  change_id: uuid('change_id').notNull().references(() => changes.id),
+  change_id: uuid('change_id').notNull().references((): AnyPgColumn => changes.id),
   session_id: uuid('session_id').notNull().references(() => sessions.id),
   finding_id: uuid('finding_id').notNull().references(() => findings.id),
   member: text('member').notNull(), user_id: uuid('user_id').references(() => users.id),
@@ -288,7 +295,7 @@ export const workflowRuns = pgTable('workflow_runs', {
   id: uuid('id').primaryKey(),
   repo: text('repo').notNull(),
   project_id: uuid('project_id').notNull().references(() => projects.id),
-  change_id: uuid('change_id').notNull().references(() => changes.id),
+  change_id: uuid('change_id').notNull().references((): AnyPgColumn => changes.id),
   goal_id: uuid('goal_id').notNull().references(() => goals.id),
   initiator_member: text('initiator_member').notNull(),
   initiator_user_id: uuid('initiator_user_id').references(() => users.id),
@@ -360,15 +367,21 @@ export const workflowRunSubtasks = pgTable('workflow_run_subtasks', {
   id: uuid('id').primaryKey(),
   project_id: uuid('project_id').notNull().references(() => projects.id),
   run_id: uuid('run_id').notNull().references(() => workflowRuns.id),
-  change_id: uuid('change_id').notNull().references(() => changes.id),
+  change_id: uuid('change_id').notNull().references((): AnyPgColumn => changes.id),
   subtask_id: text('subtask_id').notNull(),
-  worker_session_id: uuid('worker_session_id').references(() => sessions.id),
+  worker_session_id: uuid('worker_session_id'),
   status: text('status').notNull().default('bound'),
   subtask_sha: text('subtask_sha'),
   integrated_sha: text('integrated_sha'),
   created_at: timestamp('created_at', { withTimezone: true, mode: 'string' }).defaultNow().notNull(),
   updated_at: timestamp('updated_at', { withTimezone: true, mode: 'string' }).defaultNow().notNull(),
-});
+}, t => [
+  foreignKey({
+    name: 'workflow_run_subtasks_project_worker_session_fk',
+    columns: [t.project_id, t.worker_session_id],
+    foreignColumns: [sessions.project_id, sessions.id],
+  }),
+]);
 
 export type WorkflowRunRow = typeof workflowRuns.$inferSelect;
 export type WorkflowStepRow = typeof workflowSteps.$inferSelect;

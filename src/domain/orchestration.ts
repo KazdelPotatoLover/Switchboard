@@ -520,6 +520,13 @@ export class OrchestrationDomain {
         if (hasLiveSubClaim && activeSubClaim?.session_id !== rawInput.session_id) {
           throw new DomainError('LEASE_CONFLICT', `Subtask change ${sb.change_id} has an active lease held by another session`, 409);
         }
+        if (!['completed', 'abandoned'].includes(subChange.status)) {
+          await this.db.update(t.changes).set({
+            status: 'abandoned',
+            version: subChange.version + 1,
+            updated_at: nowIso,
+          }).where(eq(t.changes.id, subChange.id));
+        }
       }
 
       await this.db.update(t.workflowRunSubtasks).set({
