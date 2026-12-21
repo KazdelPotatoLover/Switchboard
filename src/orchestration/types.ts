@@ -359,6 +359,47 @@ export const testReportArtifactSchema = z.object({
 }).strict();
 export type TestReportArtifact = z.infer<typeof testReportArtifactSchema>;
 
+/**
+ * Stable, redacted evidence envelope shared by local execution and server
+ * reporting. Evidence is append-only and is never reconstructed from a final
+ * status snapshot, so a missing observation cannot be mistaken for a pass.
+ */
+export const evidenceRecordSchema = z.object({
+  evidence_id: z.uuid(),
+  rule_id: z.string().min(1).max(120),
+  source: z.enum(['local_executor', 'test_runner', 'git_fact', 'server_report', 'model_report']),
+  judgment: z.enum(['enforced', 'verified', 'violated', 'unknown']),
+  summary: z.string().min(1).max(2000),
+  collected_at: z.iso.datetime(),
+  project_id: z.uuid().optional(),
+  run_id: z.uuid().optional(),
+  step_id: z.uuid().optional(),
+  requirement_version: z.number().int().positive().optional(),
+  task_definition_version: z.number().int().positive().optional(),
+  policy_version: z.number().int().positive().optional(),
+  base_sha: z.string().regex(/^[0-9a-f]{7,64}$/i).optional(),
+  candidate_sha: z.string().regex(/^[0-9a-f]{7,64}$/i).optional(),
+  worktree_fingerprint: z.string().regex(/^[0-9a-f]{7,128}$/i).optional(),
+  coverage: z.array(z.number().int().min(0)).max(100).default([]),
+}).strict();
+export type EvidenceRecord = z.infer<typeof evidenceRecordSchema>;
+
+export const evidenceCollectionSchema = z.object({
+  records: z.array(evidenceRecordSchema),
+}).strict();
+
+export function validateEvidenceCoverage(records: EvidenceRecord[], requiredRuleIds: string[]): {
+  ok: boolean;
+  missing: string[];
+  unknown: string[];
+} {
+  const byRule = new Map<string, EvidenceRecord[]>();
+  for (const record of records) byRule.set(record.rule_id, [...(byRule.get(record.rule_id) ?? []), record]);
+  const missing = requiredRuleIds.filter(ruleId => !byRule.has(ruleId));
+  const unknown = records.filter(record => record.judgment === 'unknown').map(record => record.rule_id);
+  return { ok: missing.length === 0 && unknown.length === 0, missing, unknown };
+}
+
 export const auditIssueSchema = z.object({
   id: z.string().min(1).max(64),
   severity: z.enum(['blocking', 'major', 'minor']),
