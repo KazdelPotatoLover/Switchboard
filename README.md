@@ -41,7 +41,7 @@ npm run orch -- doctor --cwd /path/to/your-repo
 npm run orch -- models --cwd /path/to/your-repo
 ```
 
-完整安装、官方客户端（Antigravity / Codex）接入、自然语言控制指令与安全边界见 [单人多模型协同指南](docs/orchestration-guide.md)。
+完整安装、官方客户端（Antigravity / Codex）接入、自然语言控制指令与安全边界见 [单人多模型协同指南](docs/orchestration-guide.md)；小规模真实模型试运行准备手册见 [真实模型试运行准备方案](docs/plans/orchestration-real-model-pilot.md)。
 
 ## 运行模式
 
