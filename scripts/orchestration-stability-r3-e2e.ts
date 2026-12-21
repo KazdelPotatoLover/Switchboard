@@ -59,26 +59,49 @@ async function waitForFile(path: string, timeoutMs = 20000): Promise<void> {
   throw new Error(`Timed out waiting for barrier file ${path}`);
 }
 
-const activeChildren = new Set<ReturnType<typeof spawn>>();
+async function waitForCondition(fn: () => boolean | Promise<boolean>, label: string, timeoutMs = 20000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await fn()) return;
+    await new Promise(r => setTimeout(r, 40));
+  }
+  throw new Error(`Timed out waiting for condition: ${label}`);
+}
+
+const activeChildren = new Set<{ child: ReturnType<typeof spawn>; done: Promise<{ code: number | null; stdout: string; stderr: string }> }>();
 
 function spawnCli(args: string[], env: Record<string, string>) {
   const child = spawn(process.execPath, ['--import', 'tsx', CLI_ENTRY, ...args], {
     cwd: resolve('.'),
     env: { ...process.env, ...env },
     stdio: ['ignore', 'pipe', 'pipe'],
+    detached: process.platform !== 'win32',
   });
-  activeChildren.add(child);
   let stdout = '';
   let stderr = '';
   child.stdout.on('data', d => { stdout += String(d); });
   child.stderr.on('data', d => { stderr += String(d); });
   const done = new Promise<{ code: number | null; stdout: string; stderr: string }>((res) => {
     child.on('exit', code => {
-      activeChildren.delete(child);
+      activeChildren.delete(entry);
       res({ code, stdout, stderr });
     });
   });
-  return { child, done };
+  const entry = { child, done };
+  activeChildren.add(entry);
+  return entry;
+}
+
+async function cleanupActiveChildren() {
+  const pending = [...activeChildren];
+  activeChildren.clear();
+  for (const { child } of pending) {
+    try {
+      if (process.platform !== 'win32' && child.pid) process.kill(-child.pid, 'SIGKILL');
+      else child.kill('SIGKILL');
+    } catch { /* ignore */ }
+  }
+  await Promise.all(pending.map(({ done }) => Promise.race([done, new Promise(r => setTimeout(r, 2000))])));
 }
 
 async function mcpCall<T>(client: Client, name: string, args: Record<string, unknown>): Promise<T> {
@@ -522,11 +545,13 @@ try {
       MOCK_CODEX_SCENARIO: 'audit_pass',
     });
     await waitForFile(ready);
-    await new Promise(r => setTimeout(r, 700)); // Let the other subtask finish & commit
+    await waitForCondition(() => {
+      const j = listLocalRunJournals(repo)[0];
+      return Boolean(j?.parallel_subtasks.some(s => s.status === 'verifying'));
+    }, 'other parallel subtask reached verifying before pause');
     const jBefore = listLocalRunJournals(repo)[0]!;
     applyLocalRunControl({ cwd: repo, run_id: jBefore.run_id, action: 'pause', expected_control_version: jBefore.control_version, request_id: randomUUID(), spawnWorker: false });
-    await new Promise(r => setTimeout(r, 350));
-    writeFileSync(release, 'go');
+    await waitForCondition(() => (getLocalRunStatus(repo, jBefore.run_id).controls?.length ?? 0) > 0, 'Scenario B pause enqueued');
     const r1 = await p1.done;
     assert.equal(r1.code, 0, `Scenario B pause failed: ${r1.stderr}`);
     const jPaused = loadRunJournal(repo, jBefore.run_id)!;
@@ -669,7 +694,10 @@ try {
       MOCK_ACP_WAIT_ON: 'Implement assigned parallel subtask',
       MOCK_CODEX_SCENARIO: 'audit_pass',
     });
-    await new Promise(r => setTimeout(r, 1200));
+    await waitForCondition(() => {
+      const j = listLocalRunJournals(repo)[0];
+      return Boolean(j?.server_registered && j.state === 'queued' && j.events.some(e => e.event_type === 'run.waiting_capacity'));
+    }, 'Scenario E run queued waiting for capacity');
     const jQueued = listLocalRunJournals(repo)[0]!;
     assert.equal(jQueued.state, 'queued', 'R17: With 2/2 slots occupied, run MUST wait in queued (not fail!)');
     assert.equal(jQueued.steps.length, 0, 'R17: Zero model steps may run while waiting for capacity');
@@ -681,8 +709,7 @@ try {
     await waitForFile(ready);
     const jLive = loadRunJournal(repo, jQueued.run_id)!;
     applyLocalRunControl({ cwd: repo, run_id: jLive.run_id, action: 'cancel', expected_control_version: jLive.control_version, request_id: randomUUID(), spawnWorker: false });
-    await new Promise(r => setTimeout(r, 350));
-    writeFileSync(release, 'go');
+    await waitForCondition(() => (getLocalRunStatus(repo, jLive.run_id).controls?.length ?? 0) > 0, 'Scenario E cancel enqueued');
     const res = await p.done;
     assert.equal(res.code, 0, `Scenario E cancel failed: ${res.stderr}`);
     const jCancel = loadRunJournal(repo, jLive.run_id)!;
@@ -977,10 +1004,7 @@ try {
   await mcpClient.close();
   console.log('\nALL ROUND 3 STABILITY E2E SCENARIOS PASSED (Migration 014 + Section 7 + Scenarios A–I + R10–R18)');
 } finally {
-  for (const ch of activeChildren) {
-    try { ch.kill('SIGKILL'); } catch { /* ignore */ }
-  }
-  activeChildren.clear();
+  await cleanupActiveChildren();
   if (server) await new Promise<void>(r => server!.close(() => r()));
   for (const d of tempDirs) rmSync(d, { recursive: true, force: true });
   await connection.client.unsafe(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`).catch(() => {});

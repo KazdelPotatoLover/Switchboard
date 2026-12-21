@@ -365,7 +365,39 @@ describe('orchestration config & structured contracts (A3)', () => {
     };
     const recApproved = reconstructResumeState({ journal: approvedJournal, requirement: req, worktreeHead: sha, worktreeFingerprint: 'fp-1111111' });
     expect(recApproved.approvedInterruptedRepair).toBe(true);
+    expect(recApproved.hasImplementedCurrentVersion).toBe(false);
     expect(recApproved.unapprovedFailure).toBeNull();
     expect(recApproved.lastFailedTestReport?.overall_passed).toBe(false);
+
+    // R29: parallel_split with all subtasks integrated + approved interrupted post-integration repair
+    // MUST still set hasImplementedCurrentVersion=false so Stage 2 dispatches the approved repair!
+    const parallelApprovedJournal: OrchestrationRunJournal = {
+      ...approvedJournal,
+      template: 'parallel_split',
+      parallel_subtasks: [
+        {
+          subtask_id: 'server',
+          title: 'server',
+          objective: 's',
+          role: 'implementer_backend',
+          allowed_write_paths: ['src/server.ts'],
+          criteria_indices: [0],
+          depends_on: [],
+          change_id: null,
+          change_version: null,
+          definition_version: 1,
+          goal_definition_version: 1,
+          branch_name: 'codex/run-server',
+          subtask_sha: sha,
+          integrated_sha: sha,
+          summary: 'done',
+          status: 'integrated',
+        },
+      ],
+    };
+    const recParallelApproved = reconstructResumeState({ journal: parallelApprovedJournal, requirement: req, worktreeHead: sha, worktreeFingerprint: 'fp-1111111' });
+    expect(recParallelApproved.approvedInterruptedRepair).toBe(true);
+    expect(recParallelApproved.hasImplementedCurrentVersion).toBe(false);
+    expect(recParallelApproved.lastFailedTestReport?.overall_passed).toBe(false);
   });
 });

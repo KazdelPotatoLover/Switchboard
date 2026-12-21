@@ -18,7 +18,7 @@ import { CollaborationService } from '../src/domain/service.js';
 import { createDefaultOrchestrationConfig, ORCHESTRATION_CONFIG_RELATIVE_PATH } from '../src/orchestration/config.js';
 import { applyLocalRunControl, getLocalRunStatus } from '../src/orchestration/controller.js';
 import { syncOfflineRunCancellation } from '../src/orchestration/control-sync.js';
-import { appendRunEvent, listLocalRunJournals, loadRunJournal, saveRunJournal } from '../src/orchestration/journal.js';
+import { appendRunEvent, isPidAlive, listLocalRunJournals, loadRunJournal, saveRunJournal } from '../src/orchestration/journal.js';
 
 const MOCK_ACP = resolve('tests/helpers/mock-acp-server.mjs');
 const MOCK_CODEX = resolve('tests/helpers/mock-codex-server.mjs');
@@ -76,26 +76,40 @@ async function waitForCondition(fn: () => boolean | Promise<boolean>, label: str
   throw new Error(`Timed out waiting for condition: ${label}`);
 }
 
-const activeChildren = new Set<ReturnType<typeof spawn>>();
+const activeChildren = new Set<{ child: ReturnType<typeof spawn>; done: Promise<{ code: number | null; stdout: string; stderr: string }> }>();
 
 function spawnCli(args: string[], env: Record<string, string>) {
   const child = spawn(process.execPath, ['--import', 'tsx', CLI_ENTRY, ...args], {
     cwd: resolve('.'),
     env: { ...process.env, ...env },
     stdio: ['ignore', 'pipe', 'pipe'],
+    detached: process.platform !== 'win32',
   });
-  activeChildren.add(child);
   let stdout = '';
   let stderr = '';
   child.stdout.on('data', d => { stdout += String(d); });
   child.stderr.on('data', d => { stderr += String(d); });
   const done = new Promise<{ code: number | null; stdout: string; stderr: string }>((res) => {
     child.on('exit', code => {
-      activeChildren.delete(child);
+      activeChildren.delete(entry);
       res({ code, stdout, stderr });
     });
   });
-  return { child, done };
+  const entry = { child, done };
+  activeChildren.add(entry);
+  return entry;
+}
+
+async function cleanupActiveChildren() {
+  const pending = [...activeChildren];
+  activeChildren.clear();
+  for (const { child } of pending) {
+    try {
+      if (process.platform !== 'win32' && child.pid) process.kill(-child.pid, 'SIGKILL');
+      else child.kill('SIGKILL');
+    } catch { /* ignore */ }
+  }
+  await Promise.all(pending.map(({ done }) => Promise.race([done, new Promise(r => setTimeout(r, 2000))])));
 }
 
 async function mcpCall<T>(client: Client, name: string, args: Record<string, unknown>): Promise<T> {
@@ -182,7 +196,8 @@ try {
     console.log('✓ Migration 015 passed (empty install, 014->015 incremental + parent_run_id backfill, idempotent repeat, multi-schema)');
   }
 
-  const clock = () => new Date();
+  let clockOffsetMs = 0;
+  const clock = () => new Date(Date.now() + clockOffsetMs);
   const accounts = new AccountService(connection.db, clock);
   await accounts.verifyInstanceMode('accounts', instanceId);
   const projectAccess = new ProjectAccessService(connection.db, instanceId, clock);
@@ -1154,9 +1169,15 @@ try {
       repo: 'org/stability-r4', member: 'alice', token_env_var: 'SWITCHBOARD_AGENT_TOKEN',
     }, { overwrite: true });
     const memLog = join(repoP, '.switchboard', 'mem-acp.jsonl');
-    const rMem = await spawnCli(['resume', '--cwd', repoP, '--run-id', jP0.run_id], { ...envP, MOCK_ACP_PROMPT_LOG: memLog }).done;
+    const memCodexLog = join(repoP, '.switchboard', 'mem-codex.jsonl');
+    const rMem = await spawnCli(['resume', '--cwd', repoP, '--run-id', jP0.run_id], {
+      ...envP,
+      MOCK_ACP_PROMPT_LOG: memLog,
+      MOCK_CODEX_PROMPT_LOG: memCodexLog,
+    }).done;
     assert.equal(rMem.code, 0, `6.3 memory reconcile resume failed: ${rMem.stderr}`);
-    assert.equal(existsSync(memLog), false, '6.3: completed run memory reconciliation must make 0 model calls');
+    assert.equal(existsSync(memLog), false, '6.3: completed run memory reconciliation must make 0 ACP model calls');
+    assert.equal(existsSync(memCodexLog), false, '6.3: completed run memory reconciliation must make 0 Codex model calls');
     const jPAfterMem = loadRunJournal(repoP, jP0.run_id)!;
     assert.equal(jPAfterMem.state, 'completed');
     assert.equal(jPAfterMem.pending_memory_writes.find(m => m.id === memFindingId)?.synced, true, '6.3 FAIL: pending finding was not flushed!');
@@ -1189,14 +1210,11 @@ try {
     cfgPExp.test_commands.push({ id: 'c1', label: 'Compat', command: process.execPath, args: ['scripts/check-compat.mjs'], timeout_seconds: 15, env_allowlist: [], covers_criteria: [1] });
     cfgPExp.default_test_command_ids = ['c0', 'c1'];
     writeFileSync(cfgPathPExp, JSON.stringify(cfgPExp, null, 2), 'utf8');
-    // Seed a pending_resume pointing at an expired/closed session
-    const deadSess = await mcpCall<{ session: { id: string }; runtime: { instance_id: string; epoch: number } }>(mcpClient, 'switchboard_manage_session', {
+    // Seed a pending_resume pointing at a session that NATURALLY expires (clock advanced +130s past 120s runtime TTL!)
+    const deadSess = await mcpCall<{ session: { id: string }; runtime: { instance_id: string; epoch: number; expires_at: string } }>(mcpClient, 'switchboard_manage_session', {
       request_id: randomUUID(), operation: 'open', project_id: project.id, instance_id: randomUUID(), agent_type: 'switchboard-orchestrator',
     });
-    await mcpCall(mcpClient, 'switchboard_manage_session', {
-      request_id: randomUUID(), operation: 'close', session_id: deadSess.session.id,
-      runtime_id: deadSess.runtime.instance_id, runtime_epoch: deadSess.runtime.epoch, state: 'stopped',
-    });
+    clockOffsetMs += 130_000;
     jPExp.pending_resume = {
       request_id: randomUUID(),
       expected_server_epoch: 1,
@@ -1204,6 +1222,7 @@ try {
       session_id: deadSess.session.id,
       runtime_id: deadSess.runtime.instance_id,
       runtime_epoch: deadSess.runtime.epoch,
+      runtime_expires_at: deadSess.runtime.expires_at,
       created_at: new Date().toISOString(),
     };
     saveRunJournal(repoPExp, jPExp);
@@ -1247,6 +1266,8 @@ try {
         throw new Error(`Scenario Q exited before readyQ (code=${r.code}, state=${jq?.state}, reason=${jq?.waiting_reason ?? jq?.failure_reason})\nstdout=${r.stdout}\nstderr=${r.stderr}`);
       }),
     ]);
+    const writerBarrierInfo = JSON.parse(readFileSync(readyQ, 'utf8')) as { pid?: number };
+    assert.ok(writerBarrierInfo.pid && writerBarrierInfo.pid > 0, 'Scenario Q must capture live writer ACP PID');
     await waitForCondition(() => {
       const jq = listLocalRunJournals(repoQ)[0];
       return Boolean(jq?.parallel_subtasks.find(s => s.subtask_id === 'server')?.status === 'verifying');
@@ -1259,10 +1280,11 @@ try {
 
     const resQ = await pQ.done;
     assert.equal(resQ.code, 0, `Scenario Q exited with error: ${resQ.stderr}`);
+    assert.equal(isPidAlive(writerBarrierInfo.pid!), false, 'Scenario Q must confirm active writer process exited cleanly');
     const jQAfter = listLocalRunJournals(repoQ)[0]!;
     assert.equal(jQAfter.state, 'waiting_input', `Scenario Q must block in waiting_input, got ${jQAfter.state}`);
     const [dbQ] = await connection.client`SELECT state FROM workflow_runs WHERE id = ${jQAfter.run_id}`;
-    assert.notEqual(dbQ?.state, 'completed', 'Scenario Q must NOT complete after mid-wave scope narrowing');
+    assert.equal(dbQ?.state, 'waiting_input', 'Scenario Q server run state must also reconcile to waiting_input');
     const openLeasesQ = await connection.client`SELECT id FROM work_claims WHERE project_id = ${project.id} AND released_at IS NULL`;
     assert.equal(openLeasesQ.length, 0, 'Scenario Q must leave 0 leaked active leases after stopping parallel writer');
     assert.ok(jQAfter.parallel_subtasks.find(s => s.subtask_id === 'server')?.subtask_sha, 'Completed subtask server commit preserved');
@@ -1273,10 +1295,7 @@ try {
   await mcpClient.close();
   console.log('\nALL ROUND 4 STABILITY E2E SCENARIOS PASSED (Migration 015 + Section 6.1–6.5 + Scenarios J–Q + R19–R24)');
 } finally {
-  for (const ch of activeChildren) {
-    try { ch.kill('SIGKILL'); } catch { /* ignore */ }
-  }
-  activeChildren.clear();
+  await cleanupActiveChildren();
   if (server) await new Promise<void>(r => server!.close(() => r()));
   for (const d of tempDirs) rmSync(d, { recursive: true, force: true });
   await connection.client.unsafe(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`).catch(() => {});
