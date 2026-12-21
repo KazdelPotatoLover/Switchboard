@@ -3,6 +3,7 @@ import { assertGitBoundary, boundaryReady, capsule } from './isolation.js';
 import { observe, policyGap } from './evidence.js';
 import { collect, currentRecords } from './collect.js';
 import { previousAudit } from './state-reconstruct.js';
+import { requiresPolicy } from '../domain/acceptance.js';
 import { isDeepStrictEqual } from 'node:util';
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
@@ -712,6 +713,15 @@ export class OrchestrationEngine {
         }
 
         const prevAllowed = [...journal.allowed_write_paths];
+        const upgrade=!journal.acceptance_contract && !!cmd.correction.acceptance_contract;
+        const oldVersions={goal:journal.requirement_version,task:journal.task_definition_version};
+        if (upgrade && (!cmd.correction.confirm_upgrade || !cmd.correction.conversation_key || !cmd.reason?.trim() || !this.reporter || !lease || journal.template==='parallel_split')) {
+          markControlCommandOutcome(repoRoot,journal.run_id,cmd.id,'rejected','升级须在原对话确认并连接服务端，受限并行不支持');
+          journal.state='waiting_input';
+          journal.waiting_reason='需要原对话确认升级';
+          saveRunJournal(repoRoot,journal);
+          return 'waiting_input';
+        }
         const prevScopePolicy = journal.scope_policy ? { ...journal.scope_policy } : undefined;
         if (cmd.correction.allowed_write_paths?.length) {
           // F1/F4/R20/R21: Strictly intersect user-revised authorization with LATEST local workspace policy;
@@ -764,6 +774,7 @@ export class OrchestrationEngine {
             try {
               if (journal.acceptance_contract && (!cmd.reason || !cmd.correction.conversation_key || cmd.correction.prohibited_changes?.some(s=>!['no_push','no_merge'].includes(s)))) throw new Error('需要原会话、理由及可验证的限制');
               const updated = await this.reporter.applyServerCorrection({
+                confirmUpgrade:upgrade,
                 conversationKey: cmd.correction.conversation_key,
                 contract: cmd.correction.acceptance_contract ?? journal.acceptance_contract,
                 goalId: requirement.goal_id,
@@ -782,6 +793,13 @@ export class OrchestrationEngine {
               journal.requirement_version = requirement.requirement_version;
               journal.acceptance_contract = requirement.acceptance_contract;
               journal.task_definition_version = requirement.task_definition_version ?? lease.definition_version;
+              if (upgrade) {
+                if (!journal.acceptance_contract) throw new Error('服务端不支持 v2');
+                assertGitBoundary(repoRoot);
+                appendRunEvent(journal,'acceptance.upgraded','user_control',{previous:oldVersions,requirement_version:journal.requirement_version,
+                  task_definition_version:journal.task_definition_version,candidate_sha:journal.candidate_sha});
+                if (!journal.steps.some(s=>['implementing','repairing'].includes(s.phase))) observe(journal,'start');
+              }
             } catch (err) {
               // R05 #10: NEVER silently continue with the old objective when correction fails to sync (e.g. STALE_VERSION conflict)!
               const reason = err instanceof Error ? err.message : String(err);
@@ -824,7 +842,7 @@ export class OrchestrationEngine {
         });
         saveRunJournal(repoRoot, journal);
         await this.safeSync(journal).catch(() => {});
-        if (cmd.correction.replan !== false) shouldReplan = true;
+        if (journal.acceptance_contract || cmd.correction.replan !== false) shouldReplan = true;
         continue;
       }
 
@@ -1354,7 +1372,7 @@ export class OrchestrationEngine {
       }
       saveRunJournal(repoRoot, j);
 
-      if (nextPolicy.effective_empty) {
+      if (nextPolicy.effective_empty && j.template!=='audit_only') {
         return {
           ok: false,
           reason: `Effective write scope is empty at ${stageLabel} after intersecting persisted run permissions [${nextPolicy.authorized_paths.join(', ')}] with current workspace allowlist/denylist.`,
@@ -1868,7 +1886,7 @@ export class OrchestrationEngine {
         const intersectedScope = [...startScopePolicy.effective_paths];
         if (!latestWsStart.ok) {
           scopeBlockedReason = latestWsStart.reason;
-        } else if (startScopePolicy.effective_empty) {
+        } else if (startScopePolicy.effective_empty && templateName!=='audit_only') {
           scopeBlockedReason = 'Effective write scope is empty at startup after applying workspace allowlist/denylist.';
         }
 
@@ -2019,6 +2037,7 @@ export class OrchestrationEngine {
       }
 
       if (resumeEarlyStop) return resumeEarlyStop;
+      if (entry.mode==='resume' && requirement.acceptance_contract && !journal.acceptance_contract) throw new AdapterError('policy_blocked','旧运行未确认升级，不允许接管');
       if (journal.acceptance_contract && !requirement.acceptance_contract) throw new AdapterError('policy_blocked','不能丢弃已有强制规则');
       if (requirement.acceptance_contract) {
         assertGitBoundary(repoRoot);
@@ -2147,8 +2166,10 @@ export class OrchestrationEngine {
       };
 
       // R10 + R20 + R21: Block immediately if narrowed effective write scope became empty or config is unreadable!
+      const missingContract=()=>!journal!.acceptance_contract && requiresPolicy([requirement.objective,...requirement.acceptance.map(a=>a.text),...requirement.prohibited_changes]);
+      if (missingContract()) return await pauseForUser('缺少 v2 规则，禁止以普通工作树执行或追认旧记录');
       if (journal.acceptance_contract && templateName==='parallel_split') return await pauseForUser('隔离环境未适配并行集成，禁止派发');
-      if (journal.acceptance_contract && !template.steps.every(s=>['planning','plan_review','implementing','testing','code_review'].includes(s))) return await pauseForUser('隔离模板不支持');
+      if ((journal.acceptance_contract || templateName==='audit_only') && !isDeepStrictEqual(template.steps,DEFAULT_TEMPLATES[templateName].steps)) return await pauseForUser('隔离模板不支持');
       if (scopeBlockedReason) {
         return await pauseForUser(scopeBlockedReason, 'waiting_input');
       }
@@ -2387,6 +2408,7 @@ export class OrchestrationEngine {
           const currentTaskVer = requirement.task_definition_version ?? journal!.task_definition_version;
           const isManaged = latest.change.lifecycle === 'managed' && latest.change.task_acceptance.length > 0;
           const latestAcceptanceTexts = isManaged ? latest.change.task_acceptance : latest.goal.acceptance;
+          if (!!latest.change.acceptance_contract!==!!journal!.acceptance_contract) return {stop:await pauseForUser('验收协议发生变化，原对话确认后才能升级，禁止降级')};
           const acceptanceChanged =
             latestAcceptanceTexts.length !== requirement.acceptance.length ||
             latestAcceptanceTexts.some((txt, idx) => requirement.acceptance[idx]?.text !== txt);
@@ -2488,6 +2510,8 @@ export class OrchestrationEngine {
       }
 
       mainLoop: while (true) {
+        if (missingContract()) return await pauseForUser('缺少 v2 规则，禁止以普通工作树执行或追认旧记录');
+        if (journal.acceptance_contract && !journal.events.some(e=>e.event_type==='policy.start' && e.source==='local_executor')) return await pauseForUser('缺少历史证据：旧候选没有执行前记录，不追认；需决定是否受控重做');
         if (journal.acceptance_contract && templateName==='parallel_split') return await pauseForUser('隔离环境未适配并行集成，禁止派发');
         const check = await checkFenceOrControl();
         if (typeof check === 'object') return check.stop;
@@ -3004,6 +3028,7 @@ export class OrchestrationEngine {
             completed_at: null,
           };
           journal.steps.push(testStep);
+          appendRunEvent(journal,'step.started','local_executor',{step_id:testStep.id,phase:'testing',attempt:testStep.attempt});
           saveRunJournal(repoRoot, journal);
           await this.safeSync(journal, testStep);
 

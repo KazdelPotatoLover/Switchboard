@@ -1799,7 +1799,7 @@ function renderOrchestrationDrawer(body) {
       card.append(head);
 
       const cur = run.current_step;
-      const curModel = cur ? stepModelLabel(cur, cur.reconnecting) : '等待步骤';
+      const curModel = cur ? (cur.status==='running' && !cur.reconnecting ? '当前 · ' : '最近 · ')+stepModelLabel(cur, cur.reconnecting) : '等待步骤';
       card.append(el("p", "small muted", `当前阶段：${cur ? (orchStateLabels[cur.phase] ?? cur.phase) : "-"} · 模型：${curModel} · 返修：${run.repair_count} 次`));
       if (run.latest_audit_verdict) {
         const verdict = {pass:'通过',changes_requested:'退回修复',missing_evidence:'缺少证据',policy_violation:'疑似违反限制，待核实',needs_input:'需要业务决定'};
@@ -1852,7 +1852,25 @@ function renderOrchestrationDrawer(body) {
     const observed = { startup: '启动客户端', initialize: '初始化协议', session: '创建会话并核实模型', waiting: '等待模型响应',
       output: '收到模型输出', reading: '收到文件读取或搜索事件', tool: '收到工具调用', tool_result: '收到工具结果',
       permission_denied: '工具权限被拒绝', tool_failed: '工具执行失败', retry: '准备重试' };
-    for (const s of detail.steps ?? []) {
+    const entries=detail.events ?? [];
+    const steps=detail.steps ?? [];
+    const rounds=entries.filter(e=>e.event_type==='evidence.collecting').length;
+    detailSec.append(el('p','small muted','补证 '+rounds+' 次 · '+(r.state==='finalizing'?'等待同步':orchStateLabels[r.state] ?? r.state)));
+    const eventIndex=new Map(entries.flatMap((e,i)=>e.event_type==='step.started' ? [[e.payload.step_id,i]] : []));
+    const timeline=steps.map(step=>({step,at:Date.parse(step.started_at),order:eventIndex.get(step.id)}));
+    for (const [order,event] of entries.entries()) {
+      if (event.event_type.startsWith('evidence.') || event.event_type==='run.budget_changed') timeline.push({event,order,at:Date.parse(event.created_at)});
+    }
+    timeline.sort((a,b)=>a.order!=null && b.order!=null ? a.order-b.order : a.at-b.at);
+    for (const {step:s,event} of timeline) {
+      if (event) {
+        const p=event.payload;
+        const labels={'evidence.collecting':'正在补证','evidence.added':'新增清单','evidence.unchanged':'材料未变','evidence.unavailable':'缺少历史证据'};
+        const txt=event.event_type==='run.budget_changed' ? '预算生效 · 模型任务 '+(p.max_model_tasks ?? p.current?.max_model_tasks ?? '未知')+' · 分钟 '+(p.max_minutes ?? p.current?.max_minutes ?? '未知') :
+          '执行器 · 第 '+p.round+' 轮 · '+(labels[event.event_type] ?? '待核对')+' · '+(p.candidate_sha?.slice(0,12) ?? '未知')+' · '+formatDurationMs(p.duration_ms);
+        stepList.append(el('p','orch-step-card',txt));
+        continue;
+      }
       const sc = el("div", `orch-step-card ${s.status}`);
       const sh = el("div", "list-card-head");
       const actualLabel = stepModelLabel(s, s.artifact_summary?.reconnecting);
@@ -1863,6 +1881,8 @@ function renderOrchestrationDrawer(body) {
       sc.append(sh);
       sc.append(el("p", "small muted", `角色：${s.role} · 渠道：${s.provider_id} · 模型：${actualLabel} · 耗时：${formatDurationMs(s.duration_ms)}`));
       const progress = s.artifact_summary ?? {};
+      sc.append(el('p','small muted','结论来源：'+(s.phase==='testing'?'执行器':s.model_verified?'模型（身份已核实）':'模型（身份未核实）')));
+      if (!s.usage && s.phase!=='testing') sc.append(el('p','small muted','用量未知'));
       const history = (detail.events ?? []).filter(e => e.payload?.step_id === s.id);
       const retries = history.filter(e => e.event_type === 'step.retry');
       const lastActivity = progress.last_activity_at ?? history.filter(e => e.payload.last_activity_at).at(-1)?.payload.last_activity_at;
@@ -1883,7 +1903,7 @@ function renderOrchestrationDrawer(body) {
       }
       if (s.phase === "testing" && Array.isArray(s.artifact_summary?.commands)) {
         for (const cmd of s.artifact_summary.commands) {
-          sc.append(el("p", "orch-mono", `${cmd.passed ? "✓" : "✕"} ${cmd.command_id} (${cmd.command_display}) exit=${cmd.exit_code ?? "err"} ${formatDurationMs(cmd.duration_ms)}`));
+          sc.append(el("p", "orch-mono", `${cmd.passed ? "✓" : "✕"} ${cmd.command_id} exit=${cmd.exit_code ?? "err"} ${formatDurationMs(cmd.duration_ms)}`));
         }
       }
       if (s.phase === "code_review" && s.artifact_summary?.verdict) {

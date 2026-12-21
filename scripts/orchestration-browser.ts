@@ -198,6 +198,7 @@ try {
   assert.ok(runsText.includes('已完成交付'), 'Expected completed state badge');
   assert.ok(runsText.includes('重试 1 次：stream_eof'), '缺少重试原因');
   assert.ok(runsText.includes('最近有效活动'), '缺少真实活动时间');
+  assert.ok(runsText.includes('结论来源：执行器') && runsText.includes('补证 0 次'), '时间线须区分模型判断和执行器事实');
   assert.ok(!runsText.includes(repo), 'UI must never display local absolute worktree path');
 
   // Switch to Config subtab

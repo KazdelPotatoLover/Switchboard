@@ -70,6 +70,7 @@ export const schemas = {
     session_id: id.optional(),
   }).strict(),
   switchboard_update_intent: z.object({ ...mutation,
+    confirm_upgrade:z.literal(true).optional(),
     conversation_key: id.optional(), acceptance_contract: contractSchema.optional(), correction_reason: text.max(500).optional(),
     goal_id: id,
     expected_version: z.number().int().positive(),
@@ -174,6 +175,7 @@ export const schemas = {
   switchboard_search_findings: z.object({ query: z.string().trim().min(1).max(200).optional(), project_id: id.optional(), goal_id: id.optional(), change_id: id.optional(), finding_id: id.optional(),
     kind: findingKind.optional(), cursor: z.string().max(300).optional(), limit: z.number().int().min(1).max(50).default(20) }).strict(),
   switchboard_report_run: z.object({
+    acceptance_protocol:z.literal(2).optional(),
     evidence:z.array(boundEvidenceSchema).min(1).max(256).optional(),
     ...mutation,
     operation: z.enum(['register', 'inspect', 'resume', 'update', 'complete', 'attach_memory_session']),

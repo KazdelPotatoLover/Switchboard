@@ -467,6 +467,25 @@ try {
     assert.equal(records.length,4);
     assert.ok(records.every(r=>r.record.candidate_sha===j.candidate_sha));
   } finally { await good.dispose(); }
+  const oldConversation=randomUUID();
+  const legacy=await mcpCall<{goal:{id:string;version:number;definition_version:number};change:{id:string;version:number}}>(entryClient,'switchboard_begin_work',{
+    request_id:randomUUID(),conversation_key:oldConversation,intent_key:randomUUID(),project_id:projectId,title:'旧任务',objective:'维护旧功能',acceptance:['功能'],likely_scope:['src'],
+  });
+  const correction={goal_id:legacy.goal.id,expected_version:legacy.goal.version,conversation_key:oldConversation,correction_reason:'明确新交付边界',
+    objective:'仅交付本地候选',acceptance_contract:defineAcceptance(['功能'],'本地候选',undefined,['src'])};
+  await assert.rejects(mcpCall(entryClient,'switchboard_update_intent',{...correction,request_id:randomUUID()}),/FORBIDDEN/);
+  const corrected=await mcpCall<{goal:{id:string;definition_version:number}}>(entryClient,'switchboard_update_intent',{
+    ...correction,request_id:randomUUID(),confirm_upgrade:true,
+  });
+  assert.equal(corrected.goal.id,legacy.goal.id);
+  assert.equal(corrected.goal.definition_version,legacy.goal.definition_version+1);
+  const updated=await mcpCall<{change:{id:string;acceptance_contract:{rules:unknown[]}}}>(entryClient,'switchboard_manage_work',{
+    request_id:randomUUID(),change_id:legacy.change.id,expected_version:legacy.change.version,task_acceptance:['功能'],goal_criteria_indices:[0],
+  });
+  assert.equal(updated.change.id,legacy.change.id);
+  assert.equal(updated.change.acceptance_contract.rules.length,3);
+  await assert.rejects(mcpCall(entryClient,'switchboard_report_run',{operation:'register',request_id:randomUUID(),run_id:randomUUID(),change_id:legacy.change.id,
+    template:'standard',base_sha:journal.base_sha}),/VERIFICATION_REQUIRED/);
   await entryClient.close();
   console.log('✓ C1/C3/T06/T07/T08: DB migration 011, single-active-run fencing, seq gap guard, atomic completion, ETag 304, privacy isolation, stats, and memory adoption verified');
 } finally {

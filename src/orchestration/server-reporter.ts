@@ -24,6 +24,10 @@ export type ServerLeaseHandle = {
 
 function publicEvent<T extends CurrentEventItem>(j: OrchestrationRunJournal, event:T) {
   if (!j.acceptance_contract) return event;
+  if (event.event_type==='run.budget_changed') {
+    const current=event.payload.current as Record<string,unknown> | undefined;
+    return {...event,payload:{max_model_tasks:current?.max_model_tasks,max_minutes:current?.max_minutes}};
+  }
   const { step_id, phase, attempt, duration_ms, candidate_sha, policy_version, round, result, control_version }=event.payload;
   return { ...event, payload:{ step_id, phase, attempt, duration_ms, candidate_sha, policy_version, round, result, control_version } };
 }
@@ -307,6 +311,7 @@ export interface OrchestrationServerReporter {
   applyServerCorrection(params: {
     conversationKey?: string;
     contract?: RequirementSnapshot['acceptance_contract'];
+    confirmUpgrade?:boolean;
     goalId: string;
     changeId: string;
     lease: ServerLeaseHandle;
@@ -760,6 +765,7 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
         goal: ServerRunInspection['goal'];
       }>('switchboard_report_run', {
         operation: 'register',
+        acceptance_protocol:2,
         run_id: journal.run_id,
         change_id: journal.change_id,
         session_id: lease.session_id,
@@ -952,6 +958,7 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
 
     const payload = {
       operation: 'resume',
+      acceptance_protocol:2,
       run_id: params.journal.run_id,
       change_id: params.journal.change_id,
       session_id: params.lease.session_id,
@@ -1238,6 +1245,7 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
   async applyServerCorrection(params: {
     conversationKey?: string;
     contract?: RequirementSnapshot['acceptance_contract'];
+    confirmUpgrade?:boolean;
     goalId: string;
     changeId: string;
     lease: ServerLeaseHandle;
@@ -1252,6 +1260,7 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
         goal_id: params.goalId,
         expected_version: params.lease.goal_version,
         ...(params.contract ? { conversation_key: params.conversationKey, acceptance_contract: params.contract, correction_reason: params.prohibitedConditions } : {}),
+        ...(params.confirmUpgrade ? {confirm_upgrade:true} : {}),
         ...(params.objective ? { objective: params.objective } : {}),
         ...(params.acceptance?.length ? { acceptance: params.acceptance } : {}),
       });

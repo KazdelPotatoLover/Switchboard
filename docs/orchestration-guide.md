@@ -7,6 +7,8 @@
 
 ## 1. 协同工作流概览
 
+v2 支持 standard、quick_fix；audit_only 只读，不能完成开放工作；parallel_split 未适配，注册或接管时拒绝。旧版 status 返回 legacy_diagnosis，不回填历史。明确确认后在原会话用 correct，附 confirm_upgrade=true、conversation_key、完整 acceptance_contract 和纠正理由；旧执行已经写过文件时保留旧候选和缺口，不将新策略倒推至过去。需重做时先由原用户决定。已完成历史仅按原版本展示。
+
 在接入本地桥接并启用协同配置后，你可以在自己常用的编程对话中直接说：
 
 > 「用协同模式修复登录超时，保持现有接口。」

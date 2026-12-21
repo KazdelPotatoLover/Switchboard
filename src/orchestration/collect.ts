@@ -29,7 +29,7 @@ export async function collect(j:Journal, records:BoundEvidence[], requests:NonNu
   if (!row) {
     row={key,round:rounds.length+1,requests:unique.map(([,r])=>r),result:'pending',started_at:new Date().toISOString()};
     rounds.push(row);
-    appendRunEvent(j,'evidence.collecting','local_executor',{round:row.round});
+    appendRunEvent(j,'evidence.collecting','local_executor',{round:row.round,candidate_sha:first.candidate_sha});
     await checkpoint();
   }
   if (stopped()) return '补证被中断';
@@ -56,7 +56,8 @@ export async function collect(j:Journal, records:BoundEvidence[], requests:NonNu
       }
     } catch { row.result='unavailable'; }
   }
-  appendRunEvent(j,'evidence.'+row.result,'local_executor',{round:row.round,result:row.result});
+  appendRunEvent(j,'evidence.'+row.result,'local_executor',{round:row.round,result:row.result,candidate_sha:first.candidate_sha,
+    duration_ms:row.started_at ? Math.max(0,Date.now()-Date.parse(row.started_at)) : undefined});
   await checkpoint();
   if (row.result!=='added') return '补证无新增事实或缺少历史证据，保留候选';
 }

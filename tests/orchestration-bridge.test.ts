@@ -107,6 +107,10 @@ describe('Bridge local orchestration tools (D1/D2/T06/T07/T10)', () => {
       const status = await bridge.handleCallTool('switchboard_run_status', { run_id: data1.run_id });
       expect(status.isError).toBeFalsy();
       expect((status.structuredContent as { data: { state: string } }).data.state).toBe('queued');
+      expect(status.structuredContent).toMatchObject({data:{legacy_diagnosis:{acceptance_version:1,history_verified:false,requires_confirmation:true}}});
+      const upgrade=await bridge.handleCallTool('switchboard_run_control',{run_id:data1.run_id,action:'correct',expected_control_version:1,
+        request_id:randomUUID(),correction:{acceptance_contract:{acceptance_version:2,rules:[],execution_policy:{}}}});
+      expect(upgrade.isError).toBe(true);
 
       // Switch implementer role model ("换 Helium 实现")
       const sw = await bridge.handleCallTool('switchboard_run_control', {

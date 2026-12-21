@@ -126,6 +126,21 @@ function makeTestConfig() {
 }
 
 describe('真实协议故障回归（仅模拟子进程）', () => {
+  it.each(['audit_only','quick_fix','parallel_split'] as const)('T21/A16：受限 %s',async template=>{
+    const repo=makeTempRepo(), cfg=makeTestConfig(), requirement=makeRequirement();
+    requirement.acceptance_contract=defineAcceptance(['功能'],'本地候选',undefined,template==='audit_only'?[]:['src'])!;
+    cfg.providers.antigravity!.isolated_stdio_module=MOCK_ACP;
+    cfg.providers.codex!.isolated_stdio_module=MOCK_CODEX;
+    if (template==='audit_only') cfg.test_commands[0]!.args=['-e','if (!require("fs").existsSync("src/app.ts")) process.exit(1)'];
+    const engine=new OrchestrationEngine(cfg);
+    try {
+      const {journal:j}=await engine.run({repoRoot:repo,requirement,template});
+      const expected={audit_only:['testing','code_review'],quick_fix:['planning','implementing','testing','code_review'],parallel_split:[]};
+      expect(j.steps.map(s=>s.phase),j.waiting_reason ?? '').toEqual(expected[template]);
+      expect(j.state).toBe(template==='quick_fix'?'completed':'waiting_input');
+      if(template==='parallel_split') expect(j.waiting_reason).toContain('并行');
+    } finally { await engine.dispose(); rmSync(repo,{recursive:true,force:true}); }
+  });
   it('A03：缺少强制隔离能力，派发次数为零', async () => {
     const repo = makeTempRepo();
     const requirement = makeRequirement();
@@ -159,12 +174,12 @@ describe('真实协议故障回归（仅模拟子进程）', () => {
       }
     } finally { await engine.dispose(); rmSync(repo,{recursive:true,force:true}); }
   });
-  it('T01：旧版三项共用 unit，恢复不能为同一缺口重复支付审计预算', async () => {
+  it('A15：旧版三项共用 unit，恢复不能为同一缺口重复支付审计预算', async () => {
     const repo = makeTempRepo();
     const cfg = makeTestConfig();
     cfg.test_commands[0]!.covers_all_criteria = true;
     const requirement = makeRequirement();
-    requirement.acceptance = ['新增 clamp', '补充测试', '不合并、不推送'].map((text,index) => ({ text,index }));
+    requirement.acceptance = ['新增 clamp', '补充测试', '保持兼容'].map((text,index) => ({ text,index }));
     const engine = new OrchestrationEngine(cfg, {
       antigravity: new AntigravityACPAdapter({ binary: process.execPath, args: [MOCK_ACP], env: {
         MOCK_ACP_EDIT_FILE: 'src/app.ts', MOCK_ACP_EDIT_CONTENT: 'export const fixed = true;',
@@ -173,6 +188,7 @@ describe('真实协议故障回归（仅模拟子进程）', () => {
     });
     try {
       const { journal: first } = await engine.run({ repoRoot: repo, requirement });
+      expect(getLocalRunStatus(repo,first.run_id)).toMatchObject({legacy_diagnosis:{history_verified:false,estimated_model_tasks:0}});
       expect(first.state).toBe('waiting_input');
       expect(first.steps.find(s => s.phase === 'testing')?.artifact_summary.criteria_evidence).toMatchObject(
         [0,1,2].map(criterion_index => ({ criterion_index, command_id: 'unit', passed: true })));
@@ -180,6 +196,17 @@ describe('真实协议故障回归（仅模拟子进程）', () => {
       expect(journal.steps.map(s => s.phase)).toEqual(['planning','plan_review','implementing','testing','code_review']);
       expect([first.budget_usage.model_tasks,journal.budget_usage.model_tasks,journal.state]).toEqual([4,4,'waiting_input']);
     } finally { await engine.dispose(); rmSync(repo, { recursive: true, force: true }); }
+  });
+  it('T01：旧版三项输入出现限制时不得进入普通工作树', async()=>{
+    const repo=makeTempRepo(),requirement=makeRequirement();
+    requirement.acceptance=['新增 clamp','补充测试','不合并、不推送'].map((text,index)=>({text,index}));
+    const mock=new ScriptedAdapter('antigravity','antigravity_acp',()=>{throw new Error('不得派发');});
+    const engine=new OrchestrationEngine(makeTestConfig(),{antigravity:mock});
+    try {
+      const {journal}=await engine.run({repoRoot:repo,requirement});
+      expect(journal.waiting_reason).toContain('v2');
+      expect(journal.steps).toHaveLength(0);
+    } finally { await engine.dispose();rmSync(repo,{recursive:true,force:true}); }
   });
   it.each(['停机未确认', '只读残留'])('%s：换执行器也不能绕过原运行保护', async mode => {
     const repo = makeTempRepo();

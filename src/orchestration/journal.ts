@@ -54,6 +54,7 @@ export const runControlCommandSchema = z.object({
   expected_control_version: z.number().int().positive(),
   reason: z.string().max(1000).optional(),
   correction: z.object({
+    confirm_upgrade:z.literal(true).optional(),
     conversation_key: z.uuid().optional(),
     acceptance_contract: contractSchema.optional(),
     objective: z.string().max(4000).optional(),

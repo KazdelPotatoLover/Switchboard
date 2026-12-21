@@ -18,11 +18,15 @@ export type AcceptanceRule = AcceptanceContract['rules'][number];
 const merge = /(?:不得|禁止|不要|不允许|不|no |do not |never )\s*(?:git )?(?:合并|merge)/ig;
 const push = /(?:不得|禁止|不要|不允许|不|no |do not |never )\s*(?:git )?(?:推送|push)/ig;
 const local = /本地候选|local candidate/i;
+export function requiresPolicy(texts:string[]) {
+  const all=texts.join(' ');
+  return local.test(all) || !!all.match(merge) || !!all.match(push) || /(?:no_merge|no_push|禁止执行|禁止写入|禁止联网|禁止发布|不得联网|不得发布|只改|仅修改)/i.test(all);
+}
 
 /** Text checks are a restrictive floor, not a general natural-language parser. */
 export function defineAcceptance(texts: string[], objective: string, supplied?: AcceptanceContract, paths: string[] = []) {
   const all = [objective,...texts].join(' ');
-  if (!supplied && !local.test(all) && !all.match(merge) && !all.match(push)) return null;
+  if (!supplied && !requiresPolicy([all])) return null;
   const required: AcceptanceRule[] = [];
   for (const [criterion_index,text] of texts.entries()) {
     if (text.match(merge)) required.push({ id: 'merge-'+criterion_index, criterion_index, kind:'execution_policy', check:'no_merge' });

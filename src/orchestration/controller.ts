@@ -46,6 +46,7 @@ export type LocalRunControlInput = {
   request_id: string;
   reason?: string;
   correction?: {
+    confirm_upgrade?:true;
     conversation_key?: string;
     acceptance_contract?: import('../domain/acceptance.js').AcceptanceContract;
     objective?: string;
@@ -270,7 +271,9 @@ export function getLocalRunStatus(cwd: string, runId?: string, sinceSeq = 0, con
   }
   const journal = loadRunJournal(cwd, runId);
   if (journal && (connection ? !matchesRunConnection(journal, connection) : journal.server_url)) throw new Error('IDENTITY_MISMATCH');
-  if (!journal) throw new Error(`RUN_NOT_FOUND: Run ${runId} was not found in local journals`);
+  if (!journal) throw new Error(`RUN_NOT_FOUND: Run ${runId} was not found in local journals; 历史材料不可再取`);
+  const terminal=['completed','cancelled','failed'].includes(journal.state);
+  const wrote=journal.steps.some(s=>['implementing','repairing'].includes(s.phase));
   const config = loadOrchestrationConfig(cwd, journal.config_path);
   const controls = loadControlQueue(cwd, runId);
   const active = journal.steps.filter(s => s.status === 'running' && s.run_epoch === journal.run_epoch);
@@ -296,6 +299,14 @@ export function getLocalRunStatus(cwd: string, runId?: string, sinceSeq = 0, con
     template: journal.template,
     state: journal.state,
     sync_pending:!!journal.pending_completion || journal.events.some(e=>!e.synced),
+    legacy_diagnosis:journal.acceptance_contract ? undefined : {
+      acceptance_version:1,history_verified:false,requires_confirmation:!terminal,
+      reusable:journal.steps.filter(s=>s.status==='completed').map(s=>s.phase),
+      reusable_as:'仅供追溯；定义变化后不沿用批准', missing:['policy_interval','rule_bindings'],
+      affected_permissions:['merge','push','workspace_write'], candidate_sha:journal.candidate_sha,
+      estimated_model_tasks:terminal || wrote ? 0 : ({standard:4,quick_fix:3,audit_only:1,parallel_split:null})[journal.template],
+      action:terminal?'保留原版本':wrote?'历史不可追认；升级仅记录缺口，受控重做需另行决定':'原会话明确确认并重新验证',
+    },
     run_epoch: journal.run_epoch,
     control_version: journal.control_version,
     requirement_version: journal.requirement_version,
@@ -372,6 +383,12 @@ export function applyLocalRunControl(input: LocalRunControlInput) {
     throw new Error('POLICY_BLOCKED: Subagents are forbidden from invoking orchestration control actions');
   }
 
+  if (input.action==='correct' && input.correction?.acceptance_contract) {
+    const prior=loadRunJournal(input.cwd,input.run_id);
+    if (!prior?.acceptance_contract && (!input.correction.confirm_upgrade || !input.reason?.trim() || !input.correction.conversation_key)) {
+      throw new Error('UPGRADE_CONFIRMATION_REQUIRED: 先查看旧运行诊断，再由原对话确认');
+    }
+  }
   const { journal, command, duplicate } = enqueueRunControlCommand(input.cwd, input.run_id, {
     id: input.request_id,
     action: input.action,

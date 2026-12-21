@@ -514,6 +514,7 @@ export class CollaborationService {
         try { contract = defineAcceptance(data.acceptance ?? g.acceptance, data.objective ?? g.objective, data.acceptance_contract ?? g.acceptance_contract ?? undefined); }
         catch { throw new DomainError('INVALID_ACCEPTANCE','纠正后需要完整一致的规则'); }
         if (contract && (data.conversation_key !== g.conversation_key || !data.correction_reason)) throw new DomainError('FORBIDDEN','需要原会话及纠正理由',403);
+        if (!g.acceptance_contract && contract && !data.confirm_upgrade) throw new DomainError('FORBIDDEN','旧定义升级须明确确认',403);
         if (g.acceptance_contract && contract?.execution_policy.allowed_write_paths.some(p => !g.acceptance_contract!.execution_policy.allowed_write_paths.some(base => p===base || p.startsWith(base+'/')))) throw new DomainError('FORBIDDEN','不能扩大原始写入授权',403);
         const definitionChanged = canonical(contract)!==canonical(g.acceptance_contract) || (data.acceptance !== undefined && JSON.stringify(data.acceptance) !== JSON.stringify(g.acceptance)) || (data.objective !== undefined && data.objective !== g.objective);
         const [goal] = await db.update(t.goals).set({

@@ -82,6 +82,7 @@ const LOCAL_ORCHESTRATION_TOOLS: Tool[] = [
             objective: { type: 'string' },
             acceptance: { type: 'array', items: { type: 'string' } },
             conversation_key: { type: 'string' },
+            confirm_upgrade: { type: 'boolean', description: '仅用户看过旧记录诊断并确认升级后设为 true' },
             acceptance_contract: { type: 'object', description: '完整的版本 2 验收定义' },
             allowed_write_paths: { type: 'array', items: { type: 'string' } },
             prohibited_changes: { type: 'array', items: { type: 'string' } },

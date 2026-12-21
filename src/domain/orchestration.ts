@@ -188,6 +188,11 @@ export class OrchestrationDomain {
     }
 
     // ---- REGISTER: claim single active run slot & return authoritative change + goal ----
+    if ((change.acceptance_contract || goal.acceptance_contract) && ['register','resume'].includes(rawInput.operation)) {
+      if (rawInput.acceptance_protocol!==2 || rawInput.template==='parallel_split') {
+        throw new DomainError('VERIFICATION_REQUIRED','需要兼容 v2 的串行执行器；受限并行尚不支持',409);
+      }
+    }
     if (rawInput.operation === 'register') {
       if (rawInput.state === 'completed') {
         throw new DomainError('VALIDATION_ERROR', 'register cannot mark a workflow run completed', 400);
@@ -309,6 +314,7 @@ export class OrchestrationDomain {
 
     // ---- RESUME: ONLY explicit resume operation may advance run_epoch by +1 ----
     if (rawInput.operation === 'resume') {
+      if (change.acceptance_contract && existing.template==='parallel_split') throw new DomainError('VERIFICATION_REQUIRED','受限并行不能接管',409);
       if (rawInput.run_epoch !== existing.run_epoch + 1) {
         throw new DomainError(
           'INVALID_RUN_EPOCH',
