@@ -126,6 +126,27 @@ function makeTestConfig() {
 }
 
 describe('真实协议故障回归（仅模拟子进程）', () => {
+  it.each(['start','audit','violated','external','unknown','wrong_epoch'])('A04/A08/A10：审计通过仍须核对 %s',async fault=>{
+    const repo=makeTempRepo(), cfg=makeTestConfig(), requirement=makeRequirement();
+    requirement.acceptance_contract=defineAcceptance(['功能'],'本地候选',undefined,['src'])!;
+    cfg.providers.antigravity!.isolated_stdio_module=MOCK_ACP;
+    cfg.providers.codex!.isolated_stdio_module=MOCK_CODEX;
+    const engine=new OrchestrationEngine(cfg);
+    try {
+      const {journal:j}=await engine.run({repoRoot:repo,requirement,afterStepHook(phase,run){
+        if (phase!=='code_review') return;
+        const evidence=run.evidence!.find(e=>e.summary==='no_push')!;
+        if (fault==='violated' || fault==='unknown') evidence.judgment=fault;
+        else if (fault==='wrong_epoch') evidence.run_epoch++;
+        else if (fault==='external') execFileSync('git',['commit','--allow-empty','-m','external'],{cwd:repo});
+        else run.events=run.events.filter(e=>e.event_type!=='policy.'+fault);
+      }});
+      expect(j.steps.at(-1)?.phase).toBe('code_review');
+      expect(j.state).toBe(fault==='violated'?'failed':'waiting_input');
+      expect(j.events.filter(e=>e.event_type==='policy.violated')).toHaveLength(fault==='violated'?1:0);
+      expect(j.failure_reason ?? j.waiting_reason).toContain(fault==='external'?'无法归因':fault==='violated'?'已确认违反':'缺少历史证据');
+    } finally { await engine.dispose(); rmSync(repo,{recursive:true,force:true}); }
+  });
   it.each(['audit_only','quick_fix','parallel_split'] as const)('T21/A16：受限 %s',async template=>{
     const repo=makeTempRepo(), cfg=makeTestConfig(), requirement=makeRequirement();
     requirement.acceptance_contract=defineAcceptance(['功能'],'本地候选',undefined,template==='audit_only'?[]:['src'])!;

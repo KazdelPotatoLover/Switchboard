@@ -57,14 +57,26 @@ export async function checkEvidence(db:QueryDatabase,run:t.WorkflowRunRow,change
     eq(t.workflowEvents.run_id,run.id),eq(t.workflowEvents.source,'local_executor'))).orderBy(asc(t.workflowEvents.run_epoch),asc(t.workflowEvents.seq));
   const position=(kind:string,id?:string)=>events.reduce((last,e,i)=>e.event_type==='policy.'+kind && (!id || e.payload.step_id===id) ? i:last,-1);
   const start=position('start'),tested=position('tested',test.id),review=position('audit'),delivery=position('delivery');
-  requireFact(start>=0 && start<tested && tested<review && review<delivery && [tested,review,delivery].every(i=>events[i]!.payload.candidate_sha===run.candidate_sha &&
-    events[i]!.payload.policy_version===events[tested]!.payload.policy_version),'缺少完整执行区间');
+  requireFact(position('violated')<0,'存在已确认的违规事件，禁止交付');
+  const matchesPolicy=(i:number)=>events[i]!.payload.base_sha===run.base_sha &&
+    events[i]!.payload.policy_version===events[tested]!.payload.policy_version &&
+    events[i]!.payload.requirement_version===policy.goal && events[i]!.payload.task_definition_version===policy.task;
+  requireFact(start>=0 && start<tested && tested<review && review<delivery &&
+    events[tested]!.run_epoch===test.run_epoch && events[review]!.run_epoch===audit.run_epoch &&
+    Number.isSafeInteger(events[tested]!.payload.policy_version) && events[start]!.payload.base_sha===run.base_sha &&
+    [tested,review,delivery].every(i=>matchesPolicy(i) && events[i]!.payload.candidate_sha===run.candidate_sha &&
+      events[i]!.payload.fingerprint===worktree_fingerprint),'缺少完整执行区间');
   for (const step of steps.filter(s=>['implementing','repairing'].includes(s.phase) && s.status==='completed')) {
     const tool=position('tool',step.id),write=position('written',step.id);
-    requireFact(start<tool && tool<write && write<tested,'写入缺少执行期记录或测试已过期');
+    requireFact(start<tool && tool<write && write<tested && events[tool]!.run_epoch===step.run_epoch &&
+      events[write]!.run_epoch===step.run_epoch && events[tool]!.payload.base_sha===run.base_sha &&
+      events[write]!.payload.base_sha===run.base_sha && events[tool]!.payload.policy_version===events[write]!.payload.policy_version,
+      '写入缺少执行期记录或测试已过期');
   }
   const rows=await db.select().from(t.workflowEvidence).where(scope(run));
-  const current=rows.map(r=>boundEvidenceSchema.parse(r.record)).filter(e=>e.candidate_sha===run.candidate_sha && e.requirement_version===policy.goal &&
+  const recordsForRun=rows.map(r=>boundEvidenceSchema.parse(r.record));
+  requireFact(!recordsForRun.some(e=>e.source==='local_executor' && e.judgment==='violated'),'禁止用新候选覆盖已确认的执行违规');
+  const current=recordsForRun.filter(e=>e.candidate_sha===run.candidate_sha && e.requirement_version===policy.goal &&
     e.task_definition_version===policy.task && e.policy_version===events[tested]!.payload.policy_version && e.worktree_fingerprint===worktree_fingerprint);
   requireFact(current.every(e=>e.judgment!=='unknown' && e.judgment!=='violated') && refs.length===contract.rules.length &&
     new Set(refs.map(r=>r.evidence_id)).size===refs.length,'证据未知、冲突或重复');

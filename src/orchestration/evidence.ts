@@ -22,6 +22,7 @@ export function policyGap(j: Journal, repo: string, report: TestReportArtifact |
       step_id:breach.step_id,candidate_sha:breach.candidate_sha,result:breach.summary,first_at:breach.start});
     return '已确认违反限制：'+breach.summary+'；保留候选并停止交付';
   }
+  if (j.events.some(e=>e.event_type==='policy.violated' && e.source==='local_executor')) return '已确认违反限制：存在执行器违规记录，禁止交付';
   const start=j.events.find(e=>e.event_type==='policy.start' && e.source==='local_executor');
   const writes=j.steps.filter(s=>['implementing','repairing'].includes(s.phase) && s.status==='completed');
   const gap='缺少历史证据：从派发到停机的隔离记录不完整；保留候选，需确认后重新受控执行';
@@ -32,6 +33,13 @@ export function policyGap(j: Journal, repo: string, report: TestReportArtifact |
   if (writes.some(s=>!saw('tool',s.id) || !saw('written',s.id))) return gap;
   const test = j.steps.filter(s=>s.phase==='testing').at(-1);
   if (!test || !saw('tested',test.id) || test.candidate_sha!==report.candidate_sha || test.input_version!==j.requirement_version || test.task_definition_version!==j.task_definition_version) return gap;
+  const tested=events.find(e=>e.event_type==='policy.tested' && e.payload.step_id===test.id && e.source==='local_executor');
+  const follows=(a:typeof start,b:typeof start)=>a.run_epoch>b.run_epoch || (a.run_epoch===b.run_epoch && a.seq>b.seq);
+  const bound=(event:typeof start)=>event.payload.candidate_sha===report.candidate_sha && event.payload.fingerprint===report.worktree_fingerprint &&
+    event.payload.policy_version===j.scope_policy?.policy_version && event.payload.requirement_version===j.requirement_version &&
+    event.payload.task_definition_version===j.task_definition_version && event.payload.base_sha===j.base_sha && event.run_epoch<=j.run_epoch;
+  if (!tested || !follows(tested,start) || !bound(tested)) return gap;
+  if (delivery && !events.some(e=>e.event_type==='policy.audit' && e.source==='local_executor' && follows(e,tested) && bound(e))) return gap;
   try {
     assertGitBoundary(j.worktree_path,j.candidate_branch);
     const head=execFileSync('git',['rev-parse','HEAD'],{cwd:repo,encoding:'utf8',timeout:3000}).trim();
@@ -42,7 +50,10 @@ export function policyGap(j: Journal, repo: string, report: TestReportArtifact |
     if (rule.kind==='functional' && !report.rule_results?.some(r=>r.rule_id===rule.id && r.status==='passed')) return '缺少功能验证：'+rule.id;
     const previous=j.evidence?.filter(r=>r.rule_id===rule.id && r.candidate_sha===report.candidate_sha && r.worktree_fingerprint===report.worktree_fingerprint && r.requirement_version===j.requirement_version && r.task_definition_version===j.task_definition_version && r.policy_version===j.scope_policy?.policy_version && r.summary!=='file_manifest');
     if (previous?.some(e=>e.judgment==='violated' || e.judgment==='unknown')) return gap;
-    if (previous?.some(e=>e.step_id===test.id)) continue;
+    if (previous?.some(e=>e.step_id===test.id && e.run_epoch<=j.run_epoch && e.project_id===j.project_id && e.change_id===j.change_id &&
+      e.run_id===j.run_id && e.base_sha===j.base_sha && !e.subtask_id && (rule.kind==='functional'
+        ? e.source==='test_runner' && e.summary==='functional' && e.judgment==='verified'
+        : e.source==='local_executor' && e.summary===rule.check && e.judgment===(rule.check==='write_scope'?'verified':'enforced')))) continue;
     if (delivery) return gap;
     const functional=rule.kind==='functional';
     (j.evidence??=[]).push(boundEvidenceSchema.parse({version:2, evidence_id:randomUUID(),rule_id:rule.id,step_id:test.id,

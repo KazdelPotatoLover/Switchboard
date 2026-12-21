@@ -1,9 +1,9 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { capsule, boundaryReady } from '../src/orchestration/isolation.js';
+import { assertGitBoundary, capsule, boundaryReady } from '../src/orchestration/isolation.js';
 import {
   cleanupRunWorktree,
   createCheckpointCommit,
@@ -27,6 +27,18 @@ function createTempGitRepo(): string {
 }
 
 describe('Git worktree & test execution isolation (B3)', () => {
+  it('A04：不导入未写入的挂载占位文件，拒绝活动钩子和路径别名',()=>{
+    const repo=createTempGitRepo();
+    try {
+      const box=capsule(repo,['src/new.ts'],[]);
+      try { box.importFiles(); } finally { box.close(); }
+      expect(existsSync(join(repo,'src/new.ts'))).toBe(false);
+      symlinkSync('index.ts',join(repo,'src/alias.ts'));
+      expect(()=>capsule(repo,['src/alias.ts'],[])).toThrow();
+      writeFileSync(join(repo,'.git/hooks/pre-commit'),'exit 1');
+      expect(()=>assertGitBoundary(repo)).toThrow(/钩子/);
+    } finally { rmSync(repo,{recursive:true,force:true}); }
+  });
   it('A03/A04：未配置拒绝写入；隔离副本不共享 Git、凭据、网络或越界路径', () => {
     expect(boundaryReady(undefined)).toBe(false);
     if (process.platform!=='linux' || !boundaryReady('/usr/bin/node')) return;

@@ -19,6 +19,7 @@ import { migrate } from '../src/db/migrate.js';
 import { CollaborationService } from '../src/domain/service.js';
 import { createDefaultOrchestrationConfig } from '../src/orchestration/config.js';
 import { OrchestrationEngine } from '../src/orchestration/engine.js';
+import { appendRunEvent, enqueueRunControlCommand } from '../src/orchestration/journal.js';
 import { McpOrchestrationReporter } from '../src/orchestration/server-reporter.js';
 
 const MOCK_ACP = resolve('tests/helpers/mock-acp-server.mjs');
@@ -435,6 +436,88 @@ try {
     await assert.rejects(connection.client`INSERT INTO workflow_evidence(project_id,run_id,rule_id,evidence_id,record)
       VALUES (${randomUUID()},${next.run_id},'guard',${randomUUID()},'{}')`, { code: '23503' });
   } finally { await replay.dispose(); }
+  for (const fault of ['before_audit','before_import']) {
+    const work=await mcpCall<{change:{id:string}}>(entryClient,'switchboard_begin_work',{
+      ...intake,request_id:randomUUID(),conversation_key:randomUUID(),intent_key:randomUUID(),title:'断连测试',objective:'验证本地候选',
+    });
+    const inspect=reporter.inspectRun.bind(reporter),sync=reporter.syncRunUpdate.bind(reporter);
+    const engine=new OrchestrationEngine(cfg,undefined,reporter);
+    let disconnected=false,trigger=false;
+    try {
+      reporter.inspectRun=async args=>{
+        if (trigger) { disconnected=true; throw new Error('ECONNRESET: A09 before audit'); }
+        return inspect(args);
+      };
+      reporter.syncRunUpdate=async (journal,step,lease)=>{
+        if (fault==='before_import' && journal.state==='implementing' && journal.steps.some(s=>s.phase==='implementing' &&
+          journal.events.some(e=>e.event_type==='policy.tool' && e.payload.step_id===s.id))) {
+          disconnected=true;
+          throw new Error('ECONNRESET: A09 before import');
+        }
+        await sync(journal,step,lease);
+      };
+      const {journal}=await engine.run({repoRoot:repo,projectId,changeId:work.change.id,afterStepHook(phase){
+        if (fault==='before_audit' && phase==='testing') trigger=true;
+      }});
+      assert.ok(disconnected,fault);
+      assert.notEqual(journal.state,'completed',fault);
+      assert.ok(!journal.steps.some(s=>s.phase==='code_review'),fault);
+      if (fault==='before_import') assert.equal(execFileSync('git',['status','--porcelain'],{cwd:journal.worktree_path!,encoding:'utf8'}),'');
+    } finally { reporter.inspectRun=inspect; reporter.syncRunUpdate=sync; await engine.dispose(); }
+  }
+  for (const fault of ['pause','cancel','late_edit','violation'] as const) {
+    const work=await mcpCall<{change:{id:string}}>(entryClient,'switchboard_begin_work',{
+      ...intake,request_id:randomUUID(),conversation_key:randomUUID(),intent_key:randomUUID(),title:'事件屏障',objective:'manifest_probe',
+    });
+    const sync=reporter.syncRunUpdate.bind(reporter),complete=reporter.completeRunAtomically.bind(reporter);
+    const engine=new OrchestrationEngine(cfg,undefined,reporter);
+    let fired=false;
+    try {
+      reporter.syncRunUpdate=async (journal,step,lease)=>{
+        await sync(journal,step,lease);
+        if (fired) return;
+        if ((fault==='pause' || fault==='cancel') && journal.collections?.[0]?.result==='pending') {
+          fired=true;
+          enqueueRunControlCommand(repo,journal.run_id,{action:fault,id:randomUUID(),expected_control_version:journal.control_version,
+            reason:'A09 checkpoint',applied:false,created_at:new Date().toISOString()});
+        }
+        if (fault==='late_edit' && journal.state==='finalizing') {
+          fired=true;
+          writeFileSync(join(journal.worktree_path!,'src/app.ts'),'export const fixed = false; // stale');
+        }
+      };
+      reporter.completeRunAtomically=async p=>{
+        if (fault==='violation') {
+          fired=true;
+          appendRunEvent(p.journal,'policy.violated','local_executor',{result:'no_push',candidate_sha:p.journal.candidate_sha});
+          await sync(p.journal);
+        }
+        return complete(p);
+      };
+      const {journal}=await engine.run({repoRoot:repo,projectId,changeId:work.change.id});
+      assert.ok(fired,journal.waiting_reason ?? journal.failure_reason ?? fault);
+      assert.notEqual(journal.state,'completed',fault);
+      const inspection=await reporter.inspectRun({runId:journal.run_id,changeId:work.change.id});
+      assert.notEqual(inspection.change.status,'completed',fault);
+      if (fault==='pause' || fault==='cancel') {
+        assert.equal(journal.collections?.[0]?.result,'pending');
+        assert.equal(journal.budget_usage.model_tasks,4);
+        if (fault==='cancel') assert.equal(journal.state,'cancelled');
+        else {
+          await engine.dispose();
+          const restarted=new OrchestrationEngine(cfg,undefined,reporter);
+          try {
+            const {journal:next}=await restarted.resume({repoRoot:repo,runId:journal.run_id});
+            assert.equal(next.state,'completed',next.waiting_reason ?? next.failure_reason ?? fault);
+            assert.equal(next.collections?.length,1);
+            assert.equal(next.budget_usage.model_tasks,5);
+            assert.equal(next.steps.filter(s=>s.phase==='implementing').length,1);
+            assert.equal(next.steps.filter(s=>s.phase==='testing').length,1);
+          } finally { await restarted.dispose(); }
+        }
+      }
+    } finally { reporter.syncRunUpdate=sync; reporter.completeRunAtomically=complete; await engine.dispose(); }
+  }
   const okWork=await mcpCall<{change:{id:string}}>(entryClient,'switchboard_begin_work',{
     ...intake,request_id:randomUUID(),conversation_key:randomUUID(),intent_key:randomUUID(),title:'受控验证',objective:'验证本地候选',
   });

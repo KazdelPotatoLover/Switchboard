@@ -30,10 +30,15 @@ export function capsule(cwd: string, allow: string[], deny: string[], module?: s
   const root = mkdtempSync('/tmp/sb-copy-');
   const close = () => rmSync(root,{recursive:true,force:true});
   const protectedPaths = [...deny,'.git','.switchboard','.env'];
-  const safe = (p:string) => normalizeRepoRelativePath(cwd,p).ok && isPathWithinAllowedScopes(p,['.'],protectedPaths)
+  const canonical = (p:string) => {
+    const path = normalizeRepoRelativePath(cwd,p);
+    return path.ok && path.relPath===p;
+  };
+  const safe = (p:string) => canonical(p) && isPathWithinAllowedScopes(p,['.'],protectedPaths)
     && !/(^|\/)(\.env[^/]*|\.npmrc|\.netrc|\.git[^/]*|\.ssh|.*\.(pem|key))($|\/)/i.test(p);
   try {
     const original = new Map<string,Buffer>();
+    const placeholders = new Set<string>();
     const paths = execFileSync('git',['ls-files','--cached','--others','--exclude-standard','-z'],{cwd,encoding:'utf8',timeout:5000}).split('\0');
     for (const p of paths) {
       if (!p || !safe(p) || !existsSync(join(cwd,p))) continue;
@@ -50,6 +55,7 @@ export function capsule(cwd: string, allow: string[], deny: string[], module?: s
       if (!existsSync(target)) {
         mkdirSync(dirname(target),{recursive:true});
         writeFileSync(target,'');
+        placeholders.add(p);
       }
       args.push('--bind',target,join(cwd,p));
     }
@@ -62,14 +68,14 @@ export function capsule(cwd: string, allow: string[], deny: string[], module?: s
           if (item.isDirectory()) { visit(p); continue; }
           if (!item.isFile() || lstatSync(join(root,p)).nlink!==1) throw new Error('拒绝链接及特殊文件');
           const bytes = readFileSync(join(root,p));
-          if (original.get(p)?.equals(bytes)) continue;
+          if (original.get(p)?.equals(bytes) || (placeholders.has(p) && !bytes.length)) continue;
           if (!safe(p) || !isPathWithinAllowedScopes(p,allow,protectedPaths)) throw new Error('拒绝越界差异');
           changes.set(p,bytes);
         }
       }
       visit('');
       for (const [p,bytes] of original) {
-        if (!existsSync(join(root,p)) || !readFileSync(join(cwd,p)).equals(bytes)) throw new Error('源文件已变化或请求删除，不导入');
+        if (!existsSync(join(root,p)) || !canonical(p) || !lstatSync(join(cwd,p)).isFile() || !readFileSync(join(cwd,p)).equals(bytes)) throw new Error('源文件已变化或请求删除，不导入');
       }
       for (const [p,bytes] of changes) {
         const target = join(cwd,p);

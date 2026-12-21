@@ -28,6 +28,10 @@ function publicEvent<T extends CurrentEventItem>(j: OrchestrationRunJournal, eve
     const current=event.payload.current as Record<string,unknown> | undefined;
     return {...event,payload:{max_model_tasks:current?.max_model_tasks,max_minutes:current?.max_minutes}};
   }
+  if (event.event_type.startsWith('policy.')) {
+    const {step_id,candidate_sha,base_sha,fingerprint,policy_version,requirement_version,task_definition_version,result}=event.payload;
+    return {...event,payload:{step_id,candidate_sha,base_sha,fingerprint,policy_version,requirement_version,task_definition_version,result}};
+  }
   const { step_id, phase, attempt, duration_ms, candidate_sha, policy_version, round, result, control_version,category }=event.payload;
   return { ...event, payload:{ step_id, phase, attempt, duration_ms, candidate_sha, policy_version, round, result, control_version,category } };
 }
@@ -51,8 +55,8 @@ function publicDelivery(d:Record<string,unknown>|null) {
 function waitLabel(reason:string|null) {
   if (!reason) return null;
   if (reason.startsWith('已确认违反限制')) return '已确认违反限制';
-  if (reason.includes('隔离')) return '缺少隔离能力';
   if (reason.includes('缺少历史')) return '缺少历史证据';
+  if (reason.includes('隔离')) return '缺少隔离能力';
   if (reason.includes('user decision')) return '需要业务决定';
   if (reason.includes('补证')) return '补证未解决';
   return '等待本地核查';

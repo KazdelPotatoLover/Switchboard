@@ -943,6 +943,15 @@ export class OrchestrationEngine {
     };
     const effectiveWritePaths = params.allowedWritePaths ?? params.journal.allowed_write_paths;
     const isWriter = roleCfg.access_mode === 'workspace_write';
+    const checkWriteScope = () => {
+      if (!isWriter || !(this.defaultConfigPath || params.journal.config_path || existsSync(resolveOrchestrationConfigPath(params.repoRoot)))) return;
+      const latest = loadLatestWorkspaceScopePolicy(params.repoRoot, params.journal.config_path ?? this.defaultConfigPath);
+      if (!latest.ok || effectiveWritePaths.some(path => !intersectWriteScopes(effectiveWritePaths,
+        latest.policy.allowed_write_paths, latest.policy.deny_write_paths).includes(path)) ||
+        latest.policy.deny_write_paths.some(p => !(params.denyWritePaths ?? this.config.workspace.deny_write_paths).includes(p))) {
+        throw new AdapterError('policy_blocked', '写权限已变化，请重新核对工作范围');
+      }
+    };
     const publish = () => {
       if (!this.reporter || publishError) return;
       if (publishing) { publishPending = true; return; }
@@ -997,16 +1006,9 @@ export class OrchestrationEngine {
           if (mode === 'running') return;
           const issue = this.checkBudget(params.journal, params.startedMs, params.baseElapsedMs, true);
           if (issue) throw new AdapterError('quota_exhausted', issue);
-          if (isWriter && this.transientUnreachable) throw new AdapterError('policy_blocked', '服务端不可达');
+          if ((isWriter || params.journal.acceptance_contract) && this.transientUnreachable) throw new AdapterError('policy_blocked', '服务端不可达');
+          checkWriteScope();
           if (mode === 'retry') return;
-          if (isWriter && (this.defaultConfigPath || params.journal.config_path || existsSync(resolveOrchestrationConfigPath(params.repoRoot)))) {
-            const latest = loadLatestWorkspaceScopePolicy(params.repoRoot, params.journal.config_path ?? this.defaultConfigPath);
-            if (!latest.ok || effectiveWritePaths.some(path => !intersectWriteScopes(effectiveWritePaths,
-              latest.policy.allowed_write_paths, latest.policy.deny_write_paths).includes(path)) ||
-              latest.policy.deny_write_paths.some(p => !(params.denyWritePaths ?? this.config.workspace.deny_write_paths).includes(p))) {
-              throw new AdapterError('policy_blocked', '写权限已变化，请重新核对工作范围');
-            }
-          }
           params.journal.budget_usage.model_tasks++;
           step.usage = { ...step.usage, requests: Number(step.usage?.requests) + 1,
             unknown_usage_requests: Number(step.usage?.unknown_usage_requests) + 1 };
@@ -1073,6 +1075,19 @@ export class OrchestrationEngine {
           throw new AdapterError('policy_blocked','STOP_UNCONFIRMED');
         });
         if (isWriter) {
+          // A successful active update fences the lease, session, control and epoch at import.
+          // Unlike progress telemetry this write must fail closed on transport loss.
+          if (this.reporter) {
+            const j=params.journal;
+            const latest=await this.reporter.inspectRun({runId:j.run_id,changeId:j.change_id});
+            if (latest.goal.definition_version!==step.input_version || latest.change.definition_version!==step.task_definition_version ||
+                !isDeepStrictEqual(latest.change.acceptance_contract,j.acceptance_contract) || latest.run?.run_epoch!==step.run_epoch ||
+                latest.run.control_version!==j.control_version || latest.run.executor_session_id!==j.executor_session_id || latest.run.state!=='implementing') {
+              throw new AdapterError('policy_blocked','执行权限或定义已变化，未导入候选');
+            }
+            await this.reporter.syncRunUpdate(j,{...step});
+          }
+          checkWriteScope();
           if (this.liveControlSignal || this.fatalFenceError || this.livePolicyViolation || this.stopUnconfirmed || readPendingControlCommands(params.repoRoot,params.journal.run_id).length) throw new AdapterError('interrupted','控制状态已变化');
           assertGitBoundary(params.cwd,params.journal.candidate_branch ?? undefined);
           box.importFiles();
@@ -2123,6 +2138,18 @@ export class OrchestrationEngine {
       let lastTestReport: TestReportArtifact | null = null;
       let lastFailedTestReport: TestReportArtifact | null = null;
       let lastAudit: AuditArtifact | null = null;
+      const deliveryChanged = async (run: OrchestrationRunJournal, report: TestReportArtifact) => {
+        if (!run.acceptance_contract) return;
+        const gap=policyGap(run,repoRoot,report,true);
+        if (gap) return gap;
+        const fp=await computeWorktreeFingerprint(currentWorktree.worktree_path);
+        if (fp.dirty || fp.head_sha!==report.candidate_sha || fp.fingerprint!==report.worktree_fingerprint) {
+          return '候选在交付前变化，原测试与审计失效，需重新验证';
+        }
+        if (this.liveControlSignal || this.fatalFenceError || this.livePolicyViolation || readPendingControlCommands(repoRoot,run.run_id).length) {
+          return '交付前控制状态变化，等待重新核对';
+        }
+      };
       let lastChangesRequestedAudit: AuditArtifact | null = null;
       let lastChangedFiles: string[] = [];
       const implArtifacts: ImplementationArtifact[] = [];
@@ -2320,6 +2347,11 @@ export class OrchestrationEngine {
             (pc.task_definition_version === undefined || pc.task_definition_version === (requirement.task_definition_version ?? journal.task_definition_version));
           if (versionsValid && parsedTest?.success && parsedDelivery?.success) {
             await this.flushPendingMemoryWrites(repoRoot, journal, lease);
+            const changed=await deliveryChanged(journal,parsedTest.data);
+            if (changed) {
+              journal.pending_completion=null;
+              return await pauseForUser(changed);
+            }
             try {
               await this.reporter.completeRunAtomically({
                 journal,
@@ -2470,7 +2502,10 @@ export class OrchestrationEngine {
           await this.safeSync(journal!);
           return 'replan';
         } catch (err) {
-          if (isTransientReporterError(err)) return 'fresh';
+          if (isTransientReporterError(err)) {
+            if (!journal!.acceptance_contract) return 'fresh';
+            return { stop:await pauseForUser('服务端不可达，未确认当前授权和定义，暂停派发') };
+          }
           if (isFatalFenceError(err)) {
             this.fatalFenceError = err instanceof Error ? err : new Error(String(err));
             return { stop: await pauseForUser(`Execution authority lost before ${stageLabel}: ${this.fatalFenceError.message}`, 'recovery_required') };
@@ -3515,6 +3550,10 @@ export class OrchestrationEngine {
             stageLabel,
           });
           if (!scope.ok) return { ok: false as const, reason: scope.reason };
+          if (lastTestReport) {
+            const changed=await deliveryChanged(activeJournal,lastTestReport);
+            if (changed) return {ok:false as const,reason:changed};
+          }
           return { ok: true as const };
         };
 
@@ -3534,7 +3573,7 @@ export class OrchestrationEngine {
         if (lease && this.reporter && lastTestReport) {
           let serverConfirmed = false;
           for (let attempt = 0; attempt < 2 && !serverConfirmed; attempt++) {
-            if (attempt > 0) {
+            if (attempt > 0 || journal.acceptance_contract) {
               const retryScopeCheck = await verifyLatestCompletionScope(`pre-complete-retry-${attempt}`);
               if (!retryScopeCheck.ok) {
                 journal.pending_completion = null;
