@@ -5,7 +5,7 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readConnection } from '../client/connection.js';
 import { canonical } from '../domain/contracts.js';
-import { intersectWriteScopes, loadOrchestrationConfig, sanitizeConfigForWeb, type OrchestrationConfig } from './config.js';
+import { buildInitialScopePolicy, loadOrchestrationConfig, sanitizeConfigForWeb, type OrchestrationConfig } from './config.js';
 import {
   enqueueRunControlCommand,
   findActiveLocalRunForChange,
@@ -140,6 +140,7 @@ export function launchLocalOrchestrationRun(
   const runId = randomUUID();
   const nowIso = new Date().toISOString();
 
+  const initialScopePolicy = buildInitialScopePolicy(undefined, config.workspace.allowed_write_paths, config.workspace.deny_write_paths);
   const journal: OrchestrationRunJournal = {
     version: 1,
     run_id: runId,
@@ -179,8 +180,12 @@ export function launchLocalOrchestrationRun(
     budget: { ...config.budgets },
     budget_usage: { model_tasks: 0, plan_revisions: 0, repairs: 0, elapsed_ms: 0 },
     role_overrides: { ...(input.role_overrides ?? {}) },
-    allowed_write_paths: intersectWriteScopes([], config.workspace.allowed_write_paths, config.workspace.deny_write_paths),
+    config_path: input.config_path,
+    scope_policy: initialScopePolicy,
+    allowed_write_paths: [...initialScopePolicy.effective_paths],
     prohibited_changes: [],
+    active_repair_round: null,
+    server_cancel_confirmed: false,
     provider_sessions: {},
     last_event_seq: 0,
     steps: [],
@@ -333,12 +338,14 @@ export function applyLocalRunControl(input: LocalRunControlInput) {
         // R07 + R18: Do NOT claim final `cancelled` until the server confirms!
         journal.control_version += 1;
         journal.state = 'cancelling';
+        journal.server_cancel_confirmed = false;
         journal.waiting_reason = `Cancellation pending server sync: ${reason}`;
         journal.pending_server_cancel = {
           request_id: input.request_id,
           reason,
           target_run_epoch: journal.confirmed_server_epoch ?? journal.run_epoch,
           target_control_version: journal.control_version,
+          writer_stop_confirmed: true,
           created_at: new Date().toISOString(),
         };
         saveRunJournal(input.cwd, journal);
@@ -353,6 +360,7 @@ export function applyLocalRunControl(input: LocalRunControlInput) {
       } else {
         journal.control_version += 1;
         journal.state = 'cancelled';
+        journal.server_cancel_confirmed = true;
         journal.waiting_reason = reason;
         journal.completed_at = new Date().toISOString();
         saveRunJournal(input.cwd, journal);
@@ -364,11 +372,13 @@ export function applyLocalRunControl(input: LocalRunControlInput) {
     } else if (input.action === 'resume' && ['paused', 'waiting_input', 'recovery_required', 'finalizing'].includes(journal.state)) {
       // F5: Actually launch a recovery executor process instead of leaving an orphaned queued resume command!
       if (input.spawnWorker !== false && process.env.SWITCHBOARD_ORCH_NO_SPAWN !== '1') {
-        spawnDetachedCli(input.cwd, journal.run_id, [
+        const resumeArgs = [
           'resume',
           '--cwd', resolve(input.cwd),
           '--run-id', journal.run_id,
-        ], input.token);
+        ];
+        if (journal.config_path) resumeArgs.push('--config', journal.config_path);
+        spawnDetachedCli(input.cwd, journal.run_id, resumeArgs, input.token);
       }
     }
   }

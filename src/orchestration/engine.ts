@@ -7,8 +7,13 @@ import { CodexAppServerAdapter } from '../adapter/codex-orchestration.js';
 import { CompanyGPTAPIAdapter } from '../adapter/company-gpt.js';
 import {
   assertProviderAllowedForProject,
+  buildInitialScopePolicy,
+  computeEffectiveScopePolicy,
   DEFAULT_TEMPLATES,
   intersectWriteScopes,
+  loadLatestWorkspaceScopePolicy,
+  resolveOrchestrationConfigPath,
+  resolvePersistedScopePolicy,
   sanitizeConfigForWeb,
   type OrchestrationConfig,
 } from './config.js';
@@ -16,6 +21,7 @@ import { reconcilePendingCancelsForChange } from './control-sync.js';
 import {
   appendRunEvent,
   isPidAlive,
+  isRunServerRegistered,
   loadRunJournal,
   lockRunJournal,
   markControlCommandOutcome,
@@ -78,6 +84,7 @@ const execFileAsync = promisify(execFile);
 export type RunStartParams = {
   runId?: string;
   repoRoot: string;
+  configPath?: string;
   projectId?: string;
   changeId?: string;
   expectedRequirementVersion?: number;
@@ -106,6 +113,7 @@ export type RunStartParams = {
 export type RunResumeParams = {
   runId: string;
   repoRoot: string;
+  configPath?: string;
   implementerRole?: string;
   testCommandIds?: string[];
   allowDisabledConfig?: boolean;
@@ -148,7 +156,7 @@ export function createAdaptersFromConfig(config: OrchestrationConfig): Record<st
 
 export class OrchestrationEngine {
   private adapters: Record<string, AgentAdapter>;
-  private activeAdapters = new Map<string, { adapter: AgentAdapter; session: AdapterSessionHandle; isWriter: boolean }>();
+  private activeAdapters = new Map<string, { adapter: AgentAdapter; session: AdapterSessionHandle; isWriter: boolean; allowedWritePaths: string[] }>();
   private activeSubtaskLeases = new Map<string, SubtaskLeaseHandle>();
   private activeTestAbort: AbortController | null = null;
   private activeTestPromise: Promise<unknown> | null = null;
@@ -156,6 +164,7 @@ export class OrchestrationEngine {
   private transientUnreachable = false;
   private stopUnconfirmed = false;
   private liveControlSignal: RunControlCommand | null = null;
+  private livePolicyViolation: string | null = null;
   private drainingControls = false;
   private busy = false;
 
@@ -163,6 +172,7 @@ export class OrchestrationEngine {
     private readonly config: OrchestrationConfig,
     adapters?: Record<string, AgentAdapter>,
     private readonly reporter?: OrchestrationServerReporter,
+    private readonly defaultConfigPath?: string,
   ) {
     this.adapters = adapters ?? createAdaptersFromConfig(config);
   }
@@ -259,10 +269,17 @@ export class OrchestrationEngine {
     }
   }
 
-  private startBackgroundMonitors(repoRoot: string, journal: OrchestrationRunJournal, getLease: () => ServerLeaseHandle | undefined, heartbeatMs: number) {
+  private startBackgroundMonitors(
+    repoRoot: string,
+    journal: OrchestrationRunJournal,
+    getLease: () => ServerLeaseHandle | undefined,
+    heartbeatMs: number,
+    checkLiveWriterPolicy?: () => string | null,
+  ) {
     const timers: NodeJS.Timeout[] = [];
 
-    // 1. Live control watcher (F4): detects cancel/pause/correct in `<runId>.controls.json` during active steps/tests
+    // 1. Live control & dynamic write-policy watcher (F4 + R21 + Scenario Q):
+    // detects cancel/pause/correct in `<runId>.controls.json` AND mid-write workspace scope narrowing!
     const ctrlTimer = setInterval(() => {
       if (this.drainingControls) return;
       try {
@@ -271,6 +288,17 @@ export class OrchestrationEngine {
         if (interrupting && !this.liveControlSignal) {
           this.liveControlSignal = interrupting;
           void this.interruptAllActive();
+          return;
+        }
+        if (checkLiveWriterPolicy && !this.livePolicyViolation) {
+          const hasActiveWriter = [...this.activeAdapters.values()].some(a => a.isWriter);
+          if (hasActiveWriter) {
+            const violation = checkLiveWriterPolicy();
+            if (violation) {
+              this.livePolicyViolation = violation;
+              void this.interruptAllActive();
+            }
+          }
         }
       } catch {
         // Ignore transient read contention; next tick retries
@@ -384,7 +412,8 @@ export class OrchestrationEngine {
     journal: OrchestrationRunJournal,
     requirement: RequirementSnapshot,
     lease?: ServerLeaseHandle,
-  ): Promise<'continue' | 'paused' | 'cancelled' | 'recovery_required' | 'waiting_input' | 'replan'> {
+    getLatestWorkspacePolicy?: () => { ok: true; allowed_write_paths: string[]; deny_write_paths: string[] } | { ok: false; reason: string },
+  ): Promise<'continue' | 'paused' | 'cancelled' | 'cancelling' | 'completed' | 'recovery_required' | 'waiting_input' | 'replan'> {
     const pending = readPendingControlCommands(repoRoot, journal.run_id);
     if (!pending.length) {
       this.liveControlSignal = null;
@@ -394,7 +423,7 @@ export class OrchestrationEngine {
     // R12/R15: Prevent background ctrlTimer from re-latching an in-flight control command while async server sync runs!
     this.drainingControls = true;
     try {
-      return await this.drainPendingControls(repoRoot, journal, requirement, pending, lease);
+      return await this.drainPendingControls(repoRoot, journal, requirement, pending, lease, getLatestWorkspacePolicy);
     } finally {
       this.drainingControls = false;
       const remaining = readPendingControlCommands(repoRoot, journal.run_id);
@@ -409,7 +438,8 @@ export class OrchestrationEngine {
     requirement: RequirementSnapshot,
     pending: RunControlCommand[],
     lease?: ServerLeaseHandle,
-  ): Promise<'continue' | 'paused' | 'cancelled' | 'recovery_required' | 'waiting_input' | 'replan'> {
+    getLatestWorkspacePolicy?: () => { ok: true; allowed_write_paths: string[]; deny_write_paths: string[] } | { ok: false; reason: string },
+  ): Promise<'continue' | 'paused' | 'cancelled' | 'cancelling' | 'completed' | 'recovery_required' | 'waiting_input' | 'replan'> {
     // R05: Process queued commands in strict FIFO creation order.
     // Commands queued offline against the exact same pre-drain control_version (e.g. `correct` then `resume`)
     // drain sequentially without the later `resume` invalidating the earlier `correct`!
@@ -432,33 +462,134 @@ export class OrchestrationEngine {
       }
 
       if (cmd.action === 'cancel') {
+        const cancelReason = cmd.reason ?? 'Cancelled by user';
+        const targetControlVersion = journal.control_version + 1;
+        const cancelCreatedAt = new Date().toISOString();
+
+        // R22: Persist cancel intent BEFORE interrupting writers or making any network call,
+        // so crashes or network outages NEVER lose the pending server cancellation!
+        journal.state = 'cancelling';
+        journal.server_cancel_confirmed = false;
+        journal.waiting_reason = `Stopping active writers before cancelling: ${cancelReason}`;
+        journal.pending_server_cancel = {
+          request_id: cmd.id,
+          reason: cancelReason,
+          target_run_epoch: journal.confirmed_server_epoch ?? journal.run_epoch,
+          target_control_version: targetControlVersion,
+          writer_stop_confirmed: false,
+          created_at: cancelCreatedAt,
+        };
+        saveRunJournal(repoRoot, journal);
+
         const stopOk = await this.interruptAllActive();
         this.liveControlSignal = null;
-        journal.control_version += 1;
-        markControlCommandOutcome(repoRoot, journal.run_id, cmd.id, 'applied', stopOk ? 'Cancelled cleanly' : 'Stop unconfirmed; entered recovery_required');
+        journal.control_version = targetControlVersion;
 
         if (!stopOk || this.stopUnconfirmed) {
           journal.state = 'recovery_required';
           journal.waiting_reason = 'Cancel requested, but write process stop could not be confirmed; inspect worktree before resuming.';
+          markControlCommandOutcome(repoRoot, journal.run_id, cmd.id, 'rejected', 'Stop unconfirmed; entered recovery_required');
           appendRunEvent(journal, 'control.cancel_unconfirmed', 'user_control', { control_id: cmd.id, control_version: journal.control_version });
           saveRunJournal(repoRoot, journal);
           await this.safeSync(journal).catch(() => {});
           return 'recovery_required';
         }
 
-        journal.state = 'cancelled';
-        journal.waiting_reason = cmd.reason ?? 'Cancelled by user';
-        journal.completed_at = new Date().toISOString();
+        // Local writer stop is confirmed! Persist `writer_stop_confirmed: true` before contacting server.
         journal.pending_completion = null;
-        appendRunEvent(journal, 'control.cancel', 'user_control', { control_id: cmd.id, control_version: journal.control_version, reason: cmd.reason ?? null });
-        if (lease?.lease_id && this.reporter) {
-          await this.reporter.releaseLease({ changeId: journal.change_id, lease }).catch(() => {});
+        journal.pending_server_cancel = {
+          request_id: cmd.id,
+          reason: cancelReason,
+          target_run_epoch: journal.confirmed_server_epoch ?? journal.run_epoch,
+          target_control_version: targetControlVersion,
+          writer_stop_confirmed: true,
+          created_at: cancelCreatedAt,
+        };
+        journal.waiting_reason = `Cancellation pending server sync: ${cancelReason}`;
+        saveRunJournal(repoRoot, journal);
+
+        if (!this.reporter || !isRunServerRegistered(journal)) {
+          journal.state = 'cancelled';
+          journal.server_cancel_confirmed = true;
+          journal.waiting_reason = cancelReason;
+          journal.completed_at = new Date().toISOString();
+          journal.pending_server_cancel = null;
+          markControlCommandOutcome(repoRoot, journal.run_id, cmd.id, 'applied', 'Cancelled cleanly (local-only run)');
+          appendRunEvent(journal, 'control.cancel', 'user_control', { control_id: cmd.id, control_version: journal.control_version, reason: cancelReason });
+          saveRunJournal(repoRoot, journal);
+          return 'cancelled';
+        }
+
+        // R22: Reconcile cancellation with the server using the EXACT same durable rule as offline sync-cancel!
+        // NEVER mark local state `cancelled` or swallow network errors before the server confirms!
+        try {
+          const cancelRes = await this.reporter.cancelRunOnServer({
+            runId: journal.run_id,
+            changeId: journal.change_id,
+            expectedRunEpoch: journal.pending_server_cancel.target_run_epoch,
+            controlVersion: targetControlVersion,
+            reason: cancelReason,
+            requestId: cmd.id,
+          });
+          if (cancelRes.outcome === 'already_completed') {
+            journal.state = 'completed';
+            journal.completed_at = journal.completed_at ?? new Date().toISOString();
+            journal.pending_server_cancel = null;
+            journal.pending_completion = null;
+            journal.lease_id = null;
+            journal.lease_epoch = null;
+            markControlCommandOutcome(repoRoot, journal.run_id, cmd.id, 'rejected', 'Workflow run already committed completed on server');
+            appendRunEvent(journal, 'run.cancel_reconciled_completed', 'user_control', { control_id: cmd.id });
+            saveRunJournal(repoRoot, journal);
+            return 'completed';
+          }
+          if (cancelRes.outcome === 'stale_epoch') {
+            const remoteEpoch = cancelRes.serverInspection?.run?.run_epoch;
+            const msg = `Cancellation rejected: server run already advanced to epoch ${remoteEpoch ?? 'newer'}`;
+            journal.state = 'recovery_required';
+            journal.waiting_reason = msg;
+            journal.pending_server_cancel = null;
+            markControlCommandOutcome(repoRoot, journal.run_id, cmd.id, 'rejected', msg);
+            appendRunEvent(journal, 'run.cancel_rejected_stale_epoch', 'user_control', { control_id: cmd.id, remote_epoch: remoteEpoch ?? null });
+            saveRunJournal(repoRoot, journal);
+            return 'recovery_required';
+          }
+
+          // Server confirmed cancellation (and atomically released active claims in its cancel transaction)!
+          if (lease) {
+            lease.lease_id = undefined;
+            lease.lease_epoch = undefined;
+            lease.lease_expires_at = undefined;
+          }
+          journal.state = 'cancelled';
+          journal.server_cancel_confirmed = true;
+          journal.waiting_reason = cancelReason;
+          journal.completed_at = new Date().toISOString();
+          journal.pending_server_cancel = null;
           journal.lease_id = null;
           journal.lease_epoch = null;
+          markControlCommandOutcome(repoRoot, journal.run_id, cmd.id, 'applied', 'Cancelled and confirmed on server');
+          appendRunEvent(journal, 'control.cancel', 'user_control', { control_id: cmd.id, control_version: journal.control_version, reason: cancelReason });
+          saveRunJournal(repoRoot, journal);
+          return 'cancelled';
+        } catch (cancelErr) {
+          const msg = cancelErr instanceof Error ? cancelErr.message : String(cancelErr);
+          journal.state = 'cancelling';
+          journal.server_cancel_confirmed = false;
+          journal.waiting_reason = `Cancellation pending server sync: ${msg}`;
+          journal.pending_server_cancel = {
+            request_id: cmd.id,
+            reason: cancelReason,
+            target_run_epoch: journal.pending_server_cancel?.target_run_epoch ?? (journal.confirmed_server_epoch ?? journal.run_epoch),
+            target_control_version: targetControlVersion,
+            writer_stop_confirmed: true,
+            created_at: cancelCreatedAt,
+            last_error: msg,
+          };
+          appendRunEvent(journal, 'control.cancel_sync_pending', 'user_control', { control_id: cmd.id, error: msg });
+          saveRunJournal(repoRoot, journal);
+          return 'cancelling';
         }
-        saveRunJournal(repoRoot, journal);
-        await this.safeSync(journal).catch(() => {});
-        return 'cancelled';
       }
 
       if (cmd.action === 'pause') {
@@ -520,12 +651,25 @@ export class OrchestrationEngine {
         }
 
         const prevAllowed = [...journal.allowed_write_paths];
+        const prevScopePolicy = journal.scope_policy ? { ...journal.scope_policy } : undefined;
         if (cmd.correction.allowed_write_paths?.length) {
-          // F1/F4: Strictly intersect with local workspace allowlist; corrections can NEVER widen local authorization!
+          // F1/F4/R20/R21: Strictly intersect user-revised authorization with LATEST local workspace policy;
+          // corrections can NEVER widen local workspace authorization and fail closed if config is unreadable!
+          const latestWs = getLatestWorkspacePolicy
+            ? getLatestWorkspacePolicy()
+            : { ok: true as const, allowed_write_paths: this.config.workspace.allowed_write_paths, deny_write_paths: this.config.workspace.deny_write_paths };
+          if (!latestWs.ok) {
+            markControlCommandOutcome(repoRoot, journal.run_id, cmd.id, 'rejected', latestWs.reason);
+            journal.state = 'waiting_input';
+            journal.waiting_reason = `Correction blocked: ${latestWs.reason}`;
+            saveRunJournal(repoRoot, journal);
+            await this.safeSync(journal).catch(() => {});
+            return 'waiting_input';
+          }
           const intersected = intersectWriteScopes(
             cmd.correction.allowed_write_paths,
-            this.config.workspace.allowed_write_paths,
-            this.config.workspace.deny_write_paths,
+            latestWs.allowed_write_paths,
+            latestWs.deny_write_paths,
           );
           if (intersected.length === 0) {
             markControlCommandOutcome(repoRoot, journal.run_id, cmd.id, 'rejected', 'Correction allowed_write_paths has empty intersection with local workspace allowlist');
@@ -535,8 +679,18 @@ export class OrchestrationEngine {
             await this.safeSync(journal).catch(() => {});
             return 'waiting_input';
           }
-          requirement.allowed_write_paths = intersected;
-          journal.allowed_write_paths = intersected;
+          const basePolicy = resolvePersistedScopePolicy(journal.scope_policy, journal.allowed_write_paths).policy;
+          journal.scope_policy = {
+            mode: 'restricted',
+            original_paths: [...basePolicy.original_paths],
+            authorized_paths: [...intersected],
+            source: 'user_correction',
+            effective_paths: [...intersected],
+            effective_empty: false,
+            policy_version: basePolicy.policy_version + 1,
+          };
+          requirement.allowed_write_paths = [...intersected];
+          journal.allowed_write_paths = [...intersected];
         }
 
         if (cmd.correction.prohibited_changes?.length) {
@@ -567,6 +721,7 @@ export class OrchestrationEngine {
               // R05 #10: NEVER silently continue with the old objective when correction fails to sync (e.g. STALE_VERSION conflict)!
               const reason = err instanceof Error ? err.message : String(err);
               journal.allowed_write_paths = prevAllowed;
+              journal.scope_policy = prevScopePolicy;
               requirement.allowed_write_paths = prevAllowed;
               markControlCommandOutcome(repoRoot, journal.run_id, cmd.id, 'rejected', `Server correction failed: ${reason}`);
               journal.state = 'waiting_input';
@@ -589,8 +744,24 @@ export class OrchestrationEngine {
           }
         }
 
+        // Abandon any prior bound parallel subtasks on server before clearing them for replan (Section 6.1)
+        if (this.reporter && lease && journal.parallel_subtasks.length > 0) {
+          for (const st of journal.parallel_subtasks) {
+            if (st.change_id && st.status !== 'completed' && st.status !== 'abandoned') {
+              await this.reporter.bindSubtaskToRun({
+                journal,
+                lease,
+                subtaskId: st.subtask_id,
+                changeId: st.change_id,
+                status: 'abandoned',
+              }).catch(() => {});
+            }
+          }
+        }
+
         journal.control_version += 1;
         journal.pending_completion = null;
+        journal.active_repair_round = null;
         journal.parallel_subtasks = [];
         markControlCommandOutcome(repoRoot, journal.run_id, cmd.id, 'applied', `Requirement updated to version ${journal.requirement_version}`);
         appendRunEvent(journal, 'control.correct', 'user_control', {
@@ -630,6 +801,7 @@ export class OrchestrationEngine {
     baseElapsedMs: number;
     candidateSha?: string | null;
     allowedWritePaths?: string[];
+    denyWritePaths?: string[];
   }): Promise<{ ok: true; data: T; step: RunStepRecord } | { ok: false; step: RunStepRecord; reason: string; errorCode: string }> {
     if (this.fatalFenceError) {
       throw this.fatalFenceError;
@@ -684,18 +856,24 @@ export class OrchestrationEngine {
     let session: AdapterSessionHandle | null = null;
     this.busy = true;
     try {
+      const effectiveWritePaths = params.allowedWritePaths ?? params.journal.allowed_write_paths;
       session = await adapter.createSession({
         role: params.roleId,
         cwd: params.cwd,
         access_mode: roleCfg.access_mode,
         requested_model: modelCfg.model_id,
         reasoning_effort: modelCfg.reasoning_effort,
-        allowed_write_paths: params.allowedWritePaths ?? params.journal.allowed_write_paths,
-        deny_write_paths: this.config.workspace.deny_write_paths,
+        allowed_write_paths: effectiveWritePaths,
+        deny_write_paths: params.denyWritePaths ?? this.config.workspace.deny_write_paths,
         project_id: params.journal.project_id,
         run_id: params.journal.run_id,
       });
-      this.activeAdapters.set(activeKey, { adapter, session, isWriter: roleCfg.access_mode === 'workspace_write' });
+      this.activeAdapters.set(activeKey, {
+        adapter,
+        session,
+        isWriter: roleCfg.access_mode === 'workspace_write',
+        allowedWritePaths: [...effectiveWritePaths],
+      });
       params.journal.provider_sessions[`${params.phase}:${params.attempt}:${params.subtaskId ?? ''}`] = session.session_id;
 
       const maxRepairs = this.config.budgets.max_format_repairs_per_step;
@@ -705,13 +883,18 @@ export class OrchestrationEngine {
 
       for (let formatAttempt = 0; formatAttempt <= maxRepairs; formatAttempt++) {
         if (this.fatalFenceError) throw this.fatalFenceError;
-        if (this.liveControlSignal) {
+        if (this.liveControlSignal || this.livePolicyViolation) {
           step.status = 'interrupted';
           step.duration_ms = Date.now() - stepStartMs;
           step.completed_at = new Date().toISOString();
           saveRunJournal(params.repoRoot, params.journal);
           await this.safeSync(params.journal, step).catch(() => {});
-          return { ok: false, step, reason: 'Interrupted by user control', errorCode: 'interrupted' };
+          return {
+            ok: false,
+            step,
+            reason: this.livePolicyViolation ?? 'Interrupted by user control',
+            errorCode: this.livePolicyViolation ? 'policy_blocked' : 'interrupted',
+          };
         }
         const bErr = this.checkBudget(params.journal, params.startedMs, params.baseElapsedMs, true);
         if (bErr) throw new AdapterError('quota_exhausted', bErr, false);
@@ -728,15 +911,20 @@ export class OrchestrationEngine {
         step.model_verified = lastResult.model_verified;
         step.usage = lastResult.usage ? { ...lastResult.usage } : null;
 
-        // F4: Late model response after cancel/pause/correct or fatal fence MUST be discarded!
-        if (lastResult.status === 'interrupted' || this.liveControlSignal || this.fatalFenceError) {
+        // F4 + R21: Late model response after cancel/pause/correct, live policy violation, or fatal fence MUST be discarded!
+        if (lastResult.status === 'interrupted' || this.liveControlSignal || this.livePolicyViolation || this.fatalFenceError) {
           step.status = 'interrupted';
           step.duration_ms = Date.now() - stepStartMs;
           step.completed_at = new Date().toISOString();
           appendRunEvent(params.journal, 'step.interrupted', 'local_executor', { step_id: step.id, phase: step.phase });
           saveRunJournal(params.repoRoot, params.journal);
           await this.safeSync(params.journal, step).catch(() => {});
-          return { ok: false, step, reason: 'Step interrupted', errorCode: 'interrupted' };
+          return {
+            ok: false,
+            step,
+            reason: this.livePolicyViolation ?? 'Step interrupted',
+            errorCode: this.livePolicyViolation ? 'policy_blocked' : 'interrupted',
+          };
         }
 
         const parsed = extractAndParseStructuredJson(lastResult.final_text, params.schema);
@@ -921,11 +1109,111 @@ export class OrchestrationEngine {
     this.transientUnreachable = false;
     this.stopUnconfirmed = false;
     this.liveControlSignal = null;
+    this.livePolicyViolation = null;
     this.drainingControls = false;
+
+    const effectiveConfigPath =
+      (entry.mode === 'start' ? entry.startParams.configPath : entry.resumeParams.configPath) ??
+      preLoaded?.config_path ??
+      this.defaultConfigPath;
+    const configBackedByFile = Boolean(effectiveConfigPath) || existsSync(resolveOrchestrationConfigPath(repoRoot));
+
+    const getLatestWorkspacePolicy = (): { ok: true; allowed_write_paths: string[]; deny_write_paths: string[] } | { ok: false; reason: string } => {
+      if (!configBackedByFile) {
+        return {
+          ok: true,
+          allowed_write_paths: [...this.config.workspace.allowed_write_paths],
+          deny_write_paths: [...this.config.workspace.deny_write_paths],
+        };
+      }
+      const res = loadLatestWorkspaceScopePolicy(repoRoot, effectiveConfigPath);
+      if (!res.ok) return { ok: false, reason: res.reason };
+      return {
+        ok: true,
+        allowed_write_paths: res.policy.allowed_write_paths,
+        deny_write_paths: res.policy.deny_write_paths,
+      };
+    };
+
+    const refreshEffectiveScope = (
+      j: OrchestrationRunJournal,
+      req: RequirementSnapshot | undefined,
+      stageLabel: string,
+    ): { ok: true; effectiveRunScope: string[]; denyWritePaths: string[] } | { ok: false; reason: string } => {
+      const latestWs = getLatestWorkspacePolicy();
+      if (!latestWs.ok) {
+        appendRunEvent(j, 'policy.config_error', 'local_executor', { stage: stageLabel, reason: latestWs.reason });
+        saveRunJournal(repoRoot, j);
+        return { ok: false, reason: latestWs.reason };
+      }
+      const { policy, legacyAmbiguous } = resolvePersistedScopePolicy(j.scope_policy, j.allowed_write_paths);
+      if (legacyAmbiguous) {
+        j.scope_policy = policy;
+        j.allowed_write_paths = [];
+        if (req) req.allowed_write_paths = [];
+        saveRunJournal(repoRoot, j);
+        return {
+          ok: false,
+          reason: `Legacy run journal has empty allowed_write_paths without scope_policy at ${stageLabel}; original write authorization cannot be determined. Submit an explicit correct command with allowed_write_paths to authorize writes.`,
+        };
+      }
+
+      const prevEffective = [...j.allowed_write_paths];
+      const nextPolicy = computeEffectiveScopePolicy(policy, latestWs.allowed_write_paths, latestWs.deny_write_paths);
+      const changed =
+        prevEffective.length !== nextPolicy.effective_paths.length ||
+        prevEffective.some((p, idx) => p !== nextPolicy.effective_paths[idx]);
+
+      j.scope_policy = nextPolicy;
+      j.allowed_write_paths = [...nextPolicy.effective_paths];
+      if (req) req.allowed_write_paths = [...nextPolicy.effective_paths];
+
+      if (changed) {
+        appendRunEvent(j, 'policy.scope_changed', 'local_executor', {
+          stage: stageLabel,
+          previous_effective: prevEffective,
+          new_effective: nextPolicy.effective_paths,
+          authorized_paths: nextPolicy.authorized_paths,
+          workspace_allowlist: latestWs.allowed_write_paths,
+          workspace_denylist: latestWs.deny_write_paths,
+        });
+      }
+
+      let subtaskBlockedReason: string | null = null;
+      for (const st of j.parallel_subtasks) {
+        if (st.status === 'abandoned' || st.status === 'completed') continue;
+        const subAuth = st.authorized_write_paths ?? (st.allowed_write_paths.length > 0 ? [...st.allowed_write_paths] : []);
+        if (!st.authorized_write_paths && subAuth.length > 0) {
+          st.authorized_write_paths = [...subAuth];
+        }
+        const narrowedSub = intersectWriteScopes(subAuth, nextPolicy.effective_paths, latestWs.deny_write_paths);
+        st.allowed_write_paths = narrowedSub;
+        if (narrowedSub.length === 0 && !subtaskBlockedReason) {
+          subtaskBlockedReason = `Persisted parallel subtask "${st.subtask_id}" has empty effective write scope at ${stageLabel} after applying current workspace allowlist/denylist.`;
+        }
+      }
+      saveRunJournal(repoRoot, j);
+
+      if (nextPolicy.effective_empty) {
+        return {
+          ok: false,
+          reason: `Effective write scope is empty at ${stageLabel} after intersecting persisted run permissions [${nextPolicy.authorized_paths.join(', ')}] with current workspace allowlist/denylist.`,
+        };
+      }
+      if (subtaskBlockedReason) {
+        return { ok: false, reason: subtaskBlockedReason };
+      }
+      return {
+        ok: true,
+        effectiveRunScope: nextPolicy.effective_paths,
+        denyWritePaths: latestWs.deny_write_paths,
+      };
+    };
 
     const unlockChange = lockRunJournal(repoRoot, `change-${changeId}`);
     const unlockRun = lockRunJournal(repoRoot, `run-${runId}`);
     const startedMs = Date.now();
+    let baseElapsedMs = 0;
     let lease: ServerLeaseHandle | undefined;
     let journal: OrchestrationRunJournal | null = null;
     let stopMonitors: (() => void) | null = null;
@@ -942,7 +1230,6 @@ export class OrchestrationEngine {
 
       let requirement: RequirementSnapshot;
       let templateName: WorkflowTemplateName;
-      let baseElapsedMs = 0;
       let resumeForcedReplan = false;
       let resumeEarlyStop: { journal: OrchestrationRunJournal; delivery: DeliveryReportArtifact } | null = null;
       let resumeInspection: ServerRunInspection | null = null;
@@ -979,8 +1266,8 @@ export class OrchestrationEngine {
               related_work_ids: [],
               relevant_feedback: [],
             };
-            const ctrl = await this.applyControlIfNeeded(repoRoot, j, reqPlaceholder, waitLease);
-            if (ctrl === 'paused' || ctrl === 'cancelled' || ctrl === 'recovery_required' || ctrl === 'waiting_input') {
+            const ctrl = await this.applyControlIfNeeded(repoRoot, j, reqPlaceholder, waitLease, getLatestWorkspacePolicy);
+            if (ctrl === 'paused' || ctrl === 'cancelled' || ctrl === 'cancelling' || ctrl === 'completed' || ctrl === 'recovery_required' || ctrl === 'waiting_input') {
               return 'control_stop';
             }
             if (ctrl === 'replan') return 'replan';
@@ -1011,6 +1298,27 @@ export class OrchestrationEngine {
         };
       };
 
+      // Section 6.6: Deduplicated capacity-wait abort finalization shared by start & resume
+      const handleCapacityWaitAbort = async (
+        capErr: CapacityWaitAbortedError,
+        j: OrchestrationRunJournal,
+      ): Promise<{ journal: OrchestrationRunJournal; delivery: DeliveryReportArtifact }> => {
+        if (capErr.outcome === 'control_stop') {
+          const delivery = this.buildDeliveryReport(j, [], null, null, []);
+          j.delivery_report = delivery;
+          saveRunJournal(repoRoot, j);
+          return { journal: j, delivery };
+        }
+        j.state = 'waiting_input';
+        j.waiting_reason = capErr.message;
+        saveRunJournal(repoRoot, j);
+        await this.safeSync(j).catch(() => {});
+        const delivery = this.buildDeliveryReport(j, [], null, null, []);
+        j.delivery_report = delivery;
+        saveRunJournal(repoRoot, j);
+        return { journal: j, delivery };
+      };
+
       if (entry.mode === 'resume') {
         journal = preLoaded!;
         templateName = journal.template;
@@ -1018,39 +1326,21 @@ export class OrchestrationEngine {
         journal.owner_pid = process.pid;
         journal.waiting_reason = null;
         journal.failure_reason = null;
+        if (effectiveConfigPath) journal.config_path = effectiveConfigPath;
 
-        // R10: Recompute and PERSIST narrowed effective write scope from prior authorization AND latest local workspace config!
-        const narrowedScope = intersectWriteScopes(
-          journal.allowed_write_paths,
-          this.config.workspace.allowed_write_paths,
-          this.config.workspace.deny_write_paths,
-        );
-        journal.allowed_write_paths = narrowedScope;
-        if (narrowedScope.length === 0) {
-          scopeBlockedReason = 'Effective write scope is empty after intersecting persisted run permissions with current workspace allowlist/denylist.';
-        } else {
-          for (const st of journal.parallel_subtasks) {
-            if (st.status === 'abandoned' || st.status === 'completed') continue;
-            const narrowedSub = intersectWriteScopes(
-              st.allowed_write_paths,
-              narrowedScope,
-              this.config.workspace.deny_write_paths,
-            );
-            if (narrowedSub.length === 0) {
-              scopeBlockedReason = `Persisted parallel subtask "${st.subtask_id}" has empty write scope after applying current workspace allowlist/denylist.`;
-              break;
-            }
-            st.allowed_write_paths = narrowedSub;
-          }
+        // R10 + R20 + R21: Recompute effective write scope from PERSISTED authorization ceiling (NEVER treating [] as unrestricted!)
+        // and LATEST workspace allowlist/denylist.
+        const initialResumeScope = refreshEffectiveScope(journal, undefined, 'resume');
+        if (!initialResumeScope.ok) {
+          scopeBlockedReason = initialResumeScope.reason;
         }
-        saveRunJournal(repoRoot, journal);
 
-        // R05 + R14: Inspect server FIRST, reconcile terminal states and pending_resume BEFORE advancing epoch!
+        // R05 + R14 + R24: Inspect server FIRST, reconcile terminal states and pending_resume BEFORE advancing epoch!
         if (this.reporter) {
           const inspection = await this.reporter.inspectRun({ runId: journal.run_id, changeId: journal.change_id });
           resumeInspection = inspection;
 
-          // F3/F5: If server already reached terminal `completed` or `cancelled`, reconcile cleanly with ZERO model calls!
+          // F3/F5 + Section 6.3: If server already reached terminal `completed` or `cancelled`, reconcile cleanly with ZERO model calls!
           if (inspection.run?.state === 'completed') {
             journal.state = 'completed';
             journal.completed_at = journal.completed_at ?? new Date().toISOString();
@@ -1058,6 +1348,7 @@ export class OrchestrationEngine {
             journal.lease_epoch = null;
             journal.pending_completion = null;
             journal.pending_resume = null;
+            journal.active_repair_round = null;
             for (const st of journal.parallel_subtasks) {
               if (st.status === 'integrated') st.status = 'completed';
             }
@@ -1067,6 +1358,12 @@ export class OrchestrationEngine {
             if (journal.pending_memory_writes.some(m => !m.synced)) {
               const memLease = await this.reporter.openExecutorSession({ projectId: journal.project_id });
               lease = memLease;
+              // Section 6.3: Explicitly attach verified reconciliation session ONLY to THIS completed run's change_id!
+              await this.reporter.attachCompletedRunMemorySession?.({
+                runId: journal.run_id,
+                changeId: journal.change_id,
+                lease: memLease,
+              });
               await this.flushPendingMemoryWrites(repoRoot, journal, memLease);
             }
             const delivery = (journal.delivery_report
@@ -1078,32 +1375,104 @@ export class OrchestrationEngine {
           }
           if (inspection.run?.state === 'cancelled') {
             journal.state = 'cancelled';
+            journal.server_cancel_confirmed = true;
             journal.completed_at = journal.completed_at ?? new Date().toISOString();
             journal.lease_id = null;
             journal.lease_epoch = null;
             journal.pending_completion = null;
             journal.pending_server_cancel = null;
             journal.pending_resume = null;
+            journal.active_repair_round = null;
             const delivery = this.buildDeliveryReport(journal, [], null, null, []);
             journal.delivery_report = delivery;
             saveRunJournal(repoRoot, journal);
             return { journal, delivery };
           }
 
-          // R14: Strict confirmed-epoch reconciliation (NEVER optimistically bump journal.run_epoch before server confirms!)
+          // R14 + R24: Strict confirmed-epoch reconciliation with stable request_id & session reuse/isolation!
           const confirmedEpoch = journal.confirmed_server_epoch ?? journal.run_epoch;
           const remoteEpoch = inspection.run?.run_epoch ?? confirmedEpoch;
+          let adoptedExistingServerEpoch = false;
+          let reusedPendingResume: typeof journal.pending_resume = null;
+
+          const tryAdoptSessionFromPending = async (pr: NonNullable<OrchestrationRunJournal['pending_resume']>): Promise<ServerLeaseHandle | null> => {
+            if (!pr.session_id || !pr.runtime_id || !pr.runtime_epoch) return null;
+            const candidate: ServerLeaseHandle = {
+              session_id: pr.session_id,
+              runtime_id: pr.runtime_id,
+              runtime_epoch: pr.runtime_epoch,
+              runtime_version: pr.runtime_version ?? 1,
+              runtime_expires_at: pr.runtime_expires_at ?? new Date().toISOString(),
+              change_version: inspection.change.version,
+              definition_version: inspection.change.definition_version,
+              goal_definition_version: inspection.change.goal_definition_version,
+              goal_version: inspection.goal.version,
+            };
+            try {
+              await this.reporter!.heartbeat({ lease: candidate, state: 'waiting' });
+              this.reporter!.setActiveLease?.(candidate);
+              return candidate;
+            } catch (hbErr) {
+              if (isTransientReporterError(hbErr)) throw hbErr;
+              return null; // Old session genuinely expired/closed -> must replace safely!
+            }
+          };
+
           if (journal.pending_resume) {
             if (remoteEpoch === journal.pending_resume.expected_server_epoch) {
-              // Prior resume request never reached server -> safe to retry targeting remoteEpoch + 1
+              // Prior resume request never reached server -> verify if original session is still alive to reuse exact request_id + payload!
+              const aliveLease = await tryAdoptSessionFromPending(journal.pending_resume);
+              if (aliveLease) {
+                lease = aliveLease;
+                reusedPendingResume = journal.pending_resume;
+              } else {
+                // Old session expired/invalid -> record replacement evidence (old request can no longer apply late because session is expired!)
+                appendRunEvent(journal, 'run.resume_session_replaced', 'local_executor', {
+                  previous_request_id: journal.pending_resume.request_id,
+                  previous_session_id: journal.pending_resume.session_id,
+                  expected_server_epoch: remoteEpoch,
+                  reason: 'previous_session_invalid_or_expired',
+                });
+                saveRunJournal(repoRoot, journal);
+              }
             } else if (
               remoteEpoch === journal.pending_resume.target_epoch &&
               inspection.run?.executor_session_id === journal.pending_resume.session_id
             ) {
-              // Prior resume succeeded on server, only response or local disk save was lost!
+              // Prior resume SUCCEEDED on server; only response or local disk save was lost!
+              const pr = journal.pending_resume;
               journal.run_epoch = remoteEpoch;
               journal.confirmed_server_epoch = remoteEpoch;
+              if (pr.prior_events?.length) {
+                const keys = new Set(pr.prior_events.map(p => `${p.run_epoch}:${p.seq}`));
+                for (const ev of journal.events) {
+                  if (keys.has(`${ev.run_epoch}:${ev.seq}`)) ev.synced = true;
+                }
+              }
+              if (pr.new_epoch_events?.length) {
+                const maxNewSeq = Math.max(...pr.new_epoch_events.map(e => e.seq));
+                journal.last_event_seq = Math.max(journal.last_event_seq, maxNewSeq);
+                for (const ne of pr.new_epoch_events) {
+                  if (!journal.events.some(e => e.run_epoch === remoteEpoch && e.seq === ne.seq)) {
+                    journal.events.push({
+                      run_epoch: remoteEpoch,
+                      seq: ne.seq,
+                      event_type: ne.event_type,
+                      source: ne.source,
+                      payload: ne.payload,
+                      created_at: pr.created_at,
+                      synced: true,
+                    });
+                  }
+                }
+              }
               journal.pending_resume = null;
+              const aliveLease = await tryAdoptSessionFromPending(pr);
+              if (aliveLease) {
+                lease = aliveLease;
+                journal.executor_session_id = aliveLease.session_id;
+                adoptedExistingServerEpoch = true;
+              }
               saveRunJournal(repoRoot, journal);
             } else if (remoteEpoch > confirmedEpoch) {
               journal.state = 'recovery_required';
@@ -1121,70 +1490,128 @@ export class OrchestrationEngine {
             return { journal, delivery };
           }
 
-          // Open new executor session, persist pending_resume WITHOUT bumping confirmed journal.run_epoch yet, then send resume!
-          lease = await this.reporter.openExecutorSession({ projectId: journal.project_id });
-          const targetEpoch = remoteEpoch + 1;
-          const resumeReqId = randomUUID();
-          const resumeTimeIso = new Date().toISOString();
-          journal.pending_resume = {
-            request_id: resumeReqId,
-            expected_server_epoch: remoteEpoch,
-            target_epoch: targetEpoch,
-            session_id: lease.session_id,
-            created_at: resumeTimeIso,
-          };
-          journal.server_registered = true;
-          saveRunJournal(repoRoot, journal);
+          if (!adoptedExistingServerEpoch) {
+            const supersededReqId = !reusedPendingResume && journal.pending_resume ? journal.pending_resume.request_id : undefined;
+            const targetEpoch = reusedPendingResume ? reusedPendingResume.target_epoch : remoteEpoch + 1;
+            const resumeReqId = reusedPendingResume ? reusedPendingResume.request_id : randomUUID();
+            const resumeTimeIso = reusedPendingResume ? reusedPendingResume.created_at : new Date().toISOString();
 
-          const resumeNewEvents = [{
-            seq: 1,
-            event_type: 'run.resumed',
-            source: 'local_executor',
-            payload: { run_epoch: targetEpoch, control_version: journal.control_version },
-          }];
-          try {
-            await this.reporter.resumeRunEpoch({
-              journal,
-              lease,
-              targetEpoch,
-              requestId: resumeReqId,
-              newEpochEvents: resumeNewEvents,
-            });
-          } catch (resumeErr) {
+            if (!lease) {
+              lease = await this.reporter.openExecutorSession({ projectId: journal.project_id });
+            }
+
+            const resumeControlVersion = reusedPendingResume?.control_version ?? journal.control_version;
+            const resumeReqVersion = reusedPendingResume?.requirement_version ?? journal.requirement_version;
+            const resumeTaskDefVersion = reusedPendingResume?.task_definition_version ?? journal.task_definition_version;
+            const resumeState = reusedPendingResume?.state ?? journal.state;
+            const resumeWaitingReason = reusedPendingResume?.waiting_reason !== undefined ? reusedPendingResume.waiting_reason : journal.waiting_reason;
+            const resumePriorEvents = reusedPendingResume?.prior_events ?? journal.events
+              .filter(e => !e.synced && e.run_epoch < targetEpoch)
+              .sort((a, b) => (a.run_epoch - b.run_epoch) || (a.seq - b.seq))
+              .slice(0, 100)
+              .map(e => ({
+                run_epoch: e.run_epoch,
+                seq: e.seq,
+                event_type: e.event_type,
+                source: e.source,
+                payload: e.payload,
+              }));
+            const resumeNewEvents = reusedPendingResume?.new_epoch_events ?? [{
+              seq: 1,
+              event_type: 'run.resumed',
+              source: 'local_executor',
+              payload: { run_epoch: targetEpoch, control_version: resumeControlVersion },
+            }];
+
             journal.pending_resume = {
-              ...journal.pending_resume,
-              last_error: resumeErr instanceof Error ? resumeErr.message : String(resumeErr),
+              request_id: resumeReqId,
+              expected_server_epoch: remoteEpoch,
+              target_epoch: targetEpoch,
+              session_id: lease.session_id,
+              runtime_id: lease.runtime_id,
+              runtime_epoch: lease.runtime_epoch,
+              runtime_version: lease.runtime_version,
+              runtime_expires_at: lease.runtime_expires_at,
+              control_version: resumeControlVersion,
+              requirement_version: resumeReqVersion,
+              task_definition_version: resumeTaskDefVersion,
+              state: resumeState,
+              waiting_reason: resumeWaitingReason,
+              prior_events: resumePriorEvents,
+              new_epoch_events: resumeNewEvents,
+              ...(supersededReqId ? { supersedes_request_id: supersededReqId } : {}),
+              created_at: resumeTimeIso,
             };
+            journal.server_registered = true;
             saveRunJournal(repoRoot, journal);
-            throw resumeErr;
+
+            try {
+              await this.reporter.resumeRunEpoch({
+                journal,
+                lease,
+                targetEpoch,
+                requestId: resumeReqId,
+                controlVersion: resumeControlVersion,
+                requirementVersion: resumeReqVersion,
+                taskDefinitionVersion: resumeTaskDefVersion,
+                state: resumeState,
+                waitingReason: resumeWaitingReason,
+                priorEvents: resumePriorEvents,
+                newEpochEvents: resumeNewEvents,
+              });
+            } catch (resumeErr) {
+              journal.pending_resume = {
+                ...journal.pending_resume,
+                last_error: resumeErr instanceof Error ? resumeErr.message : String(resumeErr),
+              };
+              saveRunJournal(repoRoot, journal);
+              throw resumeErr;
+            }
+
+            // Server confirmed targetEpoch! NOW commit local run_epoch & confirmed_server_epoch!
+            journal.run_epoch = targetEpoch;
+            journal.confirmed_server_epoch = targetEpoch;
+            journal.last_event_seq = resumeNewEvents.length ? Math.max(...resumeNewEvents.map(e => e.seq)) : 0;
+            for (const ne of resumeNewEvents) {
+              if (!journal.events.some(e => e.run_epoch === targetEpoch && e.seq === ne.seq)) {
+                journal.events.push({
+                  run_epoch: targetEpoch,
+                  seq: ne.seq,
+                  event_type: ne.event_type,
+                  source: ne.source,
+                  payload: ne.payload,
+                  created_at: resumeTimeIso,
+                  synced: true,
+                });
+              }
+            }
+            journal.pending_resume = null;
+            journal.executor_session_id = lease.session_id;
+            saveRunJournal(repoRoot, journal);
           }
 
-          // Server confirmed targetEpoch! NOW commit local run_epoch & confirmed_server_epoch!
-          journal.run_epoch = targetEpoch;
-          journal.confirmed_server_epoch = targetEpoch;
-          journal.last_event_seq = 1;
-          journal.events.push({
-            run_epoch: targetEpoch,
-            seq: 1,
-            event_type: 'run.resumed',
-            source: 'local_executor',
-            payload: { run_epoch: targetEpoch, control_version: journal.control_version },
-            created_at: resumeTimeIso,
-            synced: true,
-          });
-          journal.pending_resume = null;
-          journal.executor_session_id = lease.session_id;
-          saveRunJournal(repoRoot, journal);
+          // Section 6.4: Flush any remaining >100 unsynced prior-epoch events immediately after resume succeeds!
+          const curEpoch = journal.run_epoch;
+          if (journal.events.some(e => !e.synced && e.run_epoch < curEpoch)) {
+            await this.safeSync(journal).catch(() => {});
+            saveRunJournal(repoRoot, journal);
+          }
 
-          // Now acquire primary claim (supporting 0-slot capacity wait backoff!) and hydrate authoritative requirement
+          // Now acquire primary claim (supporting 0-slot capacity wait backoff!) and hydrate fresh authoritative requirement (R19)
           try {
             const claimed = await this.reporter.claimAfterResume({
               journal,
-              lease,
+              lease: lease!,
               inspection,
+              expectedRequirementVersion: journal.expected_requirement_version,
               waitForCapacitySlot: makeCapacityWaitCallback(() => journal!, () => undefined),
             });
             lease = claimed.lease;
+            if (claimed.definitionChanged) {
+              resumeForcedReplan = true;
+              journal.pending_completion = null;
+              journal.active_repair_round = null;
+            }
             requirement = {
               ...claimed.requirement,
               allowed_write_paths: journal.allowed_write_paths,
@@ -1192,20 +1619,7 @@ export class OrchestrationEngine {
             };
           } catch (capErr) {
             if (capErr instanceof CapacityWaitAbortedError) {
-              if (capErr.outcome === 'control_stop') {
-                const delivery = this.buildDeliveryReport(journal, [], null, null, []);
-                journal.delivery_report = delivery;
-                saveRunJournal(repoRoot, journal);
-                return { journal, delivery };
-              }
-              journal.state = 'waiting_input';
-              journal.waiting_reason = capErr.message;
-              saveRunJournal(repoRoot, journal);
-              await this.safeSync(journal).catch(() => {});
-              const delivery = this.buildDeliveryReport(journal, [], null, null, []);
-              journal.delivery_report = delivery;
-              saveRunJournal(repoRoot, journal);
-              return { journal, delivery };
+              return handleCapacityWaitAbort(capErr, journal);
             }
             throw capErr;
           }
@@ -1219,27 +1633,38 @@ export class OrchestrationEngine {
           if (!entry.resumeParams.requirement) {
             throw new AdapterError('unknown', 'Offline resume requires passing requirement snapshot', false);
           }
+          const prevGoalVer = journal.requirement_version;
+          const prevTaskVer = journal.task_definition_version;
           requirement = {
             ...entry.resumeParams.requirement,
             allowed_write_paths: journal.allowed_write_paths,
           };
+          if (requirement.requirement_version !== prevGoalVer || (requirement.task_definition_version ?? prevTaskVer) !== prevTaskVer) {
+            resumeForcedReplan = true;
+            journal.pending_completion = null;
+            journal.active_repair_round = null;
+          }
           journal.run_epoch += 1;
           journal.confirmed_server_epoch = journal.run_epoch;
           journal.last_event_seq = 0;
+          journal.requirement_version = requirement.requirement_version;
           journal.task_definition_version = requirement.task_definition_version ?? journal.task_definition_version;
           appendRunEvent(journal, 'run.resumed', 'local_executor', { run_epoch: journal.run_epoch, control_version: journal.control_version });
           saveRunJournal(repoRoot, journal);
         }
 
         // R05: Drain queued offline controls in strict FIFO order BEFORE reconstructing prior stage state!
-        const resumeCtrl = await this.applyControlIfNeeded(repoRoot, journal, requirement, lease);
-        if (resumeCtrl === 'paused' || resumeCtrl === 'cancelled' || resumeCtrl === 'recovery_required' || resumeCtrl === 'waiting_input') {
+        const resumeCtrl = await this.applyControlIfNeeded(repoRoot, journal, requirement, lease, getLatestWorkspacePolicy);
+        if (resumeCtrl === 'paused' || resumeCtrl === 'cancelled' || resumeCtrl === 'cancelling' || resumeCtrl === 'completed' || resumeCtrl === 'recovery_required' || resumeCtrl === 'waiting_input') {
           const delivery = this.buildDeliveryReport(journal, [], null, null, []);
           journal.delivery_report = delivery;
           saveRunJournal(repoRoot, journal);
           resumeEarlyStop = { journal, delivery };
         } else if (resumeCtrl === 'replan') {
           resumeForcedReplan = true;
+          // If an explicit `correct` command just established a valid scope, clear any pre-correct scope block!
+          const postCorrectScope = refreshEffectiveScope(journal, requirement, 'post-resume-correct');
+          scopeBlockedReason = postCorrectScope.ok ? null : postCorrectScope.reason;
         }
       } else {
         // ---- FRESH OR PRE-SEEDED START ----
@@ -1254,11 +1679,19 @@ export class OrchestrationEngine {
         }
 
         const nowIso = new Date().toISOString();
-        const intersectedScope = intersectWriteScopes(
-          sp.requirement?.allowed_write_paths ?? preLoaded?.allowed_write_paths ?? [],
-          this.config.workspace.allowed_write_paths,
-          this.config.workspace.deny_write_paths,
-        );
+        const latestWsStart = getLatestWorkspacePolicy();
+        const startLocalAllowed = latestWsStart.ok ? latestWsStart.allowed_write_paths : this.config.workspace.allowed_write_paths;
+        const startLocalDeny = latestWsStart.ok ? latestWsStart.deny_write_paths : this.config.workspace.deny_write_paths;
+        const requestedStartScopes = sp.requirement?.allowed_write_paths?.length
+          ? sp.requirement.allowed_write_paths
+          : (preLoaded?.scope_policy?.authorized_paths?.length ? preLoaded.scope_policy.authorized_paths : preLoaded?.allowed_write_paths?.length ? preLoaded.allowed_write_paths : undefined);
+        const startScopePolicy = buildInitialScopePolicy(requestedStartScopes, startLocalAllowed, startLocalDeny);
+        const intersectedScope = [...startScopePolicy.effective_paths];
+        if (!latestWsStart.ok) {
+          scopeBlockedReason = latestWsStart.reason;
+        } else if (startScopePolicy.effective_empty) {
+          scopeBlockedReason = 'Effective write scope is empty at startup after applying workspace allowlist/denylist.';
+        }
 
         // F1: Preserve pre-seeded journal fields (role_overrides, expected_requirement_version, start_request_id)
         journal = preLoaded
@@ -1268,7 +1701,9 @@ export class OrchestrationEngine {
             candidate_sha: baseline.head_sha,
             owner_pid: process.pid,
             template: templateName,
+            config_path: effectiveConfigPath ?? preLoaded.config_path,
             role_overrides: { ...preLoaded.role_overrides, ...(sp.roleOverrides ?? {}) },
+            scope_policy: startScopePolicy,
             allowed_write_paths: intersectedScope,
             expected_requirement_version: sp.expectedRequirementVersion ?? preLoaded.expected_requirement_version,
             updated_at: nowIso,
@@ -1310,8 +1745,12 @@ export class OrchestrationEngine {
             budget: { ...this.config.budgets },
             budget_usage: { model_tasks: 0, plan_revisions: 0, repairs: 0, elapsed_ms: 0 },
             role_overrides: { ...(sp.roleOverrides ?? {}) },
+            config_path: effectiveConfigPath,
+            scope_policy: startScopePolicy,
             allowed_write_paths: intersectedScope,
             prohibited_changes: sp.requirement?.prohibited_changes ?? [],
+            active_repair_round: null,
+            server_cancel_confirmed: false,
             provider_sessions: {},
             last_event_seq: 0,
             steps: [],
@@ -1333,6 +1772,7 @@ export class OrchestrationEngine {
         if (preCancel || journal.state === 'cancelled' || journal.state === 'cancelling') {
           if (preCancel) markControlCommandOutcome(repoRoot, runId, preCancel.id, 'applied', 'Cancelled prior to startup');
           journal.state = 'cancelled';
+          journal.server_cancel_confirmed = true;
           journal.pending_server_cancel = null;
           journal.completed_at = journal.completed_at ?? new Date().toISOString();
           saveRunJournal(repoRoot, journal);
@@ -1343,7 +1783,8 @@ export class OrchestrationEngine {
         appendRunEvent(journal, 'run.queued', 'local_executor', { template: templateName, base_sha: baseline.head_sha });
         saveRunJournal(repoRoot, journal);
 
-        // F1 + R17: Register ONCE, persist server_registered immediately, and wait gracefully on 0-slot PROJECT_CAPACITY!
+        // F1 + R17 + R19: Register ONCE, persist server_registered immediately, wait gracefully on 0-slot PROJECT_CAPACITY,
+        // and hydrate fresh authoritative requirement AFTER acquiring the claim!
         if (this.reporter) {
           try {
             const started = await this.reporter.registerAndClaim({
@@ -1379,20 +1820,7 @@ export class OrchestrationEngine {
             await this.safeSync(journal);
           } catch (startErr) {
             if (startErr instanceof CapacityWaitAbortedError) {
-              if (startErr.outcome === 'control_stop') {
-                const delivery = this.buildDeliveryReport(journal, [], null, null, []);
-                journal.delivery_report = delivery;
-                saveRunJournal(repoRoot, journal);
-                return { journal, delivery };
-              }
-              journal.state = 'waiting_input';
-              journal.waiting_reason = startErr.message;
-              saveRunJournal(repoRoot, journal);
-              await this.safeSync(journal).catch(() => {});
-              const delivery = this.buildDeliveryReport(journal, [], null, null, []);
-              journal.delivery_report = delivery;
-              saveRunJournal(repoRoot, journal);
-              return { journal, delivery };
+              return handleCapacityWaitAbort(startErr, journal);
             }
             throw startErr;
           }
@@ -1423,8 +1851,30 @@ export class OrchestrationEngine {
         .map(id => this.config.test_commands.find(c => c.id === id))
         .filter((c): c is NonNullable<typeof c> => Boolean(c));
 
-      // Start background control watcher & server heartbeat/lease renewal loop (F3/F4/R08)
-      stopMonitors = this.startBackgroundMonitors(repoRoot, journal, () => lease, heartbeatMs);
+      // Start background control watcher, live writer policy watcher (R21/Scenario Q), & server heartbeat/lease renewal loop (F3/F4/R08)
+      const checkLiveWriterPolicy = (): string | null => {
+        if (!configBackedByFile || !journal) return null;
+        const latestWs = getLatestWorkspacePolicy();
+        if (!latestWs.ok) return latestWs.reason;
+        const { policy, legacyAmbiguous } = resolvePersistedScopePolicy(journal.scope_policy, journal.allowed_write_paths);
+        if (legacyAmbiguous) return 'Legacy journal has ambiguous empty write permissions; stopping active writer.';
+        const nextPol = computeEffectiveScopePolicy(policy, latestWs.allowed_write_paths, latestWs.deny_write_paths);
+        if (nextPol.effective_empty) {
+          return `Workspace write permissions changed mid-execution leaving empty effective write scope [${policy.authorized_paths.join(', ')}]; stopping active writer.`;
+        }
+        for (const entryAd of this.activeAdapters.values()) {
+          if (!entryAd.isWriter) continue;
+          const stillAllowed = intersectWriteScopes(entryAd.allowedWritePaths, nextPol.effective_paths, latestWs.deny_write_paths);
+          const shrunk =
+            stillAllowed.length === 0 ||
+            entryAd.allowedWritePaths.some(p => !stillAllowed.includes(p));
+          if (shrunk) {
+            return `Workspace write permissions narrowed while writer was active (writer scope [${entryAd.allowedWritePaths.join(', ')}] no longer covered by [${nextPol.effective_paths.join(', ')}]); stopping active writer.`;
+          }
+        }
+        return null;
+      };
+      stopMonitors = this.startBackgroundMonitors(repoRoot, journal, () => lease, heartbeatMs, checkLiveWriterPolicy);
 
       // Section 5.4: On resume, preserve existing run worktree (including integrated parallel worktree!) without overwriting
       let currentWorktree: ManagedWorktree;
@@ -1452,13 +1902,15 @@ export class OrchestrationEngine {
       journal.candidate_sha = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: currentWorktree.worktree_path, timeout: 5000 })).stdout.trim();
       saveRunJournal(repoRoot, journal);
 
-      // Reconstruct completed artifacts & explicit repair state safely via state-reconstruct (Section 5.4 + R11)
+      // Reconstruct completed artifacts & explicit repair state safely via state-reconstruct (Section 5.4 + R11 + R23)
       let plan: PlanArtifact | null = entry.mode === 'start' ? (entry.startParams.initialPlan ?? null) : null;
       let planReviewApproved = false;
       let hasImplementedCurrentVersion = false;
       let pendingRepairMode = false;
       let lastTestReport: TestReportArtifact | null = null;
+      let lastFailedTestReport: TestReportArtifact | null = null;
       let lastAudit: AuditArtifact | null = null;
+      let lastChangesRequestedAudit: AuditArtifact | null = null;
       let lastChangedFiles: string[] = [];
       const implArtifacts: ImplementationArtifact[] = [];
       let previousAuditIssueSignature = '';
@@ -1466,6 +1918,7 @@ export class OrchestrationEngine {
       let repairRound = journal.budget_usage.repairs;
 
       const pauseForUser = async (reason: string, state: 'waiting_input' | 'failed' | 'recovery_required' = 'waiting_input') => {
+        journal!.budget_usage.elapsed_ms = baseElapsedMs + (Date.now() - startedMs);
         journal!.state = state;
         if (state === 'failed') {
           journal!.failure_reason = reason;
@@ -1487,18 +1940,22 @@ export class OrchestrationEngine {
         return { journal: journal!, delivery };
       };
 
-      // R10: Block immediately if narrowed effective write scope became empty!
+      // R10 + R20 + R21: Block immediately if narrowed effective write scope became empty or config is unreadable!
       if (scopeBlockedReason) {
         return pauseForUser(scopeBlockedReason, 'waiting_input');
       }
 
-      // R06 + R10: Immediately verify candidate worktree scope on resume BEFORE any test, audit, or pending completion replay!
+      // R06 + R10 + R20 + R21: Immediately verify latest workspace policy & candidate worktree scope on resume BEFORE any test, audit, or pending completion replay!
       if (entry.mode === 'resume') {
+        const resumePol = refreshEffectiveScope(journal, requirement, 'resume-worktree-check');
+        if (!resumePol.ok) {
+          return pauseForUser(resumePol.reason, 'waiting_input');
+        }
         const resumeScope = await verifyCandidateWorktreeScope({
           worktreePath: currentWorktree.worktree_path,
           baseSha: journal.base_sha,
-          allowedWritePaths: journal.allowed_write_paths,
-          denyWritePaths: this.config.workspace.deny_write_paths,
+          allowedWritePaths: resumePol.effectiveRunScope,
+          denyWritePaths: resumePol.denyWritePaths,
           stageLabel: 'resume',
         });
         if (!resumeScope.ok) {
@@ -1516,7 +1973,7 @@ export class OrchestrationEngine {
           serverSteps: resumeInspection?.steps,
         });
 
-        // Spec #1 (L72): Reconcile ambiguous crashed `running` model steps before re-dispatching to avoid silent double-billing!
+        // Spec #1 (L72) + Section 6.4: Reconcile ambiguous crashed `running` model steps using their TRUE original run_epoch!
         if (!resumeForcedReplan && reconstructed.ambiguousRunningSteps.length > 0) {
           const desc = reconstructed.ambiguousRunningSteps
             .map(s => `${s.phase}${s.subtask_id ? `/${s.subtask_id}` : ''}#attempt-${s.attempt}(epoch-${s.run_epoch})`)
@@ -1528,7 +1985,17 @@ export class OrchestrationEngine {
               targetStep.failure_code = 'ambiguous_crash_reconciled';
               targetStep.failure_message = 'Step remained in running state after executor crash; reconciled before retry';
               targetStep.completed_at = new Date().toISOString();
-              await this.safeSync(journal, targetStep).catch(() => {});
+              try {
+                await this.safeSync(journal, targetStep);
+              } catch (syncErr) {
+                if (!isTransientReporterError(syncErr)) {
+                  saveRunJournal(repoRoot, journal);
+                  return pauseForUser(
+                    `Failed to reconcile prior-epoch running step ${targetStep.id} on server: ${syncErr instanceof Error ? syncErr.message : String(syncErr)}`,
+                    isFatalFenceError(syncErr) ? 'recovery_required' : 'waiting_input',
+                  );
+                }
+              }
             }
           }
           saveRunJournal(repoRoot, journal);
@@ -1542,21 +2009,88 @@ export class OrchestrationEngine {
           plan = reconstructed.plan;
           planReviewApproved = reconstructed.planReviewApproved;
           hasImplementedCurrentVersion = reconstructed.hasImplementedCurrentVersion;
-          pendingRepairMode = reconstructed.pendingRepairMode;
+          pendingRepairMode = reconstructed.approvedInterruptedRepair;
           lastTestReport = reconstructed.lastTestReport;
+          lastFailedTestReport = reconstructed.lastFailedTestReport;
           lastAudit = reconstructed.lastAudit;
+          lastChangesRequestedAudit = reconstructed.lastChangesRequestedAudit;
           implArtifacts.push(...reconstructed.implArtifacts);
+
+          // R23: Strictly enforce repair budget on unapproved test/audit failures during resume!
+          if (reconstructed.unapprovedFailure) {
+            const uf = reconstructed.unapprovedFailure;
+            if (templateName === 'audit_only') {
+              return pauseForUser(`Previous ${uf.trigger === 'test_failure' ? 'tests' : 'audit'} failed in audit_only mode: ${uf.reason}`, 'waiting_input');
+            }
+            if (journal.budget_usage.repairs >= this.config.budgets.max_repairs) {
+              journal.active_repair_round = null;
+              saveRunJournal(repoRoot, journal);
+              return pauseForUser(
+                `Repair budget (${this.config.budgets.max_repairs}) exhausted after ${uf.trigger === 'test_failure' ? 'test failure' : 'audit findings'}: ${uf.reason}. Fix code manually or increase budgets.max_repairs before resuming.`,
+                'waiting_input',
+              );
+            }
+            // User explicitly increased max_repairs before resuming -> approve & persist new repair round cleanly!
+            repairRound = journal.budget_usage.repairs + 1;
+            journal.budget_usage.repairs = repairRound;
+            journal.active_repair_round = {
+              round: repairRound,
+              trigger: uf.trigger,
+              trigger_step_id: uf.step_id,
+              approved_at: new Date().toISOString(),
+            };
+            appendRunEvent(journal, 'budget.repair_approved', 'local_executor', {
+              round: repairRound,
+              trigger: uf.trigger,
+              max_repairs: this.config.budgets.max_repairs,
+            });
+            saveRunJournal(repoRoot, journal);
+            pendingRepairMode = true;
+            hasImplementedCurrentVersion = false;
+          } else if (
+            !pendingRepairMode &&
+            hasImplementedCurrentVersion &&
+            !lastTestReport &&
+            resumeScope.inspection.dirty &&
+            this.config.workspace.allow_checkpoint_commits
+          ) {
+            // Scenario N: User manually edited the worktree to fix code after budget exhaustion -> commit manual fix before re-testing!
+            const manualCp = await createCheckpointCommit({
+              worktreePath: currentWorktree.worktree_path,
+              baseSha: journal.base_sha,
+              allowedWritePaths: resumePol.effectiveRunScope,
+              denyWritePaths: resumePol.denyWritePaths,
+              message: 'fix(orch): capture manual user fix before re-verification',
+            });
+            journal.candidate_sha = manualCp.sha;
+            journal.worktree_fingerprint = (await computeWorktreeFingerprint(currentWorktree.worktree_path)).fingerprint;
+            saveRunJournal(repoRoot, journal);
+          }
         }
 
-        // Section 5.3 + 7.5: If resuming with a valid full `pending_completion` (crash before/during finalization),
-        // replay the exact persisted completion request with its original request_id and ZERO duplicate model calls!
+        // Section 5.3 + 7.5 + R21: If resuming with a valid full `pending_completion` (crash before/during finalization),
+        // re-check LATEST workspace permissions & worktree scope, then replay with original request_id and ZERO duplicate model calls!
         if (!resumeForcedReplan && journal.pending_completion && lease && this.reporter) {
+          const replayPol = refreshEffectiveScope(journal, requirement, 'pending-completion-replay');
+          if (!replayPol.ok) {
+            return pauseForUser(replayPol.reason, 'waiting_input');
+          }
+          const replayScope = await verifyCandidateWorktreeScope({
+            worktreePath: currentWorktree.worktree_path,
+            baseSha: journal.base_sha,
+            allowedWritePaths: replayPol.effectiveRunScope,
+            denyWritePaths: replayPol.denyWritePaths,
+            stageLabel: 'pending-completion replay',
+          });
+          if (!replayScope.ok) {
+            return pauseForUser(replayScope.reason, 'waiting_input');
+          }
           const pc = journal.pending_completion;
           const parsedTest = pc.test_report ? testReportArtifactSchema.safeParse(pc.test_report) : null;
           const parsedDelivery = pc.delivery ? deliveryReportArtifactSchema.safeParse(pc.delivery) : null;
           const versionsValid =
             pc.candidate_sha === curHead &&
-            !resumeScope.inspection.dirty &&
+            !replayScope.inspection.dirty &&
             (pc.requirement_version === undefined || pc.requirement_version === requirement.requirement_version) &&
             (pc.task_definition_version === undefined || pc.task_definition_version === (requirement.task_definition_version ?? journal.task_definition_version));
           if (versionsValid && parsedTest?.success && parsedDelivery?.success) {
@@ -1577,6 +2111,7 @@ export class OrchestrationEngine {
               journal.lease_id = null;
               journal.lease_epoch = null;
               journal.pending_completion = null;
+              journal.active_repair_round = null;
               for (const st of journal.parallel_subtasks) {
                 if (st.status === 'integrated') st.status = 'completed';
               }
@@ -1614,19 +2149,118 @@ export class OrchestrationEngine {
         hasImplementedCurrentVersion = false;
         pendingRepairMode = false;
         lastTestReport = null;
+        lastFailedTestReport = null;
         lastAudit = null;
+        lastChangesRequestedAudit = null;
         previousAuditIssueSignature = '';
+        journal!.active_repair_round = null;
         needsPlanning = template.steps.includes('planning');
         needsPlanReview = template.steps.includes('plan_review');
         needsImplementation = template.steps.includes('implementing') || template.steps.includes('parallel_implementing');
+      };
+
+      // R19 #12: Detect authoritative server requirement/definition drift between claim and model dispatch!
+      const verifyRequirementFreshBeforeModel = async (
+        stageLabel: string,
+      ): Promise<'fresh' | 'replan' | { stop: { journal: OrchestrationRunJournal; delivery: DeliveryReportArtifact } }> => {
+        if (!this.reporter) return 'fresh';
+        try {
+          const latest = await this.reporter.inspectRun({ runId: journal!.run_id, changeId: journal!.change_id });
+          if (
+            journal!.expected_requirement_version !== undefined &&
+            latest.goal.definition_version !== journal!.expected_requirement_version
+          ) {
+            return {
+              stop: await pauseForUser(
+                `STALE_VERSION: Goal definition_version changed from expected ${journal!.expected_requirement_version} to ${latest.goal.definition_version} before ${stageLabel}.`,
+                'waiting_input',
+              ),
+            };
+          }
+          if (
+            latest.change.lifecycle === 'managed' &&
+            latest.change.goal_definition_version !== latest.goal.definition_version
+          ) {
+            return {
+              stop: await pauseForUser(
+                `REPLAN_REQUIRED: Parent goal definition changed (${latest.change.goal_definition_version} -> ${latest.goal.definition_version}) before ${stageLabel}; update task definition before continuing.`,
+                'waiting_input',
+              ),
+            };
+          }
+          const currentTaskVer = requirement.task_definition_version ?? journal!.task_definition_version;
+          const isManaged = latest.change.lifecycle === 'managed' && latest.change.task_acceptance.length > 0;
+          const latestAcceptanceTexts = isManaged ? latest.change.task_acceptance : latest.goal.acceptance;
+          const acceptanceChanged =
+            latestAcceptanceTexts.length !== requirement.acceptance.length ||
+            latestAcceptanceTexts.some((txt, idx) => requirement.acceptance[idx]?.text !== txt);
+          const defChanged =
+            latest.goal.definition_version !== requirement.requirement_version ||
+            latest.change.definition_version !== currentTaskVer ||
+            latest.goal.objective !== requirement.objective ||
+            latest.change.title !== (requirement.task_title ?? requirement.title) ||
+            acceptanceChanged;
+          if (!defChanged) return 'fresh';
+
+          // Refresh requirement from THIS single consistent snapshot and force replan so NO stale artifact survives!
+          const refreshedAcceptance = isManaged
+            ? latest.change.task_acceptance.map((text, index) => ({
+              index,
+              text,
+              ...(latest.change.goal_criteria_indices[index] !== undefined ? { goal_criterion_index: latest.change.goal_criteria_indices[index] } : {}),
+            }))
+            : latest.goal.acceptance.map((text, index) => ({ index, text }));
+
+          Object.assign(requirement, {
+            title: latest.change.title || latest.goal.title,
+            task_title: latest.change.title,
+            parent_goal_title: latest.goal.title,
+            objective: latest.goal.objective,
+            acceptance: refreshedAcceptance,
+            hint_scope: latest.change.likely_scope,
+            requirement_version: latest.goal.definition_version,
+            task_definition_version: latest.change.definition_version,
+            goal_definition_version: latest.goal.definition_version,
+          });
+          journal!.requirement_version = latest.goal.definition_version;
+          journal!.task_definition_version = latest.change.definition_version;
+          journal!.pending_completion = null;
+          if (lease) {
+            lease.change_version = latest.change.version;
+            lease.definition_version = latest.change.definition_version;
+            lease.goal_definition_version = latest.change.goal_definition_version;
+            lease.goal_version = latest.goal.version;
+          }
+          appendRunEvent(journal!, 'requirement.refreshed', 'local_executor', {
+            stage: stageLabel,
+            requirement_version: latest.goal.definition_version,
+            task_definition_version: latest.change.definition_version,
+          });
+          invalidateForReplan();
+          saveRunJournal(repoRoot, journal!);
+          await this.safeSync(journal!).catch(() => {});
+          return 'replan';
+        } catch (err) {
+          if (isTransientReporterError(err)) return 'fresh';
+          if (isFatalFenceError(err)) {
+            this.fatalFenceError = err instanceof Error ? err : new Error(String(err));
+            return { stop: await pauseForUser(`Execution authority lost before ${stageLabel}: ${this.fatalFenceError.message}`, 'recovery_required') };
+          }
+          throw err;
+        }
       };
 
       const checkFenceOrControl = async (): Promise<'continue' | 'replan' | { stop: { journal: OrchestrationRunJournal; delivery: DeliveryReportArtifact } }> => {
         if (this.fatalFenceError) {
           return { stop: await pauseForUser(`Execution authority lost: ${this.fatalFenceError.message}`, 'recovery_required') };
         }
-        const ctrl = await this.applyControlIfNeeded(repoRoot, journal!, requirement, lease);
-        if (ctrl === 'paused' || ctrl === 'cancelled' || ctrl === 'recovery_required' || ctrl === 'waiting_input') {
+        if (this.livePolicyViolation) {
+          const reason = this.livePolicyViolation;
+          this.livePolicyViolation = null;
+          return { stop: await pauseForUser(reason, 'waiting_input') };
+        }
+        const ctrl = await this.applyControlIfNeeded(repoRoot, journal!, requirement, lease, getLatestWorkspacePolicy);
+        if (ctrl === 'paused' || ctrl === 'cancelled' || ctrl === 'cancelling' || ctrl === 'completed' || ctrl === 'recovery_required' || ctrl === 'waiting_input') {
           const delivery = this.buildDeliveryReport(journal!, lastChangedFiles, lastTestReport, lastAudit, implArtifacts);
           journal!.delivery_report = delivery;
           saveRunJournal(repoRoot, journal!);
@@ -1665,6 +2299,12 @@ export class OrchestrationEngine {
             }
 
             if (!plan || planFeedback) {
+              const freshPlan = await verifyRequirementFreshBeforeModel('planning');
+              if (typeof freshPlan === 'object') return freshPlan.stop;
+              if (freshPlan === 'replan') {
+                planFeedback = '';
+                continue mainLoop;
+              }
               const planStepAttempt = nextStepAttempt(journal, 'planning');
               journal.state = 'planning';
               saveRunJournal(repoRoot, journal);
@@ -1747,6 +2387,7 @@ export class OrchestrationEngine {
               return pauseForUser(`Plan revision budget (${this.config.budgets.max_plan_revisions}) exhausted: ${revRes.data.summary}`);
             }
             journal.budget_usage.plan_revisions += 1;
+            saveRunJournal(repoRoot, journal);
             planFeedback = JSON.stringify(revRes.data.issues);
           }
           needsPlanning = false;
@@ -1760,12 +2401,39 @@ export class OrchestrationEngine {
             return pauseForUser('Switchboard server is temporarily unreachable; pausing before dispatching write work.', 'waiting_input');
           }
 
+          // R19 #12: Verify authoritative server definitions did not drift before dispatching implementation!
+          const freshImpl = await verifyRequirementFreshBeforeModel('implementation');
+          if (typeof freshImpl === 'object') return freshImpl.stop;
+          if (freshImpl === 'replan') continue mainLoop;
+
+          // R20 + R21: Reload LATEST workspace write permissions before starting any write stage!
+          const preImplPol = refreshEffectiveScope(journal, requirement, 'pre-implementation');
+          if (!preImplPol.ok) {
+            return pauseForUser(preImplPol.reason, 'waiting_input');
+          }
+
           const hasPendingParallelSubtasks =
             journal.parallel_subtasks.length > 0 &&
             journal.parallel_subtasks.some(st => st.status !== 'integrated' && st.status !== 'completed');
           const useParallelWaves =
             template.steps.includes('parallel_implementing') &&
             (!pendingRepairMode || hasPendingParallelSubtasks);
+
+          // R23 safety belt: NEVER dispatch a repair model call without an approved repair round within budget!
+          if (!useParallelWaves && pendingRepairMode && !journal.active_repair_round) {
+            if (journal.budget_usage.repairs >= this.config.budgets.max_repairs) {
+              return pauseForUser(`Repair budget (${this.config.budgets.max_repairs}) exhausted; refusing to dispatch unapproved repair model call.`, 'waiting_input');
+            }
+            repairRound = journal.budget_usage.repairs + 1;
+            journal.budget_usage.repairs = repairRound;
+            journal.active_repair_round = {
+              round: repairRound,
+              trigger: lastChangesRequestedAudit ? 'audit_changes_requested' : 'test_failure',
+              trigger_step_id: randomUUID(),
+              approved_at: new Date().toISOString(),
+            };
+            saveRunJournal(repoRoot, journal);
+          }
 
           if (lease?.lease_id && this.reporter) {
             const stageAttempt = nextStepAttempt(journal, pendingRepairMode ? 'repairing' : 'implementing');
@@ -1831,12 +2499,12 @@ export class OrchestrationEngine {
               if (!splitRes.ok) return pauseForUser(`Parallel split planning failed: ${splitRes.reason}`);
               split = splitRes.data;
 
-              // F7: Intersect EVERY subtask scope with authorized local + user scopes!
+              // F7 + R20 + R21: Intersect EVERY subtask scope with LATEST effective run scope & deny list!
               for (const sub of split.subtasks) {
                 const intersected = intersectWriteScopes(
                   sub.allowed_write_paths,
-                  journal.allowed_write_paths,
-                  this.config.workspace.deny_write_paths,
+                  preImplPol.effectiveRunScope,
+                  preImplPol.denyWritePaths,
                 );
                 if (intersected.length === 0) {
                   return pauseForUser(`Parallel subtask "${sub.subtask_id}" requested write paths outside authorized scope (${sub.allowed_write_paths.join(', ')})`);
@@ -1873,6 +2541,10 @@ export class OrchestrationEngine {
               activeSubtaskLeases: this.activeSubtaskLeases,
               existingWorktree: currentWorktree.branch_name.endsWith('-integrated') ? currentWorktree : undefined,
               runSubtaskModel: async ({ subtaskId, roleId, cwd: subCwd, prompt: subPrompt, allowedWritePaths }) => {
+                const subPol = refreshEffectiveScope(journal!, requirement, `parallel-subtask-${subtaskId}-model`);
+                if (!subPol.ok) {
+                  return { ok: false, errorCode: 'policy_blocked', reason: subPol.reason };
+                }
                 const r = await this.runModelStep({
                   repoRoot,
                   journal: journal!,
@@ -1887,6 +2559,7 @@ export class OrchestrationEngine {
                   startedMs,
                   baseElapsedMs,
                   allowedWritePaths,
+                  denyWritePaths: subPol.denyWritePaths,
                 });
                 return r.ok ? { ok: true, data: r.data } : { ok: false, errorCode: r.errorCode, reason: r.reason };
               },
@@ -1903,6 +2576,8 @@ export class OrchestrationEngine {
                 readPendingControlCommands(repoRoot, journal!.run_id).some(
                   c => c.action === 'cancel' || c.action === 'pause' || c.action === 'correct',
                 ),
+              getLivePolicyViolation: () => this.livePolicyViolation,
+              refreshWorkspacePolicy: (stageLabel) => refreshEffectiveScope(journal!, requirement, stageLabel),
               isStopUnconfirmed: () => this.stopUnconfirmed,
               interruptAllActive: () => this.interruptAllActive(),
               checkBudgetExceeded: () => this.checkBudget(journal!, startedMs, baseElapsedMs, false),
@@ -1961,7 +2636,7 @@ export class OrchestrationEngine {
             }
             saveRunJournal(repoRoot, journal);
           } else {
-            // R11: Strictly separate normal implementation (and pause/resume retries!) from test/audit-triggered repair rounds!
+            // R11 + R23: Strictly separate normal implementation from budgeted repair rounds & ALWAYS include failure context!
             const isRepair = pendingRepairMode;
             const stepPhase = isRepair ? 'repairing' : 'implementing';
             const stepAttempt = nextStepAttempt(journal, stepPhase);
@@ -1969,14 +2644,17 @@ export class OrchestrationEngine {
             saveRunJournal(repoRoot, journal);
             await this.safeSync(journal);
 
+            const failingTestCtx = (lastTestReport && !lastTestReport.overall_passed) ? lastTestReport : lastFailedTestReport;
+            const failingAuditCtx = (lastAudit && lastAudit.verdict === 'changes_requested') ? lastAudit : lastChangesRequestedAudit;
+
             const implPrompt = [
               isRepair
                 ? 'TASK: Repair the verified issues below in this worktree and return IMPLEMENTATION_ARTIFACT in strict JSON.'
                 : 'TASK: Implement the approved plan in this worktree and return IMPLEMENTATION_ARTIFACT in strict JSON.',
               `Requirement:\n${JSON.stringify(requirement)}`,
               plan ? `Approved Plan:\n${JSON.stringify(plan)}` : '',
-              lastTestReport && !lastTestReport.overall_passed ? `Failing Test Report:\n${JSON.stringify(lastTestReport)}` : '',
-              lastAudit && lastAudit.verdict === 'changes_requested' ? `Code Audit Issues to Fix:\n${JSON.stringify(lastAudit.issues)}` : '',
+              failingTestCtx ? `Failing Test Report:\n${JSON.stringify(failingTestCtx)}` : '',
+              failingAuditCtx ? `Code Audit Issues to Fix:\n${JSON.stringify(failingAuditCtx.issues)}` : '',
               'Return ONLY JSON matching: { summary, changed_files_claimed, unresolved_items, used_feedback, recommended_test_ids, addressed_issue_ids }.',
             ].filter(Boolean).join('\n\n');
 
@@ -1993,18 +2671,29 @@ export class OrchestrationEngine {
               startedMs,
               baseElapsedMs,
               candidateSha: journal.candidate_sha,
+              allowedWritePaths: preImplPol.effectiveRunScope,
+              denyWritePaths: preImplPol.denyWritePaths,
             });
+            if (implRes.ok && isRepair && journal.active_repair_round) {
+              journal.active_repair_round = null;
+              saveRunJournal(repoRoot, journal);
+            }
             const postImpl = await checkFenceOrControl();
             if (typeof postImpl === 'object') return postImpl.stop;
             if (postImpl === 'replan') continue mainLoop;
             if (!implRes.ok) return pauseForUser(`Implementation failed (${implRes.errorCode}): ${implRes.reason}`);
             implArtifacts.push(implRes.data);
 
+            // R21: Reload LATEST workspace permissions AFTER implementation & BEFORE creating checkpoint commit!
+            const postImplPol = refreshEffectiveScope(journal, requirement, 'post-implementation');
+            if (!postImplPol.ok) {
+              return pauseForUser(postImplPol.reason, 'waiting_input');
+            }
             const implScope = await verifyCandidateWorktreeScope({
               worktreePath: currentWorktree.worktree_path,
               baseSha: journal.base_sha,
-              allowedWritePaths: journal.allowed_write_paths,
-              denyWritePaths: this.config.workspace.deny_write_paths,
+              allowedWritePaths: postImplPol.effectiveRunScope,
+              denyWritePaths: postImplPol.denyWritePaths,
               stageLabel: 'post-implementation',
             });
             if (!implScope.ok) {
@@ -2017,8 +2706,8 @@ export class OrchestrationEngine {
               const cp = await createCheckpointCommit({
                 worktreePath: currentWorktree.worktree_path,
                 baseSha: journal.base_sha,
-                allowedWritePaths: journal.allowed_write_paths,
-                denyWritePaths: this.config.workspace.deny_write_paths,
+                allowedWritePaths: postImplPol.effectiveRunScope,
+                denyWritePaths: postImplPol.denyWritePaths,
                 message: isRepair ? `fix(orch): repair round ${Math.max(1, repairRound)}` : `feat(orch): implement ${requirement.title.slice(0, 72)}`,
               });
               journal.candidate_sha = cp.sha;
@@ -2027,14 +2716,19 @@ export class OrchestrationEngine {
             }
             const fpAfterImpl = await computeWorktreeFingerprint(currentWorktree.worktree_path);
             journal.worktree_fingerprint = fpAfterImpl.fingerprint;
+            journal.active_repair_round = null;
             saveRunJournal(repoRoot, journal);
             await afterStepHook?.(stepPhase, journal, currentWorktree.worktree_path);
           }
 
           needsImplementation = false;
           pendingRepairMode = false;
+          journal.active_repair_round = null;
           lastTestReport = null;
+          lastFailedTestReport = null;
           lastAudit = null;
+          lastChangesRequestedAudit = null;
+          saveRunJournal(repoRoot, journal);
           continue mainLoop;
         }
 
@@ -2044,12 +2738,16 @@ export class OrchestrationEngine {
           if (typeof preTest === 'object') return preTest.stop;
           if (preTest === 'replan') continue mainLoop;
 
-          // R06: Verify candidate worktree scope BEFORE running local tests!
+          // R06 + R21: Reload LATEST workspace permissions & verify candidate worktree scope BEFORE running local tests!
+          const preTestPol = refreshEffectiveScope(journal, requirement, 'pre-test');
+          if (!preTestPol.ok) {
+            return pauseForUser(preTestPol.reason, 'waiting_input');
+          }
           const preTestScope = await verifyCandidateWorktreeScope({
             worktreePath: currentWorktree.worktree_path,
             baseSha: journal.base_sha,
-            allowedWritePaths: journal.allowed_write_paths,
-            denyWritePaths: this.config.workspace.deny_write_paths,
+            allowedWritePaths: preTestPol.effectiveRunScope,
+            denyWritePaths: preTestPol.denyWritePaths,
             stageLabel: 'pre-test',
           });
           if (!preTestScope.ok) {
@@ -2175,11 +2873,21 @@ export class OrchestrationEngine {
             if (templateName === 'audit_only') {
               return pauseForUser(`Local tests failed in audit_only mode: ${testStep.failure_message}`);
             }
+            lastFailedTestReport = testReport;
             if (repairRound >= this.config.budgets.max_repairs) {
+              journal.active_repair_round = null;
+              saveRunJournal(repoRoot, journal);
               return pauseForUser(`Repair budget (${this.config.budgets.max_repairs}) exhausted after test failure: ${testStep.failure_message}`);
             }
             repairRound++;
             journal.budget_usage.repairs = repairRound;
+            journal.active_repair_round = {
+              round: repairRound,
+              trigger: 'test_failure',
+              trigger_step_id: testStep.id,
+              approved_at: new Date().toISOString(),
+            };
+            saveRunJournal(repoRoot, journal);
             pendingRepairMode = true;
             needsImplementation = true;
             continue mainLoop;
@@ -2192,17 +2900,25 @@ export class OrchestrationEngine {
           if (typeof preAudit === 'object') return preAudit.stop;
           if (preAudit === 'replan') continue mainLoop;
 
+          const freshAudit = await verifyRequirementFreshBeforeModel('code_review');
+          if (typeof freshAudit === 'object') return freshAudit.stop;
+          if (freshAudit === 'replan') continue mainLoop;
+
           const auditStepAttempt = nextStepAttempt(journal, 'code_review');
           journal.state = 'code_review';
           saveRunJournal(repoRoot, journal);
           await this.safeSync(journal);
 
-          // R06: Verify candidate worktree scope BEFORE code audit (NEVER ignore violations!)
+          // R06 + R21: Reload LATEST workspace permissions & verify candidate worktree scope BEFORE code audit!
+          const preAuditPol = refreshEffectiveScope(journal, requirement, 'pre-audit');
+          if (!preAuditPol.ok) {
+            return pauseForUser(preAuditPol.reason, 'waiting_input');
+          }
           const auditScope = await verifyCandidateWorktreeScope({
             worktreePath: currentWorktree.worktree_path,
             baseSha: journal.base_sha,
-            allowedWritePaths: journal.allowed_write_paths,
-            denyWritePaths: this.config.workspace.deny_write_paths,
+            allowedWritePaths: preAuditPol.effectiveRunScope,
+            denyWritePaths: preAuditPol.denyWritePaths,
             stageLabel: 'pre-audit',
           });
           if (!auditScope.ok) {
@@ -2256,6 +2972,22 @@ export class OrchestrationEngine {
           lastAudit = auditRes.data;
           await afterStepHook?.('code_review', journal, currentWorktree.worktree_path);
 
+          // R21: Re-check LATEST workspace permissions immediately AFTER audit completes!
+          const postAuditPol = refreshEffectiveScope(journal, requirement, 'post-audit');
+          if (!postAuditPol.ok) {
+            return pauseForUser(postAuditPol.reason, 'waiting_input');
+          }
+          const postAuditScope = await verifyCandidateWorktreeScope({
+            worktreePath: currentWorktree.worktree_path,
+            baseSha: journal.base_sha,
+            allowedWritePaths: postAuditPol.effectiveRunScope,
+            denyWritePaths: postAuditPol.denyWritePaths,
+            stageLabel: 'post-audit',
+          });
+          if (!postAuditScope.ok) {
+            return pauseForUser(postAuditScope.reason, 'waiting_input');
+          }
+
           if (lastAudit.reviewed_sha !== diffInfo.head_sha && !diffInfo.head_sha.startsWith(lastAudit.reviewed_sha)) {
             return pauseForUser(`Audit reviewed_sha (${lastAudit.reviewed_sha}) does not match candidate HEAD (${diffInfo.head_sha})`);
           }
@@ -2271,12 +3003,22 @@ export class OrchestrationEngine {
               return pauseForUser(`Repeated audit issues detected without resolution (${lastAudit.issues.map(i => i.id).join(', ')}); stopping early to avoid infinite loop.`);
             }
             previousAuditIssueSignature = issueSig;
+            lastChangesRequestedAudit = lastAudit;
 
             if (repairRound >= this.config.budgets.max_repairs) {
+              journal.active_repair_round = null;
+              saveRunJournal(repoRoot, journal);
               return pauseForUser(`Repair budget (${this.config.budgets.max_repairs}) exhausted after audit findings: ${lastAudit.summary}`);
             }
             repairRound++;
             journal.budget_usage.repairs = repairRound;
+            journal.active_repair_round = {
+              round: repairRound,
+              trigger: 'audit_changes_requested',
+              trigger_step_id: auditRes.step.id,
+              approved_at: new Date().toISOString(),
+            };
+            saveRunJournal(repoRoot, journal);
             pendingRepairMode = true;
             needsImplementation = true;
             continue mainLoop;
@@ -2288,12 +3030,16 @@ export class OrchestrationEngine {
         if (typeof preFinalize === 'object') return preFinalize.stop;
         if (preFinalize === 'replan') continue mainLoop;
 
-        // R06: Authoritative final scope gate across BOTH committed & uncommitted changes!
+        // R06 + R21: Authoritative final scope gate using LATEST workspace permissions across BOTH committed & uncommitted changes!
+        const finalPol = refreshEffectiveScope(journal, requirement, 'finalization');
+        if (!finalPol.ok) {
+          return pauseForUser(finalPol.reason, 'waiting_input');
+        }
         const finalScope = await verifyCandidateWorktreeScope({
           worktreePath: currentWorktree.worktree_path,
           baseSha: journal.base_sha,
-          allowedWritePaths: journal.allowed_write_paths,
-          denyWritePaths: this.config.workspace.deny_write_paths,
+          allowedWritePaths: finalPol.effectiveRunScope,
+          denyWritePaths: finalPol.denyWritePaths,
           stageLabel: 'finalization',
         });
         if (!finalScope.ok) {
@@ -2329,8 +3075,8 @@ export class OrchestrationEngine {
           const cp = await createCheckpointCommit({
             worktreePath: currentWorktree.worktree_path,
             baseSha: journal.base_sha,
-            allowedWritePaths: journal.allowed_write_paths,
-            denyWritePaths: this.config.workspace.deny_write_paths,
+            allowedWritePaths: finalPol.effectiveRunScope,
+            denyWritePaths: finalPol.denyWritePaths,
             message: 'chore(orch): capture post-audit worktree changes for re-verification',
           });
           journal.candidate_sha = cp.sha;
@@ -2470,6 +3216,30 @@ export class OrchestrationEngine {
         };
         saveRunJournal(repoRoot, journal);
 
+        // Section 6.2: Authoritatively sync `finalizing` state to server BEFORE sending `completeRunAtomically`
+        // so server-side resume handover relies ONLY on server-confirmed `existing.state === 'finalizing'`!
+        await this.safeSync(journal).catch(() => {});
+
+        // R21: Final pre-send dynamic permission re-check right before transmitting completion!
+        const preSendPol = refreshEffectiveScope(journal, requirement, 'pre-complete-send');
+        if (!preSendPol.ok) {
+          journal.pending_completion = null;
+          saveRunJournal(repoRoot, journal);
+          return pauseForUser(preSendPol.reason, 'waiting_input');
+        }
+        const preSendScope = await verifyCandidateWorktreeScope({
+          worktreePath: currentWorktree.worktree_path,
+          baseSha: journal.base_sha,
+          allowedWritePaths: preSendPol.effectiveRunScope,
+          denyWritePaths: preSendPol.denyWritePaths,
+          stageLabel: 'pre-complete-send',
+        });
+        if (!preSendScope.ok) {
+          journal.pending_completion = null;
+          saveRunJournal(repoRoot, journal);
+          return pauseForUser(preSendScope.reason, 'waiting_input');
+        }
+
         // Flush memory writes BEFORE completeRunAtomically (while lease & session are still active!)
         await this.flushPendingMemoryWrites(repoRoot, journal, lease);
 
@@ -2569,9 +3339,15 @@ export class OrchestrationEngine {
     } finally {
       stopMonitors?.();
       if (lease && this.reporter) {
-        // Section 7.5: When stop is unconfirmed or run is in `finalizing` / `recovery_required`,
-        // NEVER release leases OR call `closeSession` (which releases all leases for that session on the server)!
-        const preserveAuthority = this.stopUnconfirmed || journal?.state === 'finalizing' || journal?.state === 'recovery_required';
+        // Section 7.5 + R22 + R24: When stop is unconfirmed, or run is in `finalizing` / `recovery_required` /
+        // offline-pending `cancelling` / `pending_resume`, NEVER release leases OR close the server session!
+        // Preserving `pending_resume`'s session lets the next retry reuse the exact same session_id + request_id!
+        const preserveAuthority =
+          this.stopUnconfirmed ||
+          journal?.state === 'finalizing' ||
+          journal?.state === 'recovery_required' ||
+          journal?.pending_resume !== null ||
+          (journal?.state === 'cancelling' && journal.pending_server_cancel !== null);
         if (preserveAuthority) {
           this.reporter.disconnectTransportOnly();
         } else {
@@ -2584,6 +3360,7 @@ export class OrchestrationEngine {
         }
       }
       if (journal) {
+        journal.budget_usage.elapsed_ms = Math.max(journal.budget_usage.elapsed_ms, baseElapsedMs + (Date.now() - startedMs));
         journal.owner_pid = 0;
         saveRunJournal(repoRoot, journal);
       }

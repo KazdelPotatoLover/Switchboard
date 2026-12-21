@@ -394,13 +394,55 @@ export function createDefaultOrchestrationConfig(): OrchestrationConfig {
 
 export const ORCHESTRATION_CONFIG_RELATIVE_PATH = '.switchboard/orchestration.json';
 
+export function resolveOrchestrationConfigPath(cwd: string, explicitPath?: string): string {
+  return explicitPath ? resolve(cwd, explicitPath) : resolve(cwd, ORCHESTRATION_CONFIG_RELATIVE_PATH);
+}
+
 export function loadOrchestrationConfig(cwd: string, explicitPath?: string): OrchestrationConfig {
-  const path = explicitPath ? resolve(explicitPath) : resolve(cwd, ORCHESTRATION_CONFIG_RELATIVE_PATH);
+  const path = resolveOrchestrationConfigPath(cwd, explicitPath);
   if (!existsSync(path)) {
     return createDefaultOrchestrationConfig();
   }
   const raw = JSON.parse(readFileSync(path, 'utf8')) as unknown;
   return orchestrationConfigSchema.parse(raw);
+}
+
+export type WorkspaceWriteScopePolicy = {
+  allowed_write_paths: string[];
+  deny_write_paths: string[];
+};
+
+/**
+ * Dynamically reloads ONLY workspace write allowlist/denylist from the orchestration config file (R21).
+ * NEVER silently swaps providers, models, test commands, or budgets mid-run.
+ * Fails closed whenever the config file is missing, unreadable, or has syntax/schema errors.
+ */
+export function loadLatestWorkspaceScopePolicy(
+  cwd: string,
+  explicitPath?: string,
+): { ok: true; policy: WorkspaceWriteScopePolicy; path: string } | { ok: false; reason: string; path: string } {
+  const path = resolveOrchestrationConfigPath(cwd, explicitPath);
+  if (!existsSync(path)) {
+    return { ok: false, path, reason: `Workspace orchestration config file is missing (${explicitPath ?? ORCHESTRATION_CONFIG_RELATIVE_PATH}); refusing to reuse cached write permissions.` };
+  }
+  try {
+    const raw = JSON.parse(readFileSync(path, 'utf8')) as unknown;
+    const parsed = orchestrationConfigSchema.parse(raw);
+    return {
+      ok: true,
+      path,
+      policy: {
+        allowed_write_paths: [...parsed.workspace.allowed_write_paths],
+        deny_write_paths: [...parsed.workspace.deny_write_paths],
+      },
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      path,
+      reason: `Workspace orchestration config could not be read or parsed (${err instanceof Error ? err.message : String(err)}); refusing to reuse cached write permissions.`,
+    };
+  }
 }
 
 /**
@@ -485,9 +527,13 @@ function normalizeScopePrefix(p: string): string | null {
 /**
  * Computes the strict intersection of requested user/subtask scopes against locally authorized
  * workspace write scopes (excluding denied paths). Never allows widening local permissions.
+ *
+ * IMPORTANT (R20):
+ * - `requestedScopes === undefined | null`: caller did NOT specify extra scope restrictions -> returns local allowed minus denied.
+ * - `requestedScopes` is an array (INCLUDING `[]`): explicit authorization set -> empty array ALWAYS returns `[]` (no write access!).
  */
 export function intersectWriteScopes(
-  requestedScopes: string[],
+  requestedScopes: string[] | null | undefined,
   localAllowedScopes: string[],
   denyScopes: string[] = [],
 ): string[] {
@@ -495,8 +541,11 @@ export function intersectWriteScopes(
   const denied = denyScopes.map(s => s.replace(/\\/g, '/').trim().replace(/^\.\//, '').replace(/\/+$/, '')).filter(Boolean);
   const isDenied = (p: string) => denied.some(d => p === d || p.startsWith(`${d}/`));
 
-  if (requestedScopes.length === 0) {
+  if (requestedScopes === undefined || requestedScopes === null) {
     return allowed.filter(a => !isDenied(a));
+  }
+  if (requestedScopes.length === 0) {
+    return [];
   }
 
   const out = new Set<string>();
@@ -517,4 +566,102 @@ export function intersectWriteScopes(
     }
   }
   return [...out];
+}
+
+export type ScopePolicyState = {
+  mode: 'unrestricted' | 'restricted';
+  original_paths: string[];
+  authorized_paths: string[];
+  source: 'workspace_default' | 'run_initial' | 'user_correction' | 'legacy_unknown';
+  effective_paths: string[];
+  effective_empty: boolean;
+  policy_version: number;
+};
+
+/**
+ * Initializes the durable run-level write scope policy (R20).
+ * Captures the run's initial authorization ceiling (`original_paths` / `authorized_paths`)
+ * so subsequent narrows or workspace changes NEVER lose the ceiling or expand permissions.
+ */
+export function buildInitialScopePolicy(
+  requestedScopes: string[] | undefined,
+  localAllowedScopes: string[],
+  localDenyScopes: string[],
+): ScopePolicyState {
+  const hasExplicitRequest = requestedScopes !== undefined && requestedScopes.length > 0;
+  const effective = intersectWriteScopes(
+    hasExplicitRequest ? requestedScopes : undefined,
+    localAllowedScopes,
+    localDenyScopes,
+  );
+  return {
+    mode: 'restricted',
+    original_paths: [...effective],
+    authorized_paths: [...effective],
+    source: hasExplicitRequest ? 'run_initial' : 'workspace_default',
+    effective_paths: [...effective],
+    effective_empty: effective.length === 0,
+    policy_version: 1,
+  };
+}
+
+/**
+ * Safely upgrades a legacy journal lacking `scope_policy` (R20 #9-#10).
+ * If a legacy journal has empty `allowed_write_paths`, original authorization cannot be verified
+ * so it fails closed (`legacyAmbiguous: true`, `effective_empty: true`).
+ */
+export function resolvePersistedScopePolicy(
+  persistedPolicy: ScopePolicyState | undefined,
+  legacyAllowedWritePaths: string[],
+): { policy: ScopePolicyState; legacyAmbiguous: boolean } {
+  if (persistedPolicy) {
+    return { policy: persistedPolicy, legacyAmbiguous: persistedPolicy.source === 'legacy_unknown' };
+  }
+  if (legacyAllowedWritePaths.length > 0) {
+    return {
+      policy: {
+        mode: 'restricted',
+        original_paths: [...legacyAllowedWritePaths],
+        authorized_paths: [...legacyAllowedWritePaths],
+        source: 'run_initial',
+        effective_paths: [...legacyAllowedWritePaths],
+        effective_empty: false,
+        policy_version: 1,
+      },
+      legacyAmbiguous: false,
+    };
+  }
+  return {
+    policy: {
+      mode: 'restricted',
+      original_paths: [],
+      authorized_paths: [],
+      source: 'legacy_unknown',
+      effective_paths: [],
+      effective_empty: true,
+      policy_version: 1,
+    },
+    legacyAmbiguous: true,
+  };
+}
+
+/**
+ * Computes the current effective write scope by intersecting the persisted authorized ceiling
+ * with the latest local workspace allowlist & denylist. Never mutates `original_paths` or widens `authorized_paths`.
+ */
+export function computeEffectiveScopePolicy(
+  policy: ScopePolicyState,
+  localAllowedScopes: string[],
+  localDenyScopes: string[],
+): ScopePolicyState {
+  const effective = intersectWriteScopes(
+    policy.mode === 'unrestricted' ? undefined : policy.authorized_paths,
+    localAllowedScopes,
+    localDenyScopes,
+  );
+  return {
+    ...policy,
+    effective_paths: effective,
+    effective_empty: effective.length === 0,
+  };
 }

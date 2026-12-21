@@ -194,17 +194,20 @@ async function main() {
   if (subcommand === 'resume') {
     const runId = strFlag(flags, 'run-id');
     if (!runId) throw new Error('--run-id is required');
-    const config = loadOrchestrationConfig(cwd, configPath);
+    const persisted = loadRunJournal(cwd, runId);
+    const effectiveConfigPath = configPath ?? persisted?.config_path;
+    const config = loadOrchestrationConfig(cwd, effectiveConfigPath);
     const conn = readConnection(cwd);
     const token = process.env[conn.token_env_var]?.trim() ?? process.env.SWITCHBOARD_AGENT_TOKEN?.trim() ?? '';
     if (!token) throw new Error(`Missing token in ${conn.token_env_var} or SWITCHBOARD_AGENT_TOKEN`);
 
     const reporter = new McpOrchestrationReporter(conn, token);
-    const engine = new OrchestrationEngine(config, undefined, reporter);
+    const engine = new OrchestrationEngine(config, undefined, reporter, effectiveConfigPath);
     try {
       const result = await engine.resume({
         runId,
         repoRoot: cwd,
+        configPath: effectiveConfigPath,
         implementerRole: strFlag(flags, 'implementer') || undefined,
         heartbeatMs: process.env.SWITCHBOARD_ORCH_HEARTBEAT_MS ? Number(process.env.SWITCHBOARD_ORCH_HEARTBEAT_MS) : undefined,
       });
@@ -228,13 +231,14 @@ async function main() {
     const expectedRequirementVersion = expectedReqVerRaw ? Number(expectedReqVerRaw) : undefined;
 
     const reporter = new McpOrchestrationReporter(conn, token);
-    const engine = new OrchestrationEngine(config, undefined, reporter);
+    const engine = new OrchestrationEngine(config, undefined, reporter, configPath);
     try {
       // F1: NO fake placeholder requirement! Engine hydrates authoritative goal, task_acceptance,
       // definition versions, related work, and historical feedback directly from the Switchboard server.
       const result = await engine.run({
         runId,
         repoRoot: cwd,
+        configPath,
         projectId: conn.project_id,
         changeId,
         expectedRequirementVersion,

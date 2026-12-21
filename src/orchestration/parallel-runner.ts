@@ -1,4 +1,4 @@
-import type { OrchestrationConfig } from './config.js';
+import { intersectWriteScopes, type OrchestrationConfig } from './config.js';
 import type { OrchestrationRunJournal, ParallelSubtaskState } from './journal.js';
 import { saveRunJournal } from './journal.js';
 import { integrateParallelBranches, scheduleSubtaskWaves } from './parallel.js';
@@ -61,6 +61,8 @@ export async function executeParallelWaves(params: {
   runSubtaskModel: ParallelModelStepRunner;
   checkControl: () => Promise<'continue' | 'replan' | 'stop'>;
   hasLiveControl: () => boolean;
+  getLivePolicyViolation?: () => string | null;
+  refreshWorkspacePolicy?: (stageLabel: string) => { ok: true; effectiveRunScope: string[]; denyWritePaths: string[] } | { ok: false; reason: string };
   isStopUnconfirmed: () => boolean;
   interruptAllActive: () => Promise<boolean>;
   checkBudgetExceeded: () => string | null;
@@ -81,10 +83,41 @@ export async function executeParallelWaves(params: {
     runSubtaskModel,
     checkControl,
     hasLiveControl,
+    getLivePolicyViolation,
+    refreshWorkspacePolicy,
     isStopUnconfirmed,
     interruptAllActive,
     checkBudgetExceeded,
   } = params;
+
+  const resolveLatestPolicy = (stageLabel: string): { ok: true; effectiveRunScope: string[]; denyWritePaths: string[] } | { ok: false; reason: string } => {
+    if (refreshWorkspacePolicy) return refreshWorkspacePolicy(stageLabel);
+    return {
+      ok: true,
+      effectiveRunScope: [...journal.allowed_write_paths],
+      denyWritePaths: [...config.workspace.deny_write_paths],
+    };
+  };
+
+  const resolveSubtaskEffectiveScope = (
+    st: ParallelSubtaskState,
+    effectiveRunScope: string[],
+    denyWritePaths: string[],
+  ): { ok: true; paths: string[] } | { ok: false; reason: string } => {
+    const auth = st.authorized_write_paths ?? (st.allowed_write_paths.length > 0 ? [...st.allowed_write_paths] : []);
+    if (auth.length === 0) {
+      return { ok: false, reason: `Parallel subtask "${st.subtask_id}" has empty authorized write scope.` };
+    }
+    const effective = intersectWriteScopes(auth, effectiveRunScope, denyWritePaths);
+    st.allowed_write_paths = effective;
+    if (effective.length === 0) {
+      return {
+        ok: false,
+        reason: `Parallel subtask "${st.subtask_id}" effective write scope became empty after intersecting with current workspace permissions.`,
+      };
+    }
+    return { ok: true, paths: effective };
+  };
 
   const cleanupSubtaskLease = async (
     subtaskId: string,
@@ -130,6 +163,7 @@ export async function executeParallelWaves(params: {
         title: `${sub.subtask_id}: ${sub.title}`,
         objective: sub.objective,
         role: config.roles[sub.role] ? sub.role : implementerRole,
+        authorized_write_paths: [...sub.allowed_write_paths],
         allowed_write_paths: [...sub.allowed_write_paths],
         criteria_indices: [...sub.criteria_indices],
         depends_on: [...sub.depends_on],
@@ -196,44 +230,59 @@ export async function executeParallelWaves(params: {
 
     const launchSubtask = (subtask: ParallelSplitArtifact['subtasks'][number]): Promise<WorkerOutcome> => (async (): Promise<WorkerOutcome> => {
       const st = byId.get(subtask.subtask_id)!;
-      // R10 + Section 5.4: If subtask already finished implementation & committed before pause/crash,
-      // re-verify its worktree against CURRENT effective narrowed scope before reusing (NEVER re-run model unnecessarily!).
-      if (st.status === 'verifying' && st.branch_name && st.subtask_sha) {
-        const subWt = await createRunWorktree({
-          repoRoot: baseRepoRoot,
-          worktreesDir: config.workspace.worktrees_dir,
-          branchPrefix: config.workspace.branch_prefix,
-          runId,
-          subtaskId: subtask.subtask_id,
-          baseSha: cumulativeSha,
-        });
-        const resumeSubScope = await verifyCandidateWorktreeScope({
-          worktreePath: subWt.worktree_path,
-          baseSha: cumulativeSha,
-          allowedWritePaths: st.allowed_write_paths,
-          denyWritePaths: config.workspace.deny_write_paths,
-          stageLabel: `resumed parallel subtask "${subtask.subtask_id}"`,
-        });
-        if (!resumeSubScope.ok) {
-          return { ok: false, kind: 'fatal', subtaskId: subtask.subtask_id, reason: resumeSubScope.reason, state: 'waiting_input' };
-        }
-        await syncSubtaskBinding(st, 'verifying', st.subtask_sha, null);
-        return {
-          ok: true,
-          subtaskId: subtask.subtask_id,
-          branchName: st.branch_name,
-          sha: st.subtask_sha,
-          summary: st.summary ?? st.title,
-        };
-      }
       let subLease: SubtaskLeaseHandle | null = null;
 
+      // Section 6.5: Wrap ALL subtask operations (including resumed `verifying` worktree check & binding sync)
+      // inside try/catch so exceptions NEVER bypass Promise.race or orphan sibling writers/leases!
       try {
+        const preLaunchPol = resolveLatestPolicy(`parallel subtask "${subtask.subtask_id}" start`);
+        if (!preLaunchPol.ok) {
+          return { ok: false, kind: 'fatal', subtaskId: subtask.subtask_id, reason: preLaunchPol.reason, state: 'waiting_input' };
+        }
+        const subScopeInit = resolveSubtaskEffectiveScope(st, preLaunchPol.effectiveRunScope, preLaunchPol.denyWritePaths);
+        if (!subScopeInit.ok) {
+          saveRunJournal(repoRoot, journal);
+          return { ok: false, kind: 'fatal', subtaskId: subtask.subtask_id, reason: subScopeInit.reason, state: 'waiting_input' };
+        }
+
+        // R10 + Section 5.4 + R21: If subtask already finished implementation & committed before pause/crash,
+        // re-verify its worktree against CURRENT effective narrowed scope before reusing (NEVER re-run model unnecessarily!).
+        if (st.status === 'verifying' && st.branch_name && st.subtask_sha) {
+          const subWt = await createRunWorktree({
+            repoRoot: baseRepoRoot,
+            worktreesDir: config.workspace.worktrees_dir,
+            branchPrefix: config.workspace.branch_prefix,
+            runId,
+            subtaskId: subtask.subtask_id,
+            baseSha: cumulativeSha,
+          });
+          const resumeSubScope = await verifyCandidateWorktreeScope({
+            worktreePath: subWt.worktree_path,
+            baseSha: cumulativeSha,
+            allowedWritePaths: subScopeInit.paths,
+            denyWritePaths: preLaunchPol.denyWritePaths,
+            stageLabel: `resumed parallel subtask "${subtask.subtask_id}"`,
+          });
+          if (!resumeSubScope.ok) {
+            return { ok: false, kind: 'fatal', subtaskId: subtask.subtask_id, reason: resumeSubScope.reason, state: 'waiting_input' };
+          }
+          await syncSubtaskBinding(st, 'verifying', st.subtask_sha, null);
+          return {
+            ok: true,
+            subtaskId: subtask.subtask_id,
+            branchName: st.branch_name,
+            sha: st.subtask_sha,
+            summary: st.summary ?? st.title,
+          };
+        }
+
         if (reporter) {
           try {
             subLease = await reporter.openSubtaskLease({
               projectId: requirement.project_id,
               goalId: requirement.goal_id,
+              workflowRunId: runId,
+              subtaskId: subtask.subtask_id,
               title: st.title,
               taskAcceptance: subtask.criteria_indices.map(i => requirement.acceptance[i]?.text ?? subtask.objective),
               goalCriteriaIndices: subtask.criteria_indices,
@@ -295,6 +344,16 @@ export async function executeParallelWaves(params: {
           allowedWritePaths: st.allowed_write_paths,
         });
 
+        // R21 + Scenario Q: Check if live workspace policy changed while this subtask was writing!
+        const livePolicyErr = getLivePolicyViolation?.();
+        if (livePolicyErr) {
+          await cleanupSubtaskLease(subtask.subtask_id, subLease, 'released');
+          subLease = null;
+          st.status = 'pending';
+          saveRunJournal(repoRoot, journal);
+          return { ok: false, kind: 'fatal', subtaskId: subtask.subtask_id, reason: livePolicyErr, state: 'waiting_input' };
+        }
+
         // R13 + R16: User control interruptions MUST NOT be misclassified as fatal subtask failures!
         if (!subRes.ok) {
           await cleanupSubtaskLease(subtask.subtask_id, subLease, 'released');
@@ -326,12 +385,29 @@ export async function executeParallelWaves(params: {
         const parsedImpl = implementationArtifactSchema.parse(subRes.data);
         implArtifacts.push(parsedImpl);
 
-        // R06 + R10: Verify subtask stayed strictly within its CURRENT authorized scope!
+        // R06 + R10 + R21: Reload LATEST workspace policy before checking post-implementation scope & committing!
+        const postImplPol = resolveLatestPolicy(`parallel subtask "${subtask.subtask_id}" post-implementation`);
+        if (!postImplPol.ok) {
+          await cleanupSubtaskLease(subtask.subtask_id, subLease, 'released');
+          subLease = null;
+          st.status = 'pending';
+          saveRunJournal(repoRoot, journal);
+          return { ok: false, kind: 'fatal', subtaskId: subtask.subtask_id, reason: postImplPol.reason, state: 'waiting_input' };
+        }
+        const postSubScope = resolveSubtaskEffectiveScope(st, postImplPol.effectiveRunScope, postImplPol.denyWritePaths);
+        if (!postSubScope.ok) {
+          await cleanupSubtaskLease(subtask.subtask_id, subLease, 'released');
+          subLease = null;
+          st.status = 'pending';
+          saveRunJournal(repoRoot, journal);
+          return { ok: false, kind: 'fatal', subtaskId: subtask.subtask_id, reason: postSubScope.reason, state: 'waiting_input' };
+        }
+
         const scopeCheck = await verifyCandidateWorktreeScope({
           worktreePath: subWt.worktree_path,
           baseSha: cumulativeSha,
-          allowedWritePaths: st.allowed_write_paths,
-          denyWritePaths: config.workspace.deny_write_paths,
+          allowedWritePaths: postSubScope.paths,
+          denyWritePaths: postImplPol.denyWritePaths,
           stageLabel: `parallel subtask "${subtask.subtask_id}"`,
         });
         if (!scopeCheck.ok) {
@@ -360,8 +436,8 @@ export async function executeParallelWaves(params: {
         const commitRes = await createCheckpointCommit({
           worktreePath: subWt.worktree_path,
           baseSha: cumulativeSha,
-          allowedWritePaths: st.allowed_write_paths,
-          denyWritePaths: config.workspace.deny_write_paths,
+          allowedWritePaths: postSubScope.paths,
+          denyWritePaths: postImplPol.denyWritePaths,
           message: `feat(orch): ${subtask.subtask_id} - ${subtask.title}`,
         });
 
@@ -402,82 +478,93 @@ export async function executeParallelWaves(params: {
       }
     })();
 
-    // Bounded worker-pool scheduling loop with graceful capacity waiting & full settle on abort/failure
-    while ((queue.length > 0 || inFlight.size > 0) && !abortingWaveReason && !interruptedBySignal && !controlStopped && !replanRequested) {
-      const ctrl = await checkControl();
-      if (ctrl === 'stop') {
-        controlStopped = true;
-        break;
-      }
-      if (ctrl === 'replan') {
-        replanRequested = true;
-        break;
-      }
-      const budgetErr = checkBudgetExceeded();
-      if (budgetErr) {
-        abortingWaveReason = { reason: budgetErr, state: 'waiting_input' };
-        break;
-      }
-
-      // Fill up to concurrencyLimit
-      while (queue.length > 0 && inFlight.size < concurrencyLimit) {
-        const nextSub = queue.shift()!;
-        const p = launchSubtask(nextSub);
-        inFlight.set(nextSub.subtask_id, p);
-      }
-
-      if (inFlight.size === 0) break;
-
-      // Wait for ANY in-flight worker to finish
-      const [finishedId, outcome] = await Promise.race(
-        [...inFlight.entries()].map(async ([id, p]) => [id, await p] as const),
-      );
-      inFlight.delete(finishedId);
-
-      if (outcome.ok) {
-        capacityWaitStartedMs = null;
-        completedWave.push({
-          subtaskId: outcome.subtaskId,
-          branchName: outcome.branchName,
-          sha: outcome.sha,
-          summary: outcome.summary,
-        });
-      } else if (outcome.kind === 'capacity') {
-        // Re-queue without duplicating subtask!
-        queue.unshift(outcome.subtask);
-        if (inFlight.size > 0) {
-          // Degrade concurrency to active count; will retry as soon as an in-flight worker releases its slot!
-          concurrencyLimit = Math.max(1, inFlight.size);
-        } else {
-          // 0 free slots across the entire project right now -> wait with bounded backoff, respecting cancel/pause/budget!
-          concurrencyLimit = 1;
-          if (capacityWaitStartedMs === null) capacityWaitStartedMs = Date.now();
-          if (Date.now() - capacityWaitStartedMs >= capacityWaitTimeoutMs) {
-            abortingWaveReason = {
-              reason: `Project capacity saturated (0 available primary task slots after waiting ${Math.round(capacityWaitTimeoutMs / 1000)}s); pausing cleanly until a slot is released.`,
-              state: 'waiting_input',
-            };
-            break;
-          }
-          await new Promise(r => setTimeout(r, 200));
+    // Section 6.5: Guarantee all in-flight workers are interrupted & settled even on unexpected errors!
+    try {
+      // Bounded worker-pool scheduling loop with graceful capacity waiting & full settle on abort/failure
+      while ((queue.length > 0 || inFlight.size > 0) && !abortingWaveReason && !interruptedBySignal && !controlStopped && !replanRequested) {
+        const ctrl = await checkControl();
+        if (ctrl === 'stop') {
+          controlStopped = true;
+          break;
         }
-      } else if (outcome.kind === 'interrupted') {
-        interruptedBySignal = true;
-        break;
-      } else {
-        abortingWaveReason = { reason: outcome.reason, state: outcome.state };
-        break;
+        if (ctrl === 'replan') {
+          replanRequested = true;
+          break;
+        }
+        const livePol = getLivePolicyViolation?.();
+        if (livePol) {
+          abortingWaveReason = { reason: livePol, state: 'waiting_input' };
+          break;
+        }
+        const budgetErr = checkBudgetExceeded();
+        if (budgetErr) {
+          abortingWaveReason = { reason: budgetErr, state: 'waiting_input' };
+          break;
+        }
+
+        // Fill up to concurrencyLimit
+        while (queue.length > 0 && inFlight.size < concurrencyLimit) {
+          const nextSub = queue.shift()!;
+          const p = launchSubtask(nextSub);
+          inFlight.set(nextSub.subtask_id, p);
+        }
+
+        if (inFlight.size === 0) break;
+
+        // Wait for ANY in-flight worker to finish
+        const [finishedId, outcome] = await Promise.race(
+          [...inFlight.entries()].map(async ([id, p]) => [id, await p] as const),
+        );
+        inFlight.delete(finishedId);
+
+        if (outcome.ok) {
+          capacityWaitStartedMs = null;
+          completedWave.push({
+            subtaskId: outcome.subtaskId,
+            branchName: outcome.branchName,
+            sha: outcome.sha,
+            summary: outcome.summary,
+          });
+        } else if (outcome.kind === 'capacity') {
+          // Re-queue without duplicating subtask!
+          queue.unshift(outcome.subtask);
+          if (inFlight.size > 0) {
+            // Degrade concurrency to active count; will retry as soon as an in-flight worker releases its slot!
+            concurrencyLimit = Math.max(1, inFlight.size);
+          } else {
+            // 0 free slots across the entire project right now -> wait with bounded backoff, respecting cancel/pause/budget!
+            concurrencyLimit = 1;
+            if (capacityWaitStartedMs === null) capacityWaitStartedMs = Date.now();
+            if (Date.now() - capacityWaitStartedMs >= capacityWaitTimeoutMs) {
+              abortingWaveReason = {
+                reason: `Project capacity saturated (0 available primary task slots after waiting ${Math.round(capacityWaitTimeoutMs / 1000)}s); pausing cleanly until a slot is released.`,
+                state: 'waiting_input',
+              };
+              break;
+            }
+            await new Promise(r => setTimeout(r, 200));
+          }
+        } else if (outcome.kind === 'interrupted') {
+          interruptedBySignal = true;
+          break;
+        } else {
+          abortingWaveReason = { reason: outcome.reason, state: outcome.state };
+          break;
+        }
+      }
+    } finally {
+      if (inFlight.size > 0) {
+        const confirmed = await interruptAllActive();
+        await Promise.allSettled([...inFlight.values()]);
+        inFlight.clear();
+        if (!confirmed || isStopUnconfirmed()) {
+          abortingWaveReason = { reason: 'Unable to confirm parallel worker process stopped', state: 'recovery_required' };
+        }
       }
     }
 
-    // R08 #8 & #9 + R13/R16: If aborting/cancelling/pausing/failing with remaining active workers,
-    // interrupt them and ALWAYS wait for all to settle BEFORE consuming control commands or returning!
-    if (inFlight.size > 0) {
-      const confirmed = await interruptAllActive();
-      await Promise.allSettled([...inFlight.values()]);
-      if (!confirmed || isStopUnconfirmed()) {
-        return { kind: 'pause', reason: 'Unable to confirm parallel worker process stopped', state: 'recovery_required' };
-      }
+    if (abortingWaveReason?.state === 'recovery_required' || isStopUnconfirmed()) {
+      return { kind: 'pause', reason: abortingWaveReason?.reason ?? 'Unable to confirm parallel worker process stopped', state: 'recovery_required' };
     }
 
     // R13 + R16: ALWAYS drain pending user control commands after workers settle so pause/cancel/correct
@@ -499,6 +586,39 @@ export async function executeParallelWaves(params: {
       return { kind: 'pause', reason: abortingWaveReason.reason, state: abortingWaveReason.state };
     }
 
+    // R21 + Scenario Q: Reload LATEST workspace policy & re-check ALL completed wave subtask worktrees BEFORE integrating!
+    const preIntPol = resolveLatestPolicy('pre-parallel-integration');
+    if (!preIntPol.ok) {
+      return { kind: 'pause', reason: preIntPol.reason, state: 'waiting_input' };
+    }
+    for (const c of completedWave) {
+      const st = byId.get(c.subtaskId);
+      if (!st) continue;
+      const reScope = resolveSubtaskEffectiveScope(st, preIntPol.effectiveRunScope, preIntPol.denyWritePaths);
+      if (!reScope.ok) {
+        saveRunJournal(repoRoot, journal);
+        return { kind: 'pause', reason: reScope.reason, state: 'waiting_input' };
+      }
+      const subWt = await createRunWorktree({
+        repoRoot: baseRepoRoot,
+        worktreesDir: config.workspace.worktrees_dir,
+        branchPrefix: config.workspace.branch_prefix,
+        runId,
+        subtaskId: st.subtask_id,
+        baseSha: cumulativeSha,
+      });
+      const subScopeCheck = await verifyCandidateWorktreeScope({
+        worktreePath: subWt.worktree_path,
+        baseSha: cumulativeSha,
+        allowedWritePaths: reScope.paths,
+        denyWritePaths: preIntPol.denyWritePaths,
+        stageLabel: `pre-integration subtask "${st.subtask_id}"`,
+      });
+      if (!subScopeCheck.ok) {
+        return { kind: 'pause', reason: subScopeCheck.reason, state: 'waiting_input' };
+      }
+    }
+
     // Integrate completed wave branches cumulatively so subsequent waves read real upstream commits!
     const integrated = await integrateParallelBranches({
       repoRoot: baseRepoRoot,
@@ -514,12 +634,16 @@ export async function executeParallelWaves(params: {
       return { kind: 'pause', reason: integrated.reason, state: 'waiting_input' };
     }
 
-    // R06 + R10: Verify integrated worktree stays within overall allowed scope!
+    // R06 + R10 + R21: Verify integrated worktree stays within LATEST overall allowed scope!
+    const postIntPol = resolveLatestPolicy('post-parallel-integration');
+    if (!postIntPol.ok) {
+      return { kind: 'pause', reason: postIntPol.reason, state: 'waiting_input' };
+    }
     const intScope = await verifyCandidateWorktreeScope({
       worktreePath: integrated.worktree.worktree_path,
       baseSha: journal.base_sha,
-      allowedWritePaths: journal.allowed_write_paths,
-      denyWritePaths: config.workspace.deny_write_paths,
+      allowedWritePaths: postIntPol.effectiveRunScope,
+      denyWritePaths: postIntPol.denyWritePaths,
       stageLabel: 'parallel wave integration',
     });
     if (!intScope.ok) {

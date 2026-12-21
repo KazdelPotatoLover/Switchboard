@@ -4,6 +4,7 @@ import {
   implementationArtifactSchema,
   planArtifactSchema,
   planReviewArtifactSchema,
+  testReportArtifactSchema,
   type AuditArtifact,
   type ImplementationArtifact,
   type PlanArtifact,
@@ -11,13 +12,26 @@ import {
   type TestReportArtifact,
 } from './types.js';
 
+export type UnapprovedFailureInfo = {
+  trigger: 'test_failure' | 'audit_changes_requested';
+  step_id: string;
+  reason: string;
+};
+
 export type ReconstructedRunState = {
   plan: PlanArtifact | null;
   planReviewApproved: boolean;
   hasImplementedCurrentVersion: boolean;
-  pendingRepairMode: boolean;
+  /** True ONLY when an already-budgeted & approved repair round was interrupted and may safely continue without double-charging budget (R23). */
+  approvedInterruptedRepair: boolean;
+  /** Present when the latest test or audit failed on the current worktree state and NO repair round has been budgeted/approved yet (R23). */
+  unapprovedFailure: UnapprovedFailureInfo | null;
   lastTestReport: TestReportArtifact | null;
+  /** Latest failing test report on current definitions so approved repairs always receive full failure context (R23). */
+  lastFailedTestReport: TestReportArtifact | null;
   lastAudit: AuditArtifact | null;
+  /** Latest changes_requested audit on current definitions so approved repairs always receive full audit issues (R23). */
+  lastChangesRequestedAudit: AuditArtifact | null;
   implArtifacts: ImplementationArtifact[];
   ambiguousRunningSteps: {
     step_id: string;
@@ -38,8 +52,10 @@ export type ReconstructedRunState = {
  * - A newer failed/interrupted step ALWAYS invalidates earlier passing steps of the same phase.
  * - `plan_review` requires `verdict === 'approve'` on the latest attempt.
  * - `parallel_split` NEVER marks implementation done until ALL planned subtasks are integrated.
- * - `pendingRepairMode` is derived strictly from failing test/audit outcomes or interrupted `repairing` steps (R11),
- *   NEVER from `implAttempt > 1`!
+ * - Strictly separates an ALREADY-APPROVED interrupted repair round (`approvedInterruptedRepair`)
+ *   from an UNAPPROVED test/audit failure (`unapprovedFailure`) so exhausted budgets NEVER dispatch repair models (R23).
+ * - Preserves `lastFailedTestReport` and `lastChangesRequestedAudit` across resume so repairs receive failure context (R23).
+ * - Detects manual worktree edits after a failed test/audit (HEAD/fingerprint changed) so user-fixed code re-tests directly with 0 repair calls.
  * - Detects ambiguous crashed `running` steps so resume can reconcile before re-dispatching (Spec #1).
  */
 export function reconstructResumeState(params: {
@@ -82,9 +98,12 @@ export function reconstructResumeState(params: {
   let plan: PlanArtifact | null = null;
   let planReviewApproved = false;
   let hasSerialImpl = false;
-  let pendingRepairMode = false;
+  let legacyInterruptedRepair = false;
+  let unapprovedFailure: UnapprovedFailureInfo | null = null;
   let lastTestReport: TestReportArtifact | null = null;
+  let lastFailedTestReport: TestReportArtifact | null = null;
   let lastAudit: AuditArtifact | null = null;
+  let lastChangesRequestedAudit: AuditArtifact | null = null;
   const implArtifacts: ImplementationArtifact[] = [];
   const ambiguousRunningSteps: ReconstructedRunState['ambiguousRunningSteps'] = [];
 
@@ -99,6 +118,17 @@ export function reconstructResumeState(params: {
     if (a.started_at !== b.started_at) return a.started_at.localeCompare(b.started_at);
     return a.attempt - b.attempt;
   });
+
+  const activeRepairTriggerStep = journal.active_repair_round
+    ? ordered.find(s => s.id === journal.active_repair_round!.trigger_step_id)
+    : undefined;
+  let hasDurableApprovedRepair = Boolean(
+    journal.active_repair_round &&
+    (!activeRepairTriggerStep ||
+      (activeRepairTriggerStep.input_version === targetGoalVer &&
+        (activeRepairTriggerStep.task_definition_version ?? 1) === targetTaskVer)),
+  );
+  let sawActiveRepairTrigger = !activeRepairTriggerStep;
 
   for (const s of ordered) {
     if (s.phase === 'planning') planAttempt = Math.max(planAttempt, s.attempt);
@@ -117,6 +147,10 @@ export function reconstructResumeState(params: {
         attempt: s.attempt,
         subtask_id: s.subtask_id,
       });
+    }
+
+    if (activeRepairTriggerStep && s.id === activeRepairTriggerStep.id) {
+      sawActiveRepairTrigger = true;
     }
 
     if (s.phase === 'planning' && s.subtask_id === '') {
@@ -140,45 +174,76 @@ export function reconstructResumeState(params: {
           implArtifacts.push(parsed.data);
           if (journal.template !== 'parallel_split' && s.subtask_id === '') {
             hasSerialImpl = true;
-            pendingRepairMode = false;
+            legacyInterruptedRepair = false;
+            if (s.phase === 'repairing' && sawActiveRepairTrigger) {
+              hasDurableApprovedRepair = false;
+            }
+            unapprovedFailure = null;
             lastTestReport = null;
+            lastFailedTestReport = null;
             lastAudit = null;
+            lastChangesRequestedAudit = null;
           }
         }
       } else if (versionMatches && journal.template !== 'parallel_split' && s.subtask_id === '') {
         hasSerialImpl = false;
-        if (s.phase === 'repairing') {
-          pendingRepairMode = true;
+        if (s.phase === 'repairing' && s.status === 'interrupted' && journal.budget_usage.repairs >= 1) {
+          legacyInterruptedRepair = true;
+          unapprovedFailure = null;
         }
       }
     } else if (s.phase === 'testing') {
       if (s.status === 'completed' && versionMatches) {
-        const tr = s.artifact_summary as TestReportArtifact;
+        const parsedTest = testReportArtifactSchema.safeParse(s.artifact_summary);
+        const tr = parsedTest.success ? parsedTest.data : (s.artifact_summary as TestReportArtifact);
         const missing = Array.isArray(tr.missing_criteria_indices) ? tr.missing_criteria_indices : [];
-        if (
-          tr.overall_passed &&
-          missing.length === 0 &&
+        const matchesWorktree =
           tr.candidate_sha === worktreeHead &&
-          (!tr.worktree_fingerprint || tr.worktree_fingerprint === worktreeFingerprint)
-        ) {
+          (!tr.worktree_fingerprint || tr.worktree_fingerprint === worktreeFingerprint);
+        if (tr.overall_passed && missing.length === 0 && matchesWorktree) {
           lastTestReport = tr;
-          pendingRepairMode = false;
+          lastFailedTestReport = null;
+          unapprovedFailure = null;
+          legacyInterruptedRepair = false;
         } else {
           lastTestReport = null;
           if (!tr.overall_passed && missing.length === 0) {
-            pendingRepairMode = true;
-            hasSerialImpl = false;
+            if (parsedTest.success) lastFailedTestReport = parsedTest.data;
+            if (matchesWorktree) {
+              unapprovedFailure = {
+                trigger: 'test_failure',
+                step_id: s.id,
+                reason: s.failure_message ?? 'Local tests failed',
+              };
+            } else {
+              // User manually modified code in the worktree since the failed test -> re-test directly with 0 repair calls!
+              unapprovedFailure = null;
+            }
           }
         }
       } else {
         // Newer failed or interrupted test step ALWAYS invalidates prior passing test!
         lastTestReport = null;
         if (s.status === 'failed' && versionMatches && s.failure_code !== 'missing_evidence') {
-          const tr = s.artifact_summary as Partial<TestReportArtifact> | undefined;
+          const parsedTest = testReportArtifactSchema.safeParse(s.artifact_summary);
+          const tr = parsedTest.success ? parsedTest.data : (s.artifact_summary as Partial<TestReportArtifact> | undefined);
           const missing = Array.isArray(tr?.missing_criteria_indices) ? tr.missing_criteria_indices : [];
           if (missing.length === 0) {
-            pendingRepairMode = true;
-            hasSerialImpl = false;
+            if (parsedTest.success) lastFailedTestReport = parsedTest.data;
+            const stepSha = tr?.candidate_sha ?? s.candidate_sha;
+            const stepFp = tr?.worktree_fingerprint;
+            const matchesWorktree =
+              (!stepSha || stepSha === worktreeHead) &&
+              (!stepFp || stepFp === worktreeFingerprint);
+            if (matchesWorktree) {
+              unapprovedFailure = {
+                trigger: 'test_failure',
+                step_id: s.id,
+                reason: s.failure_message ?? 'Local tests failed',
+              };
+            } else {
+              unapprovedFailure = null;
+            }
           }
         }
       }
@@ -192,12 +257,23 @@ export function reconstructResumeState(params: {
           s.candidate_sha === worktreeHead
         ) {
           lastAudit = parsed.data;
-          pendingRepairMode = false;
+          lastChangesRequestedAudit = null;
+          unapprovedFailure = null;
+          legacyInterruptedRepair = false;
         } else {
           lastAudit = null;
           if (parsed.success && parsed.data.verdict === 'changes_requested') {
-            pendingRepairMode = true;
-            hasSerialImpl = false;
+            lastChangesRequestedAudit = parsed.data;
+            const matchesWorktree = parsed.data.reviewed_sha === worktreeHead && (!s.candidate_sha || s.candidate_sha === worktreeHead);
+            if (matchesWorktree) {
+              unapprovedFailure = {
+                trigger: 'audit_changes_requested',
+                step_id: s.id,
+                reason: parsed.data.summary,
+              };
+            } else {
+              unapprovedFailure = null;
+            }
           }
         }
       } else {
@@ -205,6 +281,11 @@ export function reconstructResumeState(params: {
         lastAudit = null;
       }
     }
+  }
+
+  const approvedInterruptedRepair = hasDurableApprovedRepair || legacyInterruptedRepair;
+  if (approvedInterruptedRepair) {
+    unapprovedFailure = null;
   }
 
   // For parallel_split, implementation is ONLY complete when ALL planned subtasks have been integrated!
@@ -216,10 +297,15 @@ export function reconstructResumeState(params: {
   return {
     plan,
     planReviewApproved,
-    hasImplementedCurrentVersion: journal.template === 'parallel_split' ? hasParallelImpl : hasSerialImpl,
-    pendingRepairMode,
+    hasImplementedCurrentVersion: journal.template === 'parallel_split'
+      ? hasParallelImpl
+      : (hasSerialImpl && !approvedInterruptedRepair),
+    approvedInterruptedRepair,
+    unapprovedFailure,
     lastTestReport,
+    lastFailedTestReport,
     lastAudit,
+    lastChangesRequestedAudit,
     implArtifacts,
     ambiguousRunningSteps,
     planAttempt,

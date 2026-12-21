@@ -148,61 +148,111 @@ export type CapacityWaitCallback = (context: {
   error: unknown;
 }) => Promise<'retry' | 'control_stop' | 'replan' | 'timeout' | 'budget'>;
 
+export type PriorEventItem = {
+  run_epoch: number;
+  seq: number;
+  event_type: string;
+  source: string;
+  payload: Record<string, unknown>;
+};
+
+export type CurrentEventItem = {
+  seq: number;
+  event_type: string;
+  source: string;
+  payload: Record<string, unknown>;
+};
+
+export type RegisterAndClaimParams = {
+  journal: OrchestrationRunJournal;
+  configSnapshot: Record<string, unknown>;
+  expectedRequirementVersion?: number;
+  modelName?: string;
+  onRegistered?: (info: {
+    run: { id: string; state: string; run_epoch: number };
+    lease: ServerLeaseHandle;
+    goal: ServerRunInspection['goal'];
+    change: ServerRunInspection['change'];
+  }) => void;
+  waitForCapacitySlot?: CapacityWaitCallback;
+};
+
+export type ClaimAfterResumeParams = {
+  journal: OrchestrationRunJournal;
+  lease: ServerLeaseHandle;
+  inspection: ServerRunInspection;
+  expectedRequirementVersion?: number;
+  modelName?: string;
+  waitForCapacitySlot?: CapacityWaitCallback;
+};
+
+export type ResumeRunEpochParams = {
+  journal: OrchestrationRunJournal;
+  lease: ServerLeaseHandle;
+  targetEpoch: number;
+  requestId: string;
+  controlVersion?: number;
+  requirementVersion?: number;
+  taskDefinitionVersion?: number;
+  state?: OrchestrationRunJournal['state'];
+  waitingReason?: string | null;
+  priorEvents?: PriorEventItem[];
+  newEpochEvents?: CurrentEventItem[];
+};
+
+export type BindSubtaskParams = {
+  journal: OrchestrationRunJournal;
+  lease: ServerLeaseHandle;
+  subtaskId: string;
+  changeId: string;
+  status: 'bound' | 'verifying' | 'integrated' | 'abandoned';
+  subtaskSha?: string | null;
+  integratedSha?: string | null;
+};
+
+export type CancelRunParams = {
+  runId: string;
+  changeId: string;
+  expectedRunEpoch?: number;
+  controlVersion: number;
+  reason: string;
+  requestId: string;
+};
+
+export type OpenSubtaskLeaseParams = {
+  projectId: string;
+  goalId: string;
+  workflowRunId?: string;
+  subtaskId?: string;
+  title: string;
+  taskAcceptance: string[];
+  goalCriteriaIndices: number[];
+  allowedWritePaths: string[];
+  existingChangeId?: string | null;
+  existingChangeVersion?: number | null;
+  modelName?: string;
+};
+
 export interface OrchestrationServerReporter {
-  registerAndClaim(params: {
-    journal: OrchestrationRunJournal;
-    configSnapshot: Record<string, unknown>;
-    expectedRequirementVersion?: number;
-    modelName?: string;
-    onRegistered?: (info: {
-      run: { id: string; state: string; run_epoch: number };
-      lease: ServerLeaseHandle;
-      goal: ServerRunInspection['goal'];
-      change: ServerRunInspection['change'];
-    }) => void;
-    waitForCapacitySlot?: CapacityWaitCallback;
-  }): Promise<{
+  registerAndClaim(params: RegisterAndClaimParams): Promise<{
     lease: ServerLeaseHandle;
     requirement: RequirementSnapshot;
+    definitionChanged?: boolean;
   }>;
   openExecutorSession(params: {
     projectId: string;
     modelName?: string;
   }): Promise<ServerLeaseHandle>;
-  claimAfterResume(params: {
-    journal: OrchestrationRunJournal;
-    lease: ServerLeaseHandle;
-    inspection: ServerRunInspection;
-    modelName?: string;
-    waitForCapacitySlot?: CapacityWaitCallback;
-  }): Promise<{
+  claimAfterResume(params: ClaimAfterResumeParams): Promise<{
     lease: ServerLeaseHandle;
     requirement: RequirementSnapshot;
+    definitionChanged?: boolean;
   }>;
-  resumeRunEpoch(params: {
-    journal: OrchestrationRunJournal;
-    lease: ServerLeaseHandle;
-    targetEpoch: number;
-    requestId: string;
-    newEpochEvents?: { seq: number; event_type: string; source: string; payload: Record<string, unknown> }[];
-  }): Promise<{ reconciledAlreadyApplied: boolean }>;
-  bindSubtaskToRun(params: {
-    journal: OrchestrationRunJournal;
-    lease: ServerLeaseHandle;
-    subtaskId: string;
-    changeId: string;
-    status: 'bound' | 'verifying' | 'integrated' | 'abandoned';
-    subtaskSha?: string | null;
-    integratedSha?: string | null;
-  }): Promise<void>;
-  cancelRunOnServer(params: {
-    runId: string;
-    changeId: string;
-    expectedRunEpoch?: number;
-    controlVersion: number;
-    reason: string;
-    requestId: string;
-  }): Promise<{ outcome: 'not_registered' | 'cancelled' | 'already_completed' | 'stale_epoch'; serverInspection?: ServerRunInspection }>;
+  resumeRunEpoch(params: ResumeRunEpochParams): Promise<{ reconciledAlreadyApplied: boolean }>;
+  bindSubtaskToRun(params: BindSubtaskParams): Promise<void>;
+  cancelRunOnServer(params: CancelRunParams): Promise<{ outcome: 'not_registered' | 'cancelled' | 'already_completed' | 'stale_epoch'; serverInspection?: ServerRunInspection }>;
+  attachCompletedRunMemorySession?(params: { runId: string; changeId: string; lease: ServerLeaseHandle }): Promise<void>;
+  setActiveLease?(lease: ServerLeaseHandle): void;
   inspectRun(params: { runId: string; changeId: string }): Promise<ServerRunInspection>;
   heartbeat(params: { lease: ServerLeaseHandle; state: 'running' | 'waiting' }): Promise<void>;
   renewLease(params: { changeId: string; lease: ServerLeaseHandle }): Promise<void>;
@@ -228,17 +278,7 @@ export interface OrchestrationServerReporter {
     prohibitedReason?: string;
     prohibitedConditions?: string;
   }): Promise<{ requirement: RequirementSnapshot; goalVersion: number }>;
-  openSubtaskLease(params: {
-    projectId: string;
-    goalId: string;
-    title: string;
-    taskAcceptance: string[];
-    goalCriteriaIndices: number[];
-    allowedWritePaths: string[];
-    existingChangeId?: string | null;
-    existingChangeVersion?: number | null;
-    modelName?: string;
-  }): Promise<SubtaskLeaseHandle>;
+  openSubtaskLease(params: OpenSubtaskLeaseParams): Promise<SubtaskLeaseHandle>;
   reportSubtaskVerifying(handle: SubtaskLeaseHandle, params: { summary: string; branch?: string }): Promise<{ changeVersion: number }>;
   releaseAndCloseSubtask(handle: SubtaskLeaseHandle, status?: 'abandoned' | 'released'): Promise<void>;
   recordFeedbackUse(params: {
@@ -462,23 +502,115 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
     return handle;
   }
 
+  setActiveLease(lease: ServerLeaseHandle): void {
+    this.activeLease = lease;
+  }
+
+  private async hydrateAuthoritativeRequirementAfterClaim(params: {
+    runId: string;
+    projectId: string;
+    changeId: string;
+    lease: ServerLeaseHandle;
+    expectedRequirementVersion?: number;
+    claimedChangeVersion?: number;
+    claimedDefinitionVersion?: number;
+  }): Promise<{ requirement: RequirementSnapshot; inspection: ServerRunInspection }> {
+    const { runId, projectId, changeId, lease, expectedRequirementVersion } = params;
+    // R19: ALWAYS fetch a fresh, single consistent authoritative snapshot (goal + change + context)
+    // AFTER acquiring the lease. NEVER splice newer version numbers onto pre-queue/pre-claim text!
+    for (let snapAttempt = 0; snapAttempt < 2; snapAttempt++) {
+      const postClaim = await this.inspectRun({ runId, changeId });
+      if (expectedRequirementVersion !== undefined && postClaim.goal.definition_version !== expectedRequirementVersion) {
+        throw new Error(
+          `STALE_VERSION: Goal definition_version changed from expected ${expectedRequirementVersion} to ${postClaim.goal.definition_version} before execution`,
+        );
+      }
+      if (postClaim.change.lifecycle === 'managed' && postClaim.change.goal_definition_version !== postClaim.goal.definition_version) {
+        throw new Error(
+          `REPLAN_REQUIRED: Parent goal definition changed (${postClaim.change.goal_definition_version} -> ${postClaim.goal.definition_version}) before execution`,
+        );
+      }
+      if (params.claimedDefinitionVersion !== undefined && postClaim.change.definition_version !== params.claimedDefinitionVersion) {
+        if (snapAttempt === 0) continue;
+        throw new Error(
+          `STALE_VERSION: Task definition_version drifted after claim (${params.claimedDefinitionVersion} -> ${postClaim.change.definition_version})`,
+        );
+      }
+
+      let relatedWorkIds: string[] = [];
+      let relevantFeedback: RequirementSnapshot['relevant_feedback'] = [];
+      if (lease.lease_id) {
+        const ctx = await this.fetchContextKnowledge(changeId, lease.session_id);
+        if (
+          (ctx.goalDefVersion !== undefined && ctx.goalDefVersion !== postClaim.goal.definition_version) ||
+          (ctx.changeDefVersion !== undefined && ctx.changeDefVersion !== postClaim.change.definition_version)
+        ) {
+          if (snapAttempt === 0) continue;
+          throw new Error(
+            `STALE_VERSION: Requirement definitions changed while reading execution context (goal=${postClaim.goal.definition_version}/${ctx.goalDefVersion}, task=${postClaim.change.definition_version}/${ctx.changeDefVersion})`,
+          );
+        }
+        relatedWorkIds = ctx.relatedWorkIds;
+        relevantFeedback = ctx.relevantFeedback;
+      } else {
+        const gCtx = await this.call<{
+          goal?: { definition_version: number };
+          knowledge?: { findings?: { id: string; kind: string; content: string; conditions?: string | null; detail?: string | null; feedback?: { reason: string | null; conditions: string; basis: string } | null }[] };
+        }>('switchboard_get_context', { goal_id: postClaim.goal.id });
+        if (gCtx.goal?.definition_version !== undefined && gCtx.goal.definition_version !== postClaim.goal.definition_version) {
+          if (snapAttempt === 0) continue;
+          throw new Error(`STALE_VERSION: Goal definition changed while reading audit context (${postClaim.goal.definition_version} -> ${gCtx.goal.definition_version})`);
+        }
+        relevantFeedback = (gCtx.knowledge?.findings ?? []).slice(0, 8).map(f => ({
+          finding_id: f.id,
+          kind: f.kind,
+          content: f.content,
+          conditions: f.feedback?.conditions ?? f.conditions ?? null,
+          reason: f.feedback ? f.feedback.reason : (f.detail ?? null),
+          source_type: f.feedback?.basis ?? 'agent_report',
+        }));
+      }
+
+      lease.change_version = postClaim.change.version;
+      lease.definition_version = postClaim.change.definition_version;
+      lease.goal_definition_version = postClaim.change.goal_definition_version;
+      lease.goal_version = postClaim.goal.version;
+
+      const requirement = buildRequirementFromServer({
+        projectId,
+        goal: postClaim.goal,
+        change: postClaim.change,
+        relatedWorkIds,
+        relevantFeedback,
+      });
+      return { requirement, inspection: postClaim };
+    }
+    throw new Error('STALE_VERSION: Requirement definitions kept changing during post-claim snapshot hydration');
+  }
+
   private async claimPrimaryWithCapacityWait(params: {
     runId: string;
     changeId: string;
     initialChangeVersion: number;
+    initialDefinitionVersion: number;
+    initialGoalDefinitionVersion: number;
+    expectedRequirementVersion?: number;
     lease: ServerLeaseHandle;
     modelName?: string;
     waitForCapacitySlot?: CapacityWaitCallback;
   }): Promise<{
     change: { version: number; definition_version: number; goal_definition_version: number };
     claim: { id: string; epoch: number; expires_at: string };
+    definitionChangedWhileWaiting: boolean;
   }> {
     let expectedVersion = params.initialChangeVersion;
+    let definitionChangedWhileWaiting = false;
+    let staleRetries = 0;
     let attempt = 0;
     while (true) {
       attempt += 1;
       try {
-        return await this.call<{
+        const res = await this.call<{
           change: { version: number; definition_version: number; goal_definition_version: number };
           claim: { id: string; epoch: number; expires_at: string };
         }>('switchboard_manage_claim', {
@@ -490,11 +622,43 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
           agent_type: 'switchboard-orchestrator',
           ...(params.modelName ? { model_name: params.modelName } : {}),
         });
+        if (
+          res.change.definition_version !== params.initialDefinitionVersion ||
+          res.change.goal_definition_version !== params.initialGoalDefinitionVersion
+        ) {
+          definitionChangedWhileWaiting = true;
+        }
+        return { ...res, definitionChangedWhileWaiting };
       } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
         if (!isCapacityError(err) || !params.waitForCapacitySlot) {
-          // On STALE_VERSION race during multi-waiter claim competition, refresh once if waiting
-          if (/STALE_VERSION/i.test(err instanceof Error ? err.message : String(err)) && params.waitForCapacitySlot && attempt < 5) {
+          // R19: On STALE_VERSION race during queued claim competition, distinguish metadata vs definition change
+          // and ALWAYS honor explicit expectedRequirementVersion and REPLAN_REQUIRED!
+          if (/STALE_VERSION/i.test(msg) && params.waitForCapacitySlot && staleRetries < 5) {
+            staleRetries += 1;
             const refreshed = await this.inspectRun({ runId: params.runId, changeId: params.changeId });
+            if (
+              params.expectedRequirementVersion !== undefined &&
+              refreshed.goal.definition_version !== params.expectedRequirementVersion
+            ) {
+              throw new Error(
+                `STALE_VERSION: Goal definition_version changed from expected ${params.expectedRequirementVersion} to ${refreshed.goal.definition_version} while claiming`,
+              );
+            }
+            if (
+              refreshed.change.lifecycle === 'managed' &&
+              refreshed.change.goal_definition_version !== refreshed.goal.definition_version
+            ) {
+              throw new Error(
+                `REPLAN_REQUIRED: Parent goal definition changed (${refreshed.change.goal_definition_version} -> ${refreshed.goal.definition_version}) while claiming`,
+              );
+            }
+            if (
+              refreshed.change.definition_version !== params.initialDefinitionVersion ||
+              refreshed.goal.definition_version !== params.initialGoalDefinitionVersion
+            ) {
+              definitionChangedWhileWaiting = true;
+            }
             expectedVersion = refreshed.change.version;
             continue;
           }
@@ -513,30 +677,33 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
                   : 'Project capacity saturated (0 available primary task slots); paused cleanly until a slot opens',
           );
         }
-        // Refresh change version before next claim attempt in case concurrent metadata updated
+        // R19: Refresh version AND enforce expected_requirement_version / definition-change detection while queued!
         try {
           const refreshed = await this.inspectRun({ runId: params.runId, changeId: params.changeId });
+          if (
+            params.expectedRequirementVersion !== undefined &&
+            refreshed.goal.definition_version !== params.expectedRequirementVersion
+          ) {
+            throw new Error(
+              `STALE_VERSION: Goal definition_version changed from expected ${params.expectedRequirementVersion} to ${refreshed.goal.definition_version} while queued`,
+            );
+          }
+          if (
+            refreshed.change.definition_version !== params.initialDefinitionVersion ||
+            refreshed.goal.definition_version !== params.initialGoalDefinitionVersion
+          ) {
+            definitionChangedWhileWaiting = true;
+          }
           expectedVersion = refreshed.change.version;
-        } catch {
-          // Keep previous expectedVersion if transient inspect fails
+        } catch (refreshErr) {
+          if (!isTransientReporterError(refreshErr)) throw refreshErr;
+          // Keep previous expectedVersion only on transient inspect failure
         }
       }
     }
   }
 
-  async registerAndClaim(params: {
-    journal: OrchestrationRunJournal;
-    configSnapshot: Record<string, unknown>;
-    expectedRequirementVersion?: number;
-    modelName?: string;
-    onRegistered?: (info: {
-      run: { id: string; state: string; run_epoch: number };
-      lease: ServerLeaseHandle;
-      goal: ServerRunInspection['goal'];
-      change: ServerRunInspection['change'];
-    }) => void;
-    waitForCapacitySlot?: CapacityWaitCallback;
-  }) {
+  async registerAndClaim(params: RegisterAndClaimParams) {
     const { journal, configSnapshot, expectedRequirementVersion, modelName } = params;
     // Open session BEFORE registering so workflow_runs.executor_session_id is bound atomically from the start!
     const lease = await this.openExecutorSession({ projectId: journal.project_id, modelName });
@@ -574,12 +741,19 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
       lease.goal_version = reg.data.goal.version;
       params.onRegistered?.({ run: reg.data.run, lease, goal: reg.data.goal, change: reg.data.change });
 
+      let definitionChanged = false;
+      let claimedChangeVersion: number | undefined;
+      let claimedDefinitionVersion: number | undefined;
+
       const isAuditOnly = (journal.template as WorkflowTemplateName) === 'audit_only';
       if (!isAuditOnly && reg.data.change.lifecycle === 'managed') {
         const claimed = await this.claimPrimaryWithCapacityWait({
           runId: journal.run_id,
           changeId: journal.change_id,
           initialChangeVersion: reg.data.change.version,
+          initialDefinitionVersion: reg.data.change.definition_version,
+          initialGoalDefinitionVersion: reg.data.goal.definition_version,
+          expectedRequirementVersion,
           lease,
           modelName,
           waitForCapacitySlot: params.waitForCapacitySlot,
@@ -590,41 +764,29 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
         lease.lease_id = claimed.claim.id;
         lease.lease_epoch = claimed.claim.epoch;
         lease.lease_expires_at = claimed.claim.expires_at;
+        claimedChangeVersion = claimed.change.version;
+        claimedDefinitionVersion = claimed.change.definition_version;
+        definitionChanged = claimed.definitionChangedWhileWaiting;
       }
 
-      // Fetch related work & relevant feedback (only after joining/claiming; for audit_only fall back to goal context)
-      let relatedWorkIds: string[] = [];
-      let relevantFeedback: RequirementSnapshot['relevant_feedback'] = [];
-      if (lease.lease_id) {
-        const ctx = await this.fetchContextKnowledge(journal.change_id, lease.session_id);
-        if (ctx.goalDefVersion !== undefined && ctx.goalDefVersion !== reg.data.goal.definition_version) {
-          throw new Error(`STALE_VERSION: Goal definition changed during startup (${reg.data.goal.definition_version} -> ${ctx.goalDefVersion})`);
-        }
-        relatedWorkIds = ctx.relatedWorkIds;
-        relevantFeedback = ctx.relevantFeedback;
-      } else {
-        const gCtx = await this.call<{
-          knowledge?: { findings?: { id: string; kind: string; content: string; conditions?: string | null; detail?: string | null; feedback?: { reason: string | null; conditions: string; basis: string } | null }[] };
-        }>('switchboard_get_context', { goal_id: reg.data.goal.id });
-        relevantFeedback = (gCtx.knowledge?.findings ?? []).slice(0, 8).map(f => ({
-          finding_id: f.id,
-          kind: f.kind,
-          content: f.content,
-          conditions: f.feedback?.conditions ?? f.conditions ?? null,
-          reason: f.feedback ? f.feedback.reason : (f.detail ?? null),
-          source_type: f.feedback?.basis ?? 'agent_report',
-        }));
-      }
-
-      const requirement = buildRequirementFromServer({
+      // R19: ALWAYS re-hydrate authoritative requirement snapshot AFTER claiming!
+      const { requirement, inspection: postClaim } = await this.hydrateAuthoritativeRequirementAfterClaim({
+        runId: journal.run_id,
         projectId: journal.project_id,
-        goal: reg.data.goal,
-        change: { ...reg.data.change, version: lease.change_version, definition_version: lease.definition_version, goal_definition_version: lease.goal_definition_version },
-        relatedWorkIds,
-        relevantFeedback,
+        changeId: journal.change_id,
+        lease,
+        expectedRequirementVersion,
+        claimedChangeVersion,
+        claimedDefinitionVersion,
       });
+      if (
+        postClaim.goal.definition_version !== reg.data.goal.definition_version ||
+        postClaim.change.definition_version !== reg.data.change.definition_version
+      ) {
+        definitionChanged = true;
+      }
 
-      return { lease, requirement };
+      return { lease, requirement, definitionChanged };
     } catch (err) {
       if (err instanceof CapacityWaitAbortedError) {
         // R17: NEVER mark the server run `failed` when user cancelled/paused or capacity wait timed out!
@@ -633,6 +795,9 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
       }
       // Genuine startup failure -> recycle registered run slot (using our owning session_id) and close session
       const reason = err instanceof Error ? err.message : String(err);
+      if (lease.lease_id) {
+        await this.releaseLease({ changeId: journal.change_id, lease }).catch(() => {});
+      }
       if (registeredOnServer) {
         await this.call('switchboard_report_run', {
           operation: 'update',
@@ -661,87 +826,85 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
     return res.data;
   }
 
-  async claimAfterResume(params: {
-    journal: OrchestrationRunJournal;
-    lease: ServerLeaseHandle;
-    inspection: ServerRunInspection;
-    modelName?: string;
-    waitForCapacitySlot?: CapacityWaitCallback;
-  }) {
-    const { journal, lease, inspection, modelName } = params;
+  async claimAfterResume(params: ClaimAfterResumeParams) {
+    const { journal, lease, inspection, expectedRequirementVersion, modelName } = params;
     const isAuditOnly = journal.template === 'audit_only';
     const alreadyDone = inspection.change.status === 'completed' || inspection.run?.state === 'completed' || inspection.run?.state === 'cancelled';
 
-    let changeVersion = inspection.change.version;
-    let changeDefVersion = inspection.change.definition_version;
-    let goalDefVersion = inspection.change.goal_definition_version;
-
-    // If goal definition moved ahead of change.goal_definition_version while paused, sync work definition first before claiming!
-    if (!isAuditOnly && !alreadyDone && inspection.change.lifecycle === 'managed' && inspection.change.goal_definition_version !== inspection.goal.definition_version) {
-      const synced = await this.call<{ change: { version: number; definition_version: number; goal_definition_version: number } }>('switchboard_manage_work', {
-        change_id: journal.change_id,
-        expected_version: changeVersion,
-        session_id: lease.session_id,
-        ...this.runtimeFence(lease),
-      });
-      changeVersion = synced.change.version;
-      changeDefVersion = synced.change.definition_version;
-      goalDefVersion = synced.change.goal_definition_version;
-    }
+    const changeVersion = inspection.change.version;
+    let claimedChangeVersion: number | undefined;
+    let claimedDefinitionVersion: number | undefined;
+    let definitionChanged =
+      inspection.goal.definition_version !== journal.requirement_version ||
+      inspection.change.definition_version !== journal.task_definition_version;
 
     if (!isAuditOnly && !alreadyDone && inspection.change.lifecycle === 'managed') {
       const claimed = await this.claimPrimaryWithCapacityWait({
         runId: journal.run_id,
         changeId: journal.change_id,
         initialChangeVersion: changeVersion,
+        initialDefinitionVersion: inspection.change.definition_version,
+        initialGoalDefinitionVersion: inspection.goal.definition_version,
+        expectedRequirementVersion,
         lease,
         modelName,
         waitForCapacitySlot: params.waitForCapacitySlot,
       });
-      changeVersion = claimed.change.version;
-      changeDefVersion = claimed.change.definition_version ?? changeDefVersion;
-      goalDefVersion = claimed.change.goal_definition_version ?? goalDefVersion;
+      lease.change_version = claimed.change.version;
+      lease.definition_version = claimed.change.definition_version;
+      lease.goal_definition_version = claimed.change.goal_definition_version;
       lease.lease_id = claimed.claim.id;
       lease.lease_epoch = claimed.claim.epoch;
       lease.lease_expires_at = claimed.claim.expires_at;
+      claimedChangeVersion = claimed.change.version;
+      claimedDefinitionVersion = claimed.change.definition_version;
+      if (claimed.definitionChangedWhileWaiting) definitionChanged = true;
     }
 
-    lease.change_version = changeVersion;
-    lease.definition_version = changeDefVersion;
-    lease.goal_definition_version = goalDefVersion;
-    lease.goal_version = inspection.goal.version;
     this.activeLease = lease;
 
-    let relatedWorkIds: string[] = [];
-    let relevantFeedback: RequirementSnapshot['relevant_feedback'] = [];
-    if (lease.lease_id) {
-      const ctx = await this.fetchContextKnowledge(journal.change_id, lease.session_id);
-      relatedWorkIds = ctx.relatedWorkIds;
-      relevantFeedback = ctx.relevantFeedback;
+    // R19: ALWAYS re-hydrate authoritative requirement snapshot AFTER acquiring resume claim!
+    const { requirement, inspection: postClaim } = await this.hydrateAuthoritativeRequirementAfterClaim({
+      runId: journal.run_id,
+      projectId: journal.project_id,
+      changeId: journal.change_id,
+      lease,
+      expectedRequirementVersion,
+      claimedChangeVersion,
+      claimedDefinitionVersion,
+    });
+    if (
+      postClaim.goal.definition_version !== journal.requirement_version ||
+      postClaim.change.definition_version !== journal.task_definition_version
+    ) {
+      definitionChanged = true;
     }
 
-    const requirement = buildRequirementFromServer({
-      projectId: journal.project_id,
-      goal: inspection.goal,
-      change: { ...inspection.change, version: changeVersion, definition_version: changeDefVersion, goal_definition_version: goalDefVersion },
-      relatedWorkIds,
-      relevantFeedback,
-    });
-
-    return { lease, requirement };
+    return { lease, requirement, definitionChanged };
   }
 
-  async resumeRunEpoch(params: {
-    journal: OrchestrationRunJournal;
-    lease: ServerLeaseHandle;
-    targetEpoch: number;
-    requestId: string;
-    newEpochEvents?: { seq: number; event_type: string; source: string; payload: Record<string, unknown> }[];
-  }): Promise<{ reconciledAlreadyApplied: boolean }> {
-    const priorUnsynced = params.journal.events
-      .filter(e => !e.synced && e.run_epoch < params.targetEpoch)
-      .sort((a, b) => (a.run_epoch - b.run_epoch) || (a.seq - b.seq))
-      .slice(0, 100);
+  private getUnsyncedPriorEventBatches(journal: OrchestrationRunJournal, beforeEpoch: number): (typeof journal.events)[] {
+    const allPrior = journal.events
+      .filter(e => !e.synced && e.run_epoch < beforeEpoch)
+      .sort((a, b) => (a.run_epoch - b.run_epoch) || (a.seq - b.seq));
+    const batches: (typeof journal.events)[] = [];
+    for (let i = 0; i < allPrior.length; i += 100) {
+      batches.push(allPrior.slice(i, i + 100));
+    }
+    return batches;
+  }
+
+  async resumeRunEpoch(params: ResumeRunEpochParams): Promise<{ reconciledAlreadyApplied: boolean }> {
+    const priorBatch = params.priorEvents
+      ? null
+      : (this.getUnsyncedPriorEventBatches(params.journal, params.targetEpoch)[0] ?? []);
+    const priorPayload = params.priorEvents ?? (priorBatch ?? []).map(e => ({
+      run_epoch: e.run_epoch,
+      seq: e.seq,
+      event_type: e.event_type,
+      source: e.source,
+      payload: e.payload,
+    }));
 
     const payload = {
       operation: 'resume',
@@ -751,28 +914,31 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
       ...this.runtimeFence(params.lease),
       ...this.leaseFence(params.lease),
       run_epoch: params.targetEpoch,
-      control_version: params.journal.control_version,
-      requirement_version: params.journal.requirement_version,
-      task_definition_version: params.journal.task_definition_version,
-      state: params.journal.state,
-      waiting_reason: params.journal.waiting_reason,
-      ...(priorUnsynced.length ? {
-        prior_events: priorUnsynced.map(e => ({
-          run_epoch: e.run_epoch,
-          seq: e.seq,
-          event_type: e.event_type,
-          source: e.source,
-          payload: e.payload,
-        })),
-      } : {}),
+      control_version: params.controlVersion ?? params.journal.control_version,
+      requirement_version: params.requirementVersion ?? params.journal.requirement_version,
+      task_definition_version: params.taskDefinitionVersion ?? params.journal.task_definition_version,
+      state: params.state ?? params.journal.state,
+      waiting_reason: params.waitingReason !== undefined ? params.waitingReason : params.journal.waiting_reason,
+      ...(priorPayload.length ? { prior_events: priorPayload.slice(0, 100) } : {}),
       ...(params.newEpochEvents?.length ? {
         events: params.newEpochEvents.slice(0, 50),
       } : {}),
     };
 
+    const markPriorBatchSynced = () => {
+      if (priorBatch) {
+        for (const ev of priorBatch) ev.synced = true;
+      } else if (params.priorEvents?.length) {
+        const keys = new Set(params.priorEvents.map(p => `${p.run_epoch}:${p.seq}`));
+        for (const ev of params.journal.events) {
+          if (keys.has(`${ev.run_epoch}:${ev.seq}`)) ev.synced = true;
+        }
+      }
+    };
+
     try {
       await this.call('switchboard_report_run', payload, params.requestId);
-      for (const ev of priorUnsynced) ev.synced = true;
+      markPriorBatchSynced();
       return { reconciledAlreadyApplied: false };
     } catch (err) {
       // R14: If the response was lost in transit after the server already committed this exact resume,
@@ -781,7 +947,7 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
         try {
           const check = await this.inspectRun({ runId: params.journal.run_id, changeId: params.journal.change_id });
           if (check.run && check.run.run_epoch === params.targetEpoch && check.run.executor_session_id === params.lease.session_id) {
-            for (const ev of priorUnsynced) ev.synced = true;
+            markPriorBatchSynced();
             return { reconciledAlreadyApplied: true };
           }
         } catch {
@@ -792,15 +958,7 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
     }
   }
 
-  async bindSubtaskToRun(params: {
-    journal: OrchestrationRunJournal;
-    lease: ServerLeaseHandle;
-    subtaskId: string;
-    changeId: string;
-    status: 'bound' | 'verifying' | 'integrated' | 'abandoned';
-    subtaskSha?: string | null;
-    integratedSha?: string | null;
-  }): Promise<void> {
+  async bindSubtaskToRun(params: BindSubtaskParams): Promise<void> {
     await this.call('switchboard_report_run', {
       operation: 'update',
       run_id: params.journal.run_id,
@@ -819,14 +977,17 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
     });
   }
 
-  async cancelRunOnServer(params: {
-    runId: string;
-    changeId: string;
-    expectedRunEpoch?: number;
-    controlVersion: number;
-    reason: string;
-    requestId: string;
-  }): Promise<{ outcome: 'not_registered' | 'cancelled' | 'already_completed' | 'stale_epoch'; serverInspection?: ServerRunInspection }> {
+  async attachCompletedRunMemorySession(params: { runId: string; changeId: string; lease: ServerLeaseHandle }): Promise<void> {
+    await this.call('switchboard_report_run', {
+      operation: 'attach_memory_session',
+      run_id: params.runId,
+      change_id: params.changeId,
+      session_id: params.lease.session_id,
+      ...this.runtimeFence(params.lease),
+    });
+  }
+
+  async cancelRunOnServer(params: CancelRunParams): Promise<{ outcome: 'not_registered' | 'cancelled' | 'already_completed' | 'stale_epoch'; serverInspection?: ServerRunInspection }> {
     const inspection = await this.inspectRun({ runId: params.runId, changeId: params.changeId });
     if (!inspection.run) {
       return { outcome: 'not_registered', serverInspection: inspection };
@@ -943,22 +1104,20 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
     const unsyncedAll = journal.events
       .filter(e => !e.synced && e.run_epoch === journal.run_epoch)
       .sort((a, b) => a.seq - b.seq);
-    const priorUnsynced = journal.events
-      .filter(e => !e.synced && e.run_epoch < journal.run_epoch)
-      .sort((a, b) => (a.run_epoch - b.run_epoch) || (a.seq - b.seq))
-      .slice(0, 100);
+    // Section 6.4: Flush ALL unsynced prior-epoch events across multiple 100-event batches (never drop >100 events!)
+    const priorBatches = this.getUnsyncedPriorEventBatches(journal, journal.run_epoch);
 
-    // Send in sequential batches of 50 so multi-batch backlogs flush reliably without gaps (F3/F8/Section 7.4)
-    const batches: typeof unsyncedAll[] = [];
+    const currentBatches: typeof unsyncedAll[] = [];
     for (let i = 0; i < unsyncedAll.length; i += 50) {
-      batches.push(unsyncedAll.slice(i, i + 50));
+      currentBatches.push(unsyncedAll.slice(i, i + 50));
     }
-    if (batches.length === 0) batches.push([]);
 
-    for (let b = 0; b < batches.length; b++) {
-      const batch = batches[b]!;
-      const isFirst = b === 0;
-      const isLast = b === batches.length - 1;
+    const totalIterations = Math.max(1, currentBatches.length, priorBatches.length);
+
+    for (let b = 0; b < totalIterations; b++) {
+      const batch = currentBatches[b] ?? [];
+      const priorBatch = priorBatches[b] ?? [];
+      const isLast = b === totalIterations - 1;
       await this.call('switchboard_report_run', {
         operation: 'update',
         run_id: journal.run_id,
@@ -976,9 +1135,10 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
         failure_reason: journal.failure_reason,
         budget_usage: journal.budget_usage,
         delivery_summary: journal.delivery_report,
-        ...(isLast && step ? { step: { ...step, run_epoch: undefined } } : {}),
-        ...(isFirst && priorUnsynced.length ? {
-          prior_events: priorUnsynced.map(e => ({
+        // Section 6.4: Preserve the step's TRUE original run_epoch (NEVER strip it and overwrite into current epoch!)
+        ...(isLast && step ? { step: { ...step } } : {}),
+        ...(priorBatch.length ? {
+          prior_events: priorBatch.map(e => ({
             run_epoch: e.run_epoch,
             seq: e.seq,
             event_type: e.event_type,
@@ -995,9 +1155,7 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
           })),
         } : {}),
       });
-      if (isFirst) {
-        for (const ev of priorUnsynced) ev.synced = true;
-      }
+      for (const ev of priorBatch) ev.synced = true;
       for (const ev of batch) ev.synced = true;
     }
   }
@@ -1093,17 +1251,7 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
     return { requirement, goalVersion: insp.goal.version };
   }
 
-  async openSubtaskLease(params: {
-    projectId: string;
-    goalId: string;
-    title: string;
-    taskAcceptance: string[];
-    goalCriteriaIndices: number[];
-    allowedWritePaths: string[];
-    existingChangeId?: string | null;
-    existingChangeVersion?: number | null;
-    modelName?: string;
-  }): Promise<SubtaskLeaseHandle> {
+  async openSubtaskLease(params: OpenSubtaskLeaseParams): Promise<SubtaskLeaseHandle> {
     const opened = await this.call<{
       session: { id: string };
       runtime: { instance_id: string; epoch: number; version: number; expires_at: string };
@@ -1122,7 +1270,8 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
 
     try {
       if (!changeId) {
-        // Propose subtask first so if claim hits PROJECT_CAPACITY we preserve changeId and never duplicate rows on retry!
+        // Section 6.1: Propose subtask with workflow_run_id & subtask_id so the server establishes
+        // authoritative subtask ownership atomically in `changes.parent_run_id` and `workflow_run_subtasks`!
         const proposed = await this.call<{
           change: { id: string; version: number; definition_version: number; goal_definition_version: number };
         }>('switchboard_start_work', {
@@ -1136,6 +1285,10 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
           task_acceptance: params.taskAcceptance,
           goal_criteria_indices: params.goalCriteriaIndices,
           likely_scope: params.allowedWritePaths,
+          ...(params.workflowRunId && params.subtaskId ? {
+            workflow_run_id: params.workflowRunId,
+            subtask_id: params.subtaskId,
+          } : {}),
           ...(params.modelName ? { model_name: params.modelName } : {}),
         });
         changeId = proposed.change.id;
@@ -1342,11 +1495,13 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
     requestId: string;
     completedSubtasks?: CompletedSubtaskCompletionItem[];
   }): Promise<void> {
-    // Flush any remaining older event batches first so the final complete batch stays within 50 events
-    const unsynced = params.journal.events
+    // Section 6.4: Flush ALL unsynced prior-epoch events AND any >50 current-epoch event backlogs BEFORE complete!
+    // Ensures pending_completion replay NEVER leaves prior-epoch events permanently orphaned.
+    const unsyncedCurrent = params.journal.events
       .filter(e => !e.synced && e.run_epoch === params.journal.run_epoch)
       .sort((a, b) => a.seq - b.seq);
-    if (unsynced.length > 50) {
+    const hasUnsyncedPrior = params.journal.events.some(e => !e.synced && e.run_epoch < params.journal.run_epoch);
+    if (unsyncedCurrent.length > 50 || hasUnsyncedPrior) {
       await this.syncRunUpdate(params.journal);
     }
     const remaining = params.journal.events

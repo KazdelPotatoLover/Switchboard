@@ -89,6 +89,9 @@ export const parallelSubtaskStateSchema = z.object({
   title: z.string().min(1),
   objective: z.string().min(1),
   role: z.string().min(1),
+  /** Original authorized write scope ceiling for this subtask (preserved across narrows/resumes per R20). */
+  authorized_write_paths: z.array(z.string()).optional(),
+  /** Current computed effective write scope after intersecting with parent run & latest local policy. */
   allowed_write_paths: z.array(z.string()).default([]),
   criteria_indices: z.array(z.number().int().min(0)).default([]),
   depends_on: z.array(z.string()).default([]),
@@ -104,11 +107,36 @@ export const parallelSubtaskStateSchema = z.object({
 }).strict();
 export type ParallelSubtaskState = z.infer<typeof parallelSubtaskStateSchema>;
 
+export const writeScopePolicySchema = z.object({
+  /** 'unrestricted' = no explicit restriction beyond current workspace default; 'restricted' = explicit allowlist ceiling (empty = zero write permission!). */
+  mode: z.enum(['unrestricted', 'restricted']),
+  /** Original run-start authorization ceiling (for auditability & traceability). */
+  original_paths: z.array(z.string()).default([]),
+  /** Current authorized paths ceiling (changed ONLY by explicit user `correct` command!). */
+  authorized_paths: z.array(z.string()).default([]),
+  source: z.enum(['workspace_default', 'run_initial', 'user_correction', 'legacy_unknown']).default('workspace_default'),
+  /** Last computed effective intersection with workspace allowlist/denylist. */
+  effective_paths: z.array(z.string()).default([]),
+  effective_empty: z.boolean().default(false),
+  policy_version: z.number().int().positive().default(1),
+}).strict();
+export type WriteScopePolicy = z.infer<typeof writeScopePolicySchema>;
+
+export const activeRepairRoundSchema = z.object({
+  round: z.number().int().positive(),
+  trigger: z.enum(['test_failure', 'audit_changes_requested']),
+  trigger_step_id: z.uuid(),
+  approved_at: z.string(),
+}).strict();
+export type ActiveRepairRound = z.infer<typeof activeRepairRoundSchema>;
+
 export const pendingServerCancelSchema = z.object({
   request_id: z.uuid(),
   reason: z.string().max(1000),
   target_run_epoch: z.number().int().positive().optional(),
   target_control_version: z.number().int().positive().optional(),
+  /** True once active writer process stop was confirmed (undefined for offline cancels with no live executor). */
+  writer_stop_confirmed: z.boolean().optional(),
   created_at: z.string(),
   last_error: z.string().optional(),
 }).strict();
@@ -119,6 +147,29 @@ export const pendingResumeRequestSchema = z.object({
   expected_server_epoch: z.number().int().positive(),
   target_epoch: z.number().int().positive(),
   session_id: z.uuid().nullable().default(null),
+  runtime_id: z.uuid().nullable().optional(),
+  runtime_epoch: z.number().int().positive().nullable().optional(),
+  runtime_version: z.number().int().positive().nullable().optional(),
+  runtime_expires_at: z.string().nullable().optional(),
+  control_version: z.number().int().positive().optional(),
+  requirement_version: z.number().int().positive().optional(),
+  task_definition_version: z.number().int().positive().optional(),
+  state: z.enum(WORKFLOW_RUN_STATES).optional(),
+  waiting_reason: z.string().nullable().optional(),
+  prior_events: z.array(z.object({
+    run_epoch: z.number().int().positive(),
+    seq: z.number().int().positive(),
+    event_type: z.string().min(1),
+    source: z.string().min(1),
+    payload: z.record(z.string(), z.unknown()).default({}),
+  }).strict()).optional(),
+  new_epoch_events: z.array(z.object({
+    seq: z.number().int().positive(),
+    event_type: z.string().min(1),
+    source: z.string().min(1),
+    payload: z.record(z.string(), z.unknown()).default({}),
+  }).strict()).optional(),
+  supersedes_request_id: z.uuid().optional(),
   created_at: z.string(),
   last_error: z.string().optional(),
 }).strict();
@@ -189,8 +240,12 @@ export const orchestrationRunJournalSchema = z.object({
     elapsed_ms: z.number().int().min(0).default(0),
   }).default({ model_tasks: 0, plan_revisions: 0, repairs: 0, elapsed_ms: 0 }),
   role_overrides: z.record(z.string(), z.string()).default({}),
+  config_path: z.string().optional(),
+  scope_policy: writeScopePolicySchema.optional(),
   allowed_write_paths: z.array(z.string()).default([]),
   prohibited_changes: z.array(z.string()).default([]),
+  active_repair_round: activeRepairRoundSchema.nullable().default(null),
+  server_cancel_confirmed: z.boolean().default(false),
   provider_sessions: z.record(z.string(), z.string()).default({}),
   last_event_seq: z.number().int().min(0).default(0),
   steps: z.array(runStepRecordSchema).default([]),

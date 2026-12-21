@@ -48,8 +48,18 @@ export async function syncOfflineRunCancellation(params: {
       saveRunJournal(params.cwd, journal);
       return { run_id: journal.run_id, state: 'completed', synced: true, reconciled_completed: true };
     }
-    if (journal.state === 'cancelled' && !journal.pending_server_cancel) {
+    if (journal.state === 'cancelled' && !journal.pending_server_cancel && (journal.server_cancel_confirmed || !isRunServerRegistered(journal))) {
       return { run_id: journal.run_id, state: 'cancelled', synced: true };
+    }
+
+    // R22: If the executor crashed during active cancellation BEFORE confirming local writer stop,
+    // NEVER blindly release server leases or mark cancelled; escalate to recovery_required!
+    if (journal.pending_server_cancel?.writer_stop_confirmed === false) {
+      const msg = 'Previous executor exited during cancellation before confirming local writer stop; inspect worktree and processes before reconciling.';
+      journal.state = 'recovery_required';
+      journal.waiting_reason = msg;
+      saveRunJournal(params.cwd, journal);
+      return { run_id: journal.run_id, state: 'recovery_required', synced: false, error: msg };
     }
 
     const pendingCancel = journal.pending_server_cancel ?? {
@@ -79,6 +89,7 @@ export async function syncOfflineRunCancellation(params: {
         }
         // Pure offline local-only run that was never bound/registered with any server
         journal.state = 'cancelled';
+        journal.server_cancel_confirmed = true;
         journal.completed_at = journal.completed_at ?? new Date().toISOString();
         journal.pending_server_cancel = null;
         for (const pc of readPendingControlCommands(params.cwd, journal.run_id).filter(c => c.action === 'cancel')) {
@@ -141,6 +152,7 @@ export async function syncOfflineRunCancellation(params: {
       }
 
       journal.state = 'cancelled';
+      journal.server_cancel_confirmed = true;
       journal.completed_at = journal.completed_at ?? new Date().toISOString();
       journal.waiting_reason = pendingCancel.reason;
       journal.pending_server_cancel = null;
