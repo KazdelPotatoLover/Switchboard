@@ -36,6 +36,12 @@ describe('collaboration flow canvas graph layout', () => {
     expect(buildCollaborationGraph(snapshot, [], { filterModel: 'gemini-4-neon' }).nodes).toHaveLength(1);
   });
 
+  it('同代重连只展示历史模型和重连状态', () => {
+    const graph = buildCollaborationGraph({ changes: [{ id: 'retry', title: '规划', model_name: 'Neon',
+      orchestration: { state: 'planning', reconnecting: true, model_source: 'last_verified' } }] });
+    expect(graph.nodes[0]).toMatchObject({ headerLeft: '最近 · Neon', headerRight: 'reconnecting' });
+  });
+
   it('fits all 100 shared-file tasks inside desktop and phone viewports', () => {
     const changes = Array.from({ length: 100 }, (_, i) => ({
       id: String(i), goal_id: 'g' + i, title: 'Task ' + i, created_by: 'm' + i,

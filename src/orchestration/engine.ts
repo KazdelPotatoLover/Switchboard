@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { promisify } from 'node:util';
@@ -20,6 +21,7 @@ import {
 import { reconcilePendingCancelsForChange } from './control-sync.js';
 import {
   appendRunEvent,
+  hasUnconfirmedStop,
   isPidAlive,
   isRunServerRegistered,
   loadRunJournal,
@@ -201,7 +203,14 @@ export class OrchestrationEngine {
     return null;
   }
 
-  private async interruptAllActive(): Promise<boolean> {
+  private pendingInterrupt?: Promise<boolean>;
+
+  private interruptAllActive(): Promise<boolean> {
+    // The watcher and the control drain must await the same stop acknowledgement.
+    return this.pendingInterrupt ??= this.stopActiveProcesses().finally(() => { this.pendingInterrupt = undefined; });
+  }
+
+  private async stopActiveProcesses(): Promise<boolean> {
     if (this.activeTestAbort && !this.activeTestAbort.signal.aborted) {
       this.activeTestAbort.abort();
     }
@@ -868,7 +877,7 @@ export class OrchestrationEngine {
       artifact_summary: {},
       candidate_sha: params.candidateSha ?? null,
       duration_ms: null,
-      usage: null,
+      usage: { requests: 0, unknown_usage_requests: 0 },
       failure_code: null,
       failure_message: null,
       started_at: stepStarted,
@@ -895,6 +904,8 @@ export class OrchestrationEngine {
     let lastActivity: string | null = null;
     let lastRetry: { reason: string; retry: number; delay_ms: number } | undefined;
     let publishing: Promise<void> | undefined;
+    let publishPending = false;
+    let reconnecting = false;
     let publishError: unknown;
     const elapsed = () => params.baseElapsedMs + Date.now() - params.startedMs;
     const persist = () => {
@@ -904,9 +915,15 @@ export class OrchestrationEngine {
     const effectiveWritePaths = params.allowedWritePaths ?? params.journal.allowed_write_paths;
     const isWriter = roleCfg.access_mode === 'workspace_write';
     const publish = () => {
-      if (!this.reporter || publishing || publishError) return;
-      lastPublished = Date.now();
-      publishing = this.safeSync(params.journal, { ...step }).catch(err => { publishError = err; })
+      if (!this.reporter || publishError) return;
+      if (publishing) { publishPending = true; return; }
+      publishing = (async () => {
+        do {
+          publishPending = false;
+          lastPublished = Date.now();
+          await this.safeSync(params.journal, { ...step });
+        } while (publishPending);
+      })().catch(err => { publishError = err; })
         .finally(() => { publishing = undefined; });
     };
     // Accounting snapshots are not model activity. Persist elapsed time even during silent waits.
@@ -936,7 +953,7 @@ export class OrchestrationEngine {
           }
         },
         check: mode => {
-          if (this.fatalFenceError || this.liveControlSignal || this.livePolicyViolation || publishError) {
+          if (this.stopUnconfirmed || this.fatalFenceError || this.liveControlSignal || this.livePolicyViolation || publishError) {
             throw new AdapterError('interrupted', '已停止调度');
           }
           if (mode === 'running') return;
@@ -953,23 +970,46 @@ export class OrchestrationEngine {
             }
           }
           params.journal.budget_usage.model_tasks++;
+          step.usage = { ...step.usage, requests: Number(step.usage?.requests) + 1,
+            unknown_usage_requests: Number(step.usage?.unknown_usage_requests) + 1 };
+          persist();
+        },
+        onUsage: usage => {
+          const totals = { ...step.usage };
+          totals.billing_mode = usage.billing_mode;
+          for (const key of ['input_tokens', 'output_tokens', 'total_tokens', 'cost_usd'] as const) {
+            const value = usage[key];
+            if (typeof value === 'number' && Number.isFinite(value) && value >= 0) totals[key] = Number(totals[key] ?? 0) + value;
+          }
+          totals.cost_usd ??= null;
+          if (typeof usage.total_tokens === 'number') totals.unknown_usage_requests = Number(totals.unknown_usage_requests) - 1;
+          step.usage = totals;
+          persist();
+        },
+        onReadOnlyStart: fingerprint => {
+          params.journal.read_only_fingerprint = fingerprint;
           persist();
         },
         onSession: handle => {
+          reconnecting = false;
           session = handle;
           this.activeAdapters.set(activeKey, { adapter: worker, session, isWriter, allowedWritePaths: [...effectiveWritePaths] });
           params.journal.provider_sessions[[params.phase, params.attempt, params.subtaskId ?? ''].join(':')] = handle.session_id;
           step.actual_model = session.actual_model;
           step.model_verified = session.model_verified;
         },
-        onStopUnconfirmed: () => { this.stopUnconfirmed = true; },
+        onStopUnconfirmed: () => {
+          this.stopUnconfirmed = params.journal.stop_unconfirmed = true;
+          persist();
+        },
         onUpdate: update => {
+          if (update.reconnecting) reconnecting = true;
           const now = Date.now();
           const firstActivity = update.effective && lastActivity === null;
           if (update.effective) lastActivity = new Date(now).toISOString();
           if (update.retry) lastRetry = { retry: update.retry, reason: update.reason!, delay_ms: update.delay_ms! };
           const previous = step.artifact_summary.activity;
-          const status = { activity: update.activity, last_activity_at: lastActivity, last_retry: lastRetry ?? null,
+          const status = { activity: update.activity, reconnecting, last_activity_at: lastActivity, last_retry: lastRetry ?? null,
             observed_at: new Date(now).toISOString(), elapsed_ms: now - stepStartMs };
           step.artifact_summary = status;
           const important = firstActivity || ['retry','permission_denied','tool_failed','waiting'].includes(update.activity);
@@ -990,7 +1030,7 @@ export class OrchestrationEngine {
       if (this.liveControlSignal || this.livePolicyViolation || this.fatalFenceError) throw new AdapterError('interrupted', '结果已失效');
       step.actual_model = result.actual_model;
       step.model_verified = result.model_verified;
-      step.usage = result.usage ? { ...result.usage } : null;
+      if (!isWriter) delete params.journal.read_only_fingerprint;
       step.status = 'completed';
       step.artifact_summary = data as Record<string, unknown>;
       step.duration_ms = Date.now() - stepStartMs;
@@ -1005,7 +1045,12 @@ export class OrchestrationEngine {
     } catch (err) {
       clearInterval(accounting);
       await publishing;
-      const classified = err instanceof AdapterError ? err : new AdapterError('unknown', '步骤异常，检查执行器状态和工作树');
+      let classified = err instanceof AdapterError ? err : new AdapterError('unknown', '步骤异常，检查执行器状态和工作树');
+      if (!isWriter && params.journal.read_only_fingerprint && !this.stopUnconfirmed) {
+        const after = await computeWorktreeFingerprint(params.cwd).catch(() => null);
+        if (after?.fingerprint === params.journal.read_only_fingerprint) delete params.journal.read_only_fingerprint;
+        else classified = new AdapterError('policy_blocked', '只读步骤工作树已变化或无法核对，恢复原状前禁止继续');
+      }
       step.status = classified.code === 'interrupted' ? 'interrupted' : 'failed';
       step.failure_code = classified.code;
       step.failure_message = classified.message;
@@ -1024,7 +1069,11 @@ export class OrchestrationEngine {
       this.activeAdapters.delete(activeKey);
       this.busy = this.activeAdapters.size > 0;
       if (session) await worker.closeSession(session).catch(() => {});
-      if (worker !== adapter) await worker.dispose();
+      if (worker !== adapter) await worker.dispose().catch(() => {
+        this.stopUnconfirmed = params.journal.stop_unconfirmed = true;
+        persist();
+        throw new AdapterError('policy_blocked', 'STOP_UNCONFIRMED');
+      });
     }
   }
 
@@ -1295,6 +1344,19 @@ export class OrchestrationEngine {
     let stopMonitors: (() => void) | null = null;
 
     try {
+      // Recheck under the run lock, before claiming authority, draining controls or creating a new epoch.
+      const persisted = loadRunJournal(repoRoot, runId);
+      if (persisted && hasUnconfirmedStop(persisted)) {
+        throw new AdapterError('policy_blocked', 'STOP_UNCONFIRMED: 请先核实原执行进程已停止');
+      }
+      if (!isDeepStrictEqual(preLoaded, persisted)) throw new AdapterError('policy_blocked', '运行已变化，请刷新状态后重试');
+      if (preLoaded?.read_only_fingerprint) {
+        const current = preLoaded.worktree_path ? await computeWorktreeFingerprint(preLoaded.worktree_path).catch(() => null) : null;
+        if (current?.fingerprint !== preLoaded.read_only_fingerprint) {
+          throw new AdapterError('policy_blocked', '只读步骤留下未核对差异，请人工恢复原工作树后重试');
+        }
+        delete preLoaded.read_only_fingerprint;
+      }
       const baseline = await inspectRepoBaseline(repoRoot);
       if (entry.mode === 'start' && baseline.dirty && !entry.startParams.allowDirtyBase) {
         throw new AdapterError(
@@ -1923,6 +1985,13 @@ export class OrchestrationEngine {
 
       if (resumeEarlyStop) return resumeEarlyStop;
 
+      if (!isDeepStrictEqual(journal.budget, this.config.budgets)) {
+        const previous = journal.budget;
+        journal.budget = { ...this.config.budgets };
+        appendRunEvent(journal, 'run.budget_changed', 'local_executor', { previous, current: journal.budget });
+        saveRunJournal(repoRoot, journal);
+      }
+
       const template = (this.config.templates ?? DEFAULT_TEMPLATES)[templateName] ?? DEFAULT_TEMPLATES[templateName];
       const heartbeatMs = (entry.mode === 'start' ? entry.startParams.heartbeatMs : entry.resumeParams.heartbeatMs) ?? 15_000;
       const afterStepHook = entry.mode === 'start' ? entry.startParams.afterStepHook : entry.resumeParams.afterStepHook;
@@ -2332,7 +2401,11 @@ export class OrchestrationEngine {
       };
 
       const checkFenceOrControl = async (): Promise<'continue' | 'replan' | { stop: { journal: OrchestrationRunJournal; delivery: DeliveryReportArtifact } }> => {
-        if (this.stopUnconfirmed) return { stop: await pauseForUser('无法确认进程树已停止，请检查执行器', 'recovery_required') };
+        await this.pendingInterrupt;
+        if (this.stopUnconfirmed) {
+          journal!.stop_unconfirmed = true;
+          return { stop: await pauseForUser('无法确认进程树已停止，请检查执行器', 'recovery_required') };
+        }
         if (this.fatalFenceError) {
           return { stop: await pauseForUser(`Execution authority lost: ${this.fatalFenceError.message}`, 'recovery_required') };
         }
@@ -3438,6 +3511,12 @@ export class OrchestrationEngine {
       throw err;
     } finally {
       stopMonitors?.();
+      await this.pendingInterrupt;
+      if (journal && this.stopUnconfirmed) {
+        journal.stop_unconfirmed = true;
+        journal.state = 'recovery_required';
+        journal.waiting_reason ??= '无法确认进程树已停止，请检查执行器';
+      }
       if (lease && this.reporter) {
         // Section 7.5 + R22 + R24: When stop is unconfirmed, or run is in `finalizing` / `recovery_required` /
         // offline-pending `cancelling` / `pending_resume`, NEVER release leases OR close the server session!

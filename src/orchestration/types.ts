@@ -148,6 +148,7 @@ export type PermissionDecision =
   | { decision: 'require_user'; reason: string };
 
 export type AdapterEvent = {
+  usage?: AdapterUsage;
   timestamp: string;
   type:
     | 'session_started'

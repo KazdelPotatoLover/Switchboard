@@ -354,6 +354,7 @@ try {
   assert.ok(stats.models.some(m => m.model_label === 'Gemini Neon' && m.api_cost_usd === null));
   assert.ok(stats.models.some(m => m.model_label === 'Gemini Hydrogen'));
   assert.ok(stats.models.some(m => m.model_label === 'gpt-5'));
+  assert.equal(stats.models.length, 3, '本地测试不得计入模型统计');
 
   // Verify T08 long-term memory feedback adoption was persisted to findings!
   const findingsRes = await aliceJar.req(`/api/v1/findings?scope=project&project_id=${projectId}`);
@@ -366,23 +367,31 @@ try {
     request_id: randomUUID(), project_id: projectId, conversation_key: randomUUID(), intent_key: randomUUID(),
     title: 'Planner attribution', objective: 'Check planner attribution after reconnect', acceptance: ['Keep verified identity'],
   });
-  const probe = (env: Record<string, string>) => new OrchestrationEngine({ ...cfg,
+  const probe = (env: Record<string, string>, limit: number) => new OrchestrationEngine({ ...cfg,
+    budgets: { ...cfg.budgets, max_model_tasks: limit },
     resilience: { ...cfg.resilience, max_retries: 0, session_ms: 200 } }, {
     antigravity: new AntigravityACPAdapter({ binary: process.execPath, args: [MOCK_ACP], env }),
   }, reporter);
-  const firstProbe = probe({ MOCK_ACP_FAULT: 'eof', MOCK_ACP_ONCE: join(repo, '.switchboard', 'planner-eof') });
-  const slowProbe = probe({ MOCK_ACP_SESSION_DELAY: '600' });
+  const firstProbe = probe({ MOCK_ACP_FAULT: 'eof', MOCK_ACP_ONCE: join(repo, '.switchboard', 'planner-eof') }, 1);
+  const slowProbe = probe({ MOCK_ACP_SESSION_DELAY: '600' }, 5);
   try {
     const first = await firstProbe.run({ repoRoot: repo, projectId, changeId: interrupted.change.id });
     assert.equal(first.journal.steps[0]?.failure_code, 'stream_eof');
     const resumed = await slowProbe.resume({ repoRoot: repo, runId: first.journal.run_id });
     assert.equal(resumed.journal.steps.at(-1)?.failure_code, 'session_timeout');
+    const detail = await aliceJar.req('/api/v1/projects/' + projectId + '/runs/' + first.journal.run_id);
+    const updated = (detail.body as { data: { run: { budget: { max_model_tasks: number }; budget_usage: { model_tasks: number } } } }).data.run;
+    assert.equal(updated.budget.max_model_tasks, 5, '服务端显示恢复时的新上限');
+    assert.equal(updated.budget_usage.model_tasks, 1, '修改上限不重置已用次数');
     const view = await aliceJar.req('/api/v1/atlas?project_id=' + projectId);
     const atlas = (view.body as { data: { changes: { id: string; model_name?: string; orchestration?: { state: string; model_source: string } }[] } }).data;
     const card = atlas.changes.find(c => c.id === interrupted.change.id);
     assert.equal(card?.model_name, 'Gemini Neon');
     assert.equal(card?.orchestration?.state, 'waiting_input');
     assert.equal(card?.orchestration?.model_source, 'last_verified');
+    const current = await aliceJar.req('/api/v1/projects/' + projectId + '/orchestration/stats');
+    const neon = (current.body as { data: { models: { model_label: string; invocations: number }[] } }).data.models.find(m => m.model_label === 'Gemini Neon');
+    assert.equal(neon?.invocations, 2, '只计规划与 EOF 两次实际派发，握手失败不算调用');
   } finally { await Promise.all([firstProbe.dispose(), slowProbe.dispose()]); }
 
   await entryClient.close();

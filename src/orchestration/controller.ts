@@ -8,7 +8,10 @@ import { canonical } from '../domain/contracts.js';
 import { recoveryAdvice } from './model-step.js';
 import { buildInitialScopePolicy, loadOrchestrationConfig, sanitizeConfigForWeb, type OrchestrationConfig } from './config.js';
 import {
+  appendRunEvent,
+  assertRunIdentity,
   enqueueRunControlCommand,
+  hasUnconfirmedStop,
   findActiveLocalRunForChange,
   isPidAlive,
   isRunServerRegistered,
@@ -241,8 +244,9 @@ function seedLocalRun(input: LocalRunStartInput, opts: { spawnWorker?: boolean; 
 }
 
 export function getLocalRunStatus(cwd: string, runId?: string, sinceSeq = 0, connection?: ReturnType<typeof readConnection>) {
+  connection ??= existsSync(resolve(cwd, '.switchboard/connection.json')) ? readConnection(cwd) : undefined;
   if (!runId) {
-    const runs = listLocalRunJournals(cwd).filter(run => !connection || matchesRunConnection(run, connection));
+    const runs = listLocalRunJournals(cwd).filter(run => connection ? matchesRunConnection(run, connection) : !run.server_url);
     return {
       runs: runs.slice(0, 20).map(r => ({
         run_id: r.run_id,
@@ -263,15 +267,17 @@ export function getLocalRunStatus(cwd: string, runId?: string, sinceSeq = 0, con
     };
   }
   const journal = loadRunJournal(cwd, runId);
-  if (journal && connection && !matchesRunConnection(journal, connection)) throw new Error('IDENTITY_MISMATCH');
+  if (journal && (connection ? !matchesRunConnection(journal, connection) : journal.server_url)) throw new Error('IDENTITY_MISMATCH');
   if (!journal) throw new Error(`RUN_NOT_FOUND: Run ${runId} was not found in local journals`);
-  const config = loadOrchestrationConfig(cwd);
+  const config = loadOrchestrationConfig(cwd, journal.config_path);
   const controls = loadControlQueue(cwd, runId);
   const active = journal.steps.filter(s => s.status === 'running' && s.run_epoch === journal.run_epoch);
   const latest = journal.steps.at(-1);
   const progress = (s: OrchestrationRunJournal['steps'][number]) => ({
     step_id: s.id, phase: s.phase, role: s.role, status: s.status,
-    actual_model: s.model_verified ? s.actual_model : null,
+    actual_model: s.model_verified && !s.artifact_summary.reconnecting && s.phase !== 'testing' ? s.actual_model : null,
+    last_verified_model: s.model_verified && s.phase !== 'testing' ? s.actual_model : null,
+    reconnecting: s.status === 'running' && s.artifact_summary.reconnecting === true,
     observed_activity: s.artifact_summary.activity ?? null,
     last_activity_at: s.artifact_summary.last_activity_at ?? null,
     observed_at: s.artifact_summary.observed_at ?? s.completed_at ?? s.started_at,
@@ -295,6 +301,8 @@ export function getLocalRunStatus(cwd: string, runId?: string, sinceSeq = 0, con
     waiting_reason: journal.waiting_reason,
     failure_reason: journal.failure_reason,
     budget: journal.budget,
+    stop_unconfirmed: hasUnconfirmedStop(journal),
+    read_only_check_pending: !!journal.read_only_fingerprint,
     budget_usage: journal.budget_usage,
     role_overrides: journal.role_overrides,
     controls: controls.map(c => ({
@@ -320,6 +328,7 @@ export function getLocalRunStatus(cwd: string, runId?: string, sinceSeq = 0, con
       status: s.status,
       candidate_sha: s.candidate_sha,
       duration_ms: s.duration_ms,
+      usage: s.usage,
       failure_code: s.failure_code,
       failure_message: s.failure_message,
     })),
@@ -333,6 +342,26 @@ export function getLocalRunStatus(cwd: string, runId?: string, sinceSeq = 0, con
  * Enqueues a control command into the dedicated `<runId>.controls.json` queue (never overwriting the executor's journal!).
  * For `resume` when the previous executor process has exited, actually launches a recovery executor process (F5).
  */
+// Human acknowledgement only. Never invoked by automatic recovery or by a bridge tool.
+export function confirmLocalStop(cwd: string, runId: string, version: number) {
+  if (isOrchestrationSubagentProcess()) throw new Error('POLICY_BLOCKED');
+  const unlock = lockRunJournal(cwd, 'run-' + runId);
+  try {
+    const j = loadRunJournal(cwd, runId);
+    if (!j) throw new Error('RUN_NOT_FOUND');
+    assertRunIdentity(cwd, j);
+    if (j.control_version !== version) throw new Error('STALE_CONTROL_VERSION');
+    if (isPidAlive(j.owner_pid) || !hasUnconfirmedStop(j)) throw new Error('STOP_CONFIRMATION_NOT_ALLOWED');
+    j.stop_unconfirmed = false;
+    if (j.pending_server_cancel) j.pending_server_cancel.writer_stop_confirmed = true;
+    j.state = j.pending_server_cancel ? 'cancelling' : 'recovery_required';
+    j.waiting_reason = '用户已核实旧进程停止，等待' + (j.pending_server_cancel ? '取消对账' : '手动恢复');
+    appendRunEvent(j, 'control.stop_confirmed', 'user_control', { control_version: version });
+    saveRunJournal(cwd, j);
+    return { run_id: runId, state: j.state, next: j.pending_server_cancel ? 'sync-cancel' : 'resume' };
+  } finally { unlock(); }
+}
+
 export function applyLocalRunControl(input: LocalRunControlInput) {
   if (isOrchestrationSubagentProcess()) {
     throw new Error('POLICY_BLOCKED: Subagents are forbidden from invoking orchestration control actions');
@@ -361,7 +390,7 @@ export function applyLocalRunControl(input: LocalRunControlInput) {
       const reason = input.reason ?? 'Cancelled by user';
       // R27: Executor PID disappearing does NOT prove an unconfirmed writer subprocess stopped!
       // NEVER overwrite `writer_stop_confirmed === false` or downgrade `recovery_required` on repeated cancel.
-      if (journal.pending_server_cancel?.writer_stop_confirmed === false) {
+      if (hasUnconfirmedStop(journal)) {
         const msg = 'Cannot complete cancellation: previous cancel left local writer stop unconfirmed; inspect processes and worktree before reconciling.';
         journal.state = 'recovery_required';
         journal.waiting_reason = journal.waiting_reason ?? msg;

@@ -53,6 +53,7 @@ export class CodexAppServerAdapter implements AgentAdapter {
   private sessions = new Map<string, SessionRuntimeState>();
   private activeHandlers: RunTaskHandlers | undefined;
   private latestUsage: AdapterUsage | null = null;
+  private threadTotal: AdapterUsage | null = null;
 
   constructor(config: CodexOrchestrationAdapterConfig = {}) {
     this.providerId = config.providerId ?? 'codex';
@@ -139,16 +140,26 @@ export class CodexAppServerAdapter implements AgentAdapter {
       if (method === 'thread/tokenUsage/updated') {
         const total = (params.tokenUsage as { total?: Record<string, unknown> } | undefined)?.total;
         if (total) {
-          this.latestUsage = {
-            input_tokens: typeof total.inputTokens === 'number' ? total.inputTokens : undefined,
+          const previous = this.sessions.get(this.activeThread)?.lastUsage;
+          const delta = (value: unknown, base?: number) => typeof value === 'number' && value >= (base ?? 0)
+            ? value - (base ?? 0) : undefined;
+          // Multiple notifications within one turn all use the preceding turn as baseline.
+          this.threadTotal = {
+            billing_mode: 'subscription', input_tokens: typeof total.inputTokens === 'number' ? total.inputTokens : undefined,
             output_tokens: typeof total.outputTokens === 'number' ? total.outputTokens : undefined,
             total_tokens: typeof total.totalTokens === 'number' ? total.totalTokens : undefined,
+          };
+          this.latestUsage = {
+            input_tokens: delta(total.inputTokens, previous?.input_tokens),
+            output_tokens: delta(total.outputTokens, previous?.output_tokens),
+            total_tokens: delta(total.totalTokens, previous?.total_tokens),
             cost_usd: null,
             billing_mode: 'subscription',
           };
           this.activeHandlers?.onEvent?.({
             timestamp: new Date().toISOString(),
             type: 'usage',
+            usage: this.latestUsage,
             summary: `tokens=${this.latestUsage.total_tokens ?? 'unknown'}`,
           });
         }
@@ -290,6 +301,7 @@ export class CodexAppServerAdapter implements AgentAdapter {
     this.activeThread = session.session_id;
     this.finalMessage = '';
     this.latestUsage = null;
+    this.threadTotal = null;
     state.eventsCount = 0;
     const started = Date.now();
 
@@ -346,6 +358,7 @@ export class CodexAppServerAdapter implements AgentAdapter {
     } catch (err) {
       throw classifyAdapterError(err);
     } finally {
+      if (this.threadTotal) state.lastUsage = this.threadTotal;
       state.activeTurnId = undefined;
       this.activeHandlers = undefined;
       this.activeThread = this.activeTurn = undefined;
@@ -405,7 +418,7 @@ export class CodexAppServerAdapter implements AgentAdapter {
         reasoning_effort: options.reasoning_effort,
         instructions: options.instructions,
       },
-      lastUsage: null,
+      lastUsage: this.sessions.get(session.session_id)?.lastUsage ?? null,
       eventsCount: 0,
     });
     return handle;

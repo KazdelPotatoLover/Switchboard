@@ -249,7 +249,10 @@ createInterface({ input: process.stdin }).on('line', (line) => {
         send({ method: 'turn/completed', params: { turn: { id: turnId, status: 'completed', items: [] } } });
         return;
       }
-      send({ method: 'thread/tokenUsage/updated', params: { tokenUsage: { total: { inputTokens: 210, outputTokens: 80, totalTokens: 290 } } } });
+      const count = thread.turns.length + 1;
+      send({ method: 'thread/tokenUsage/updated', params: { tokenUsage: {
+        total: { inputTokens: count * 210, outputTokens: count * 80, totalTokens: count * 290 },
+      } } });
       const turn = {
         id: turnId,
         status: 'completed',

@@ -39,6 +39,7 @@ const statusLabels = {
   code_review: "代码审计",
   waiting_input: "等待输入",
   recovery_required: "待恢复",
+  reconnecting: "重连中",
   queued: "排队中",
   finalizing: "交付核对",
   cancelling: "取消中",
@@ -381,10 +382,11 @@ function clearSession() {
   $("login-screen").hidden = false;
 }
 
-async function api(path, body, methodOverride) {
+async function api(path, body, methodOverride, cache) {
   const generation = sessionGeneration;
   const method = methodOverride ?? (body !== undefined ? "POST" : "GET");
   const headers = {};
+  if (cache?.etag) headers["If-None-Match"] = cache.etag;
   if (body !== undefined) headers["Content-Type"] = "application/json";
   if (authMode === "accounts" && csrfToken && !["GET", "HEAD", "OPTIONS"].includes(method)) {
     headers["X-CSRF-Token"] = csrfToken;
@@ -399,6 +401,7 @@ async function api(path, body, methodOverride) {
   const text = await response.text();
   const payload = text ? JSON.parse(text) : {};
   if (generation !== sessionGeneration) throw new Error("登录状态已更新");
+  if (cache && response.status === 304) return cache.data;
   if (response.status === 401) clearSession();
   if (!response.ok) {
     const err = new Error(payload.error?.message ?? "暂时无法连接，请稍后重试");
@@ -406,6 +409,7 @@ async function api(path, body, methodOverride) {
     err.code = payload.error?.code;
     throw err;
   }
+  if (cache) cache.etag = response.headers.get("ETag");
   return payload.data;
 }
 
@@ -1610,14 +1614,16 @@ function formatDurationMs(ms) {
 async function loadOrchestrationRunDetail(projectId, runId, quiet = false) {
   const reqId = ++orchRequest;
   const gen = sessionGeneration;
+  const cached = orchestrationDetailData?.projectId === projectId && orchestrationDetailData.runId === runId
+    ? { etag: orchestrationDetailData.etag, data: orchestrationDetailData.data } : {};
   if (!quiet) {
     orchestrationDetailData = { loading: true, runId };
     if (drawerState?.mode === "orchestration") renderDrawer();
   }
   try {
-    const res = await api(`/api/v1/projects/${encodeURIComponent(projectId)}/runs/${encodeURIComponent(runId)}`);
+    const res = await api(`/api/v1/projects/${encodeURIComponent(projectId)}/runs/${encodeURIComponent(runId)}`, undefined, 'GET', cached);
     if (reqId !== orchRequest || gen !== sessionGeneration) return;
-    orchestrationDetailData = { loading: false, runId, data: res };
+    orchestrationDetailData = { loading: false, projectId, runId, data: res, etag: cached.etag };
   } catch (error) {
     if (reqId !== orchRequest || gen !== sessionGeneration) return;
     orchestrationDetailData = {
@@ -1634,9 +1640,26 @@ let refreshingOrchestration = false;
 setInterval(async () => {
   if (document.hidden || drawerState?.mode !== "orchestration" || orchSubtab !== "runs" || refreshingOrchestration ||
     orchestrationRunsData?.loading || orchestrationDetailData?.loading) return;
+  if (orchestrationRunsData?.runs.every(r => ['completed', 'cancelled', 'failed'].includes(r.state)) &&
+    Date.now() - orchestrationRunsData.loadedAt < 30000) return;
   refreshingOrchestration = true;
   try { await loadOrchestrationData(true); } finally { refreshingOrchestration = false; }
 }, 5000);
+
+async function loadOrchestrationStats(projectId) {
+  const pending = { loading: true };
+  orchestrationStatsData = pending;
+  if (drawerState?.mode === 'orchestration') renderDrawer();
+  try {
+    const stats = await api(`/api/v1/projects/${encodeURIComponent(projectId)}/orchestration/stats`);
+    if (orchestrationStatsData !== pending || activeOrchestrationProjectId() !== projectId) return;
+    orchestrationStatsData = { loading: false, stats };
+  } catch (error) {
+    if (orchestrationStatsData !== pending || activeOrchestrationProjectId() !== projectId) return;
+    orchestrationStatsData = { loading: false, error: error.message };
+  }
+  if (drawerState?.mode === 'orchestration' && orchSubtab === 'stats') renderDrawer();
+}
 
 async function loadOrchestrationData(quiet = false) {
   const projectId = activeOrchestrationProjectId();
@@ -1646,22 +1669,18 @@ async function loadOrchestrationData(quiet = false) {
     if (drawerState?.mode === "orchestration") renderDrawer();
     return;
   }
+  if (orchSubtab === 'stats') return loadOrchestrationStats(projectId);
   const reqId = ++orchRequest;
   const gen = sessionGeneration;
   if (!quiet) {
     orchestrationRunsData = { loading: true, runs: orchestrationRunsData?.runs ?? [] };
-    orchestrationStatsData = { loading: true, stats: orchestrationStatsData?.stats ?? null };
     if (drawerState?.mode === "orchestration") renderDrawer();
   }
   try {
-    const [runsRes, statsRes] = await Promise.all([
-      api(`/api/v1/projects/${encodeURIComponent(projectId)}/runs`),
-      api(`/api/v1/projects/${encodeURIComponent(projectId)}/orchestration/stats`),
-    ]);
+    const runsRes = await api(`/api/v1/projects/${encodeURIComponent(projectId)}/runs`);
     if (reqId !== orchRequest || gen !== sessionGeneration) return;
     const runs = runsRes.runs ?? [];
-    orchestrationRunsData = { loading: false, runs };
-    orchestrationStatsData = { loading: false, stats: statsRes };
+    orchestrationRunsData = { loading: false, runs, loadedAt: Date.now() };
     if ($("orch-badge")) $("orch-badge").textContent = String(runs.length);
     if (runs.length > 0 && (!selectedOrchRunId || !runs.some((r) => r.id === selectedOrchRunId))) {
       selectedOrchRunId = runs[0].id;
@@ -1674,9 +1693,15 @@ async function loadOrchestrationData(quiet = false) {
   } catch (error) {
     if (reqId !== orchRequest || gen !== sessionGeneration) return;
     orchestrationRunsData = { loading: false, runs: [], error: error.message };
-    orchestrationStatsData = { loading: false, stats: null, error: error.message };
     if (drawerState?.mode === "orchestration") renderDrawer();
   }
+}
+
+function stepModelLabel(step, reconnecting) {
+  if (step.phase === 'testing') return '本地测试（不调用模型）';
+  if (!step.model_verified || !step.actual_model) return '模型未确认（请求：' + step.requested_model + '）';
+  if (reconnecting && step.status === 'running') return '重连中 · 最近确认 ' + step.actual_model;
+  return step.actual_model;
 }
 
 function renderOrchestrationDrawer(body) {
@@ -1698,6 +1723,10 @@ function renderOrchestrationDrawer(body) {
     btn.dataset.orchTab = id;
     btn.addEventListener("click", () => {
       orchSubtab = id;
+      if (id === 'stats' || !orchestrationRunsData) {
+        void loadOrchestrationData();
+        return;
+      }
       renderDrawer();
       if (id === "runs" && selectedOrchRunId && orchestrationDetailData?.runId !== selectedOrchRunId) {
         void loadOrchestrationRunDetail(projectId, selectedOrchRunId);
@@ -1743,7 +1772,7 @@ function renderOrchestrationDrawer(body) {
       card.append(head);
 
       const cur = run.current_step;
-      const curModel = cur ? (cur.model_verified && cur.actual_model ? cur.actual_model : '模型未确认（请求：' + cur.requested_model + '）') : '等待步骤';
+      const curModel = cur ? stepModelLabel(cur, cur.reconnecting) : '等待步骤';
       card.append(el("p", "small muted", `当前阶段：${cur ? (orchStateLabels[cur.phase] ?? cur.phase) : "-"} · 模型：${curModel} · 返修：${run.repair_count} 次`));
       if (run.latest_audit_verdict) {
         card.append(el("p", "small", `最近审计：${run.latest_audit_verdict === "pass" ? "通过" : run.latest_audit_verdict === "changes_requested" ? "退回修复" : "待用户决策"}`));
@@ -1798,7 +1827,7 @@ function renderOrchestrationDrawer(body) {
     for (const s of detail.steps ?? []) {
       const sc = el("div", `orch-step-card ${s.status}`);
       const sh = el("div", "list-card-head");
-      const actualLabel = s.model_verified && s.actual_model ? s.actual_model : `模型未确认（请求：${s.requested_model}）`;
+      const actualLabel = stepModelLabel(s, s.artifact_summary?.reconnecting);
       sh.append(
         el("strong", "", `${orchStateLabels[s.phase] ?? s.phase} #${s.attempt}${s.subtask_id ? ` [${s.subtask_id}]` : ""}`),
         el("span", "badge", s.status),
@@ -1821,7 +1850,8 @@ function renderOrchestrationDrawer(body) {
       if (s.usage) {
         const tok = typeof s.usage.total_tokens === "number" ? `${s.usage.total_tokens} tokens` : "tokens 未知";
         const cost = typeof s.usage.cost_usd === "number" ? `$${s.usage.cost_usd.toFixed(4)}` : "费用未知";
-        sc.append(el("p", "small muted", `用量：${tok} · API 费用：${cost}（${s.usage.billing_mode ?? "unknown"}）`));
+        const missing = s.usage.unknown_usage_requests ? `（${s.usage.unknown_usage_requests} 次用量未知）` : '';
+        sc.append(el("p", "small muted", `用量：${tok}${missing} · API 费用：${cost}（${s.usage.billing_mode ?? "unknown"}）`));
       }
       if (s.phase === "testing" && Array.isArray(s.artifact_summary?.commands)) {
         for (const cmd of s.artifact_summary.commands) {
@@ -1947,7 +1977,8 @@ function renderOrchestrationDrawer(body) {
   for (const m of st.models ?? []) {
     const card = el("div", "list-card");
     card.append(el("strong", "", `${m.model_label} (${m.provider_id})`));
-    card.append(el("p", "small muted", `调用 ${m.invocations} 次（成功 ${m.completed} / 失败 ${m.failed}） · 平均耗时 ${formatDurationMs(m.avg_duration_ms)}`));
+    const missing = m.unknown_usage_requests ? `（${m.unknown_usage_requests} 次用量未知）` : '';
+    card.append(el("p", "small muted", `请求 ${m.invocations} 次${missing} · 步骤 ${m.steps} 个（成功 ${m.completed} / 失败 ${m.failed}） · 每步平均耗时 ${formatDurationMs(m.avg_duration_ms)}`));
     card.append(el("p", "small muted", `审计发现 ${m.audit_findings_reported} 项 · 返修 ${m.repair_steps} 次 · Token：${m.total_tokens === null ? "未知" : m.total_tokens} · API 费用：${m.api_cost_usd === null ? "未知" : `$${m.api_cost_usd.toFixed(4)}`}`));
     statSec.append(card);
   }
@@ -2240,7 +2271,7 @@ function renderDrawer() {
 
   const headSec = el("section", "drawer-section");
   const badges = el("div", "badge-row");
-  const statusKey = c.orchestration?.state ?? ((c.waiting_for_coordination ?? c.waiting_for_decision) ? "waiting" : c.status);
+  const statusKey = c.orchestration?.reconnecting ? 'reconnecting' : c.orchestration?.state ?? ((c.waiting_for_coordination ?? c.waiting_for_decision) ? "waiting" : c.status);
   badges.append(el("span", `badge ${statusKey}`, statusLabels[statusKey] ?? statusKey));
   const source = c.orchestration?.model_source;
   badges.append(el("span", "badge", (source === 'last_verified' ? '最近确认 · ' : source === 'current_verified' ? '当前 · ' : '') + modelLabel(c)));

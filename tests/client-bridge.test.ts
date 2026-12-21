@@ -10,6 +10,7 @@ import {
   journalPath,
   loadOrCreateJournal,
   markOutbox,
+  matchesRegistration,
   pendingOutbox,
   removeLease,
   upsertLease,
@@ -17,6 +18,28 @@ import {
 import { BRIDGE_CAPABILITIES, BridgeLifecycle } from '../src/client/lifecycle.js';
 
 describe('A2 bridge journal and lifecycle boundaries', () => {
+  it('匿名会话已确认的登记在历史投递清理后仍可精确找回', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'switchboard-registration-'));
+    try {
+      const ctx = { projectId: randomUUID(), repo: 'org/demo', member: 'alice', anonymous: true };
+      const j = loadOrCreateJournal(dir, ctx);
+      j.session_id = randomUUID();
+      const keys = { conversation_key: randomUUID(), intent_key: randomUUID() };
+      const entry = enqueueOutbox(dir, j, 'switchboard_begin_work', randomUUID(), keys, 'in_flight');
+      entry.registered_change_id = randomUUID();
+      markOutbox(dir, j, entry.id, 'acked');
+      for (let i = 0; i < 52; i++) {
+        const feedback = enqueueOutbox(dir, j, 'switchboard_record_feedback', randomUUID(), {}, 'in_flight');
+        markOutbox(dir, j, feedback.id, 'acked');
+      }
+      const restored = loadOrCreateJournal(dir, { ...ctx, clientId: j.client_id });
+      expect(restored.outbox.some(e => e.id === entry.id)).toBe(false);
+      expect(matchesRegistration(restored, 'switchboard_begin_work', keys)).toBe(true);
+      const match = (change_id: string) => matchesRegistration(restored, 'switchboard_record_feedback', { session_id: j.session_id, change_id });
+      expect(match(entry.registered_change_id)).toBe(true);
+      expect(match(randomUUID())).toBe(false);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
   it('classifies safe summary outbox tools separately from stateful tools and writes 0600 redacted journals', () => {
     expect(SAFE_OUTBOX_TOOLS.has('switchboard_begin_work')).toBe(true);
     expect(SAFE_OUTBOX_TOOLS.has('switchboard_record_feedback')).toBe(true);

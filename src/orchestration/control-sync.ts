@@ -2,6 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { readConnection } from '../client/connection.js';
 import {
   appendRunEvent,
+  assertRunIdentity,
+  hasUnconfirmedStop,
   isRunServerRegistered,
   listLocalRunJournals,
   loadRunJournal,
@@ -40,6 +42,7 @@ export async function syncOfflineRunCancellation(params: {
     if (!journal) {
       return { run_id: params.runId, state: 'not_found', synced: true };
     }
+    if (!params.reporter) assertRunIdentity(params.cwd, journal, true);
     if (journal.state === 'completed') {
       const pendingCancels = readPendingControlCommands(params.cwd, journal.run_id).filter(c => c.action === 'cancel');
       for (const pc of pendingCancels) {
@@ -55,7 +58,8 @@ export async function syncOfflineRunCancellation(params: {
 
     // R22: If the executor crashed during active cancellation BEFORE confirming local writer stop,
     // NEVER blindly release server leases or mark cancelled; escalate to recovery_required!
-    if (journal.pending_server_cancel?.writer_stop_confirmed === false) {
+    if (hasUnconfirmedStop(journal)) {
+      journal.stop_unconfirmed = true;
       const msg = 'Previous executor exited during cancellation before confirming local writer stop; inspect worktree and processes before reconciling.';
       journal.state = 'recovery_required';
       journal.waiting_reason = msg;
@@ -251,6 +255,7 @@ export async function syncCompletedRunMemoryWrites(params: {
     if (!journal) {
       return { run_id: params.runId, state: 'not_found', synced: false, flushed: 0, remaining: 0, error: `Run ${params.runId} not found` };
     }
+    if (!params.reporter) assertRunIdentity(params.cwd, journal);
     const unsynced = journal.pending_memory_writes.filter(m => !m.synced);
     if (journal.state !== 'completed') {
       return {

@@ -104,7 +104,7 @@ try {
 
   const cfg = createDefaultOrchestrationConfig();
   cfg.enabled = true;
-  cfg.resilience.backoff_ms = 80;
+  cfg.resilience.backoff_ms = 400;
   cfg.test_commands = [{
     id: 'unit', label: 'Unit', command: process.execPath,
     args: ['-e', 'const fs=require("fs"); if(!fs.readFileSync("src/app.ts","utf8").includes("fixed = true")) process.exit(1);'],
@@ -125,6 +125,17 @@ try {
     version: 1, server_url: `${baseUrl}/mcp`, project_id: project.id, repo: 'org/orch-demo', member: 'alice', token_env_var: 'SWITCHBOARD_AGENT_TOKEN',
   }, cred.token);
   const engine = new OrchestrationEngine(cfg, { antigravity: acp, codex }, reporter);
+  const sync = reporter.syncRunUpdate.bind(reporter);
+  let retrySource: string | undefined;
+  reporter.syncRunUpdate = async (j, step, lease) => {
+    await sync(j, step, lease);
+    if (step?.artifact_summary.activity !== 'retry') return;
+    const actor = await projectAccess.resolveWebActorForProject(alice.user.id, project.id);
+    const atlas = await service.execute(actor, 'switchboard_get_project', { project_id: project.id }) as {
+      changes: { id: string; orchestration?: { model_source: string } }[];
+    };
+    retrySource = atlas.changes.find(c => c.id === work.change.id)?.orchestration?.model_source;
+  };
   await engine.run({
     repoRoot: repo,
     requirement: {
@@ -140,6 +151,12 @@ try {
   browser = await chromium.launch({ executablePath: process.env.SWITCHBOARD_CHROMIUM_PATH || undefined });
   const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
   const page = await context.newPage();
+  let statsRequests = 0;
+  let conditionalDetails = 0;
+  page.on('request', req => {
+    if (req.url().endsWith('/orchestration/stats')) statsRequests++;
+    if (req.url().includes('/runs/') && req.headers()['if-none-match']) conditionalDetails++;
+  });
 
   // 1. Alice signs in and inspects Orchestration drawer (Runs, Config, Stats)
   await page.goto(baseUrl);
@@ -153,6 +170,11 @@ try {
   await page.waitForSelector('.orch-step-card');
 
   const runsText = await page.locator('#drawer-body').innerText();
+  assert.equal(statsRequests, 0, '运行页不应读取全项目统计');
+  assert.equal(retrySource, 'last_verified', '同代重连期间旧会话不是当前模型');
+  await page.locator('.orch-subtabs button', { hasText: '刷新' }).click();
+  await page.waitForSelector('.orch-step-card');
+  assert.ok(conditionalDetails > 0, '刷新同一运行时应复用 ETag');
   assert.ok(runsText.includes('Gemini Neon'), 'Expected Neon step in orchestration timeline');
   assert.ok(runsText.includes('Gemini Hydrogen'), 'Expected Hydrogen step in orchestration timeline');
   assert.ok(runsText.includes('gpt-5'), 'Expected GPT audit step in orchestration timeline');
@@ -168,7 +190,10 @@ try {
 
   // Switch to Stats subtab
   await page.click('[data-orch-tab="stats"]');
+  await page.getByText('各模型表现（真实观测）').waitFor();
+  assert.equal(statsRequests, 1);
   const statsText = await page.locator('#drawer-body').innerText();
+  assert.ok(statsText.includes('请求 2 次') && statsText.includes('1 次用量未知'));
   assert.ok(statsText.includes('100%'), 'Expected 100% first-pass rate');
   assert.ok(statsText.includes('API 费用：未知'), 'Unavailable API cost must render as 未知, never $0');
 

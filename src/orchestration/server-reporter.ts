@@ -1120,7 +1120,8 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
     }
 
     const totalIterations = Math.max(1, currentBatches.length, priorBatches.length);
-    const confirmedModel = step?.model_verified && step.phase !== 'testing' && step.runtime_kind !== 'deterministic_process'
+    const confirmedModel = step?.model_verified && !step.subtask_id && !step.artifact_summary.reconnecting &&
+      step.phase !== 'testing' && step.runtime_kind !== 'deterministic_process'
       ? modelNameSchema.safeParse(step.actual_model).data : undefined;
 
     for (let b = 0; b < totalIterations; b++) {
@@ -1142,6 +1143,7 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
         state: journal.state,
         waiting_reason: journal.waiting_reason,
         failure_reason: journal.failure_reason,
+        budget: journal.budget,
         budget_usage: journal.budget_usage,
         delivery_summary: journal.delivery_report,
         // Section 6.4: Preserve the step's TRUE original run_epoch (NEVER strip it and overwrite into current epoch!)

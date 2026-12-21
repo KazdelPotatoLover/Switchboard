@@ -332,7 +332,7 @@ export function buildCollaborationGraph(atlas, findings = [], options = {}) {
       hasOverlap: hasUncoordOverlap,
       hasCoordinatedOverlap: hasAnyOverlap && !hasUncoordOverlap,
       headerLeft: claimHint,
-      headerRight: c.orchestration?.state ?? (waiting ? 'waiting' : blocked ? 'blocked' : c.status),
+      headerRight: c.orchestration?.reconnecting ? 'reconnecting' : c.orchestration?.state ?? (waiting ? 'waiting' : blocked ? 'blocked' : c.status),
       label: c.title,
       footer: shortScope(c.likely_scope, uncoordOverlapFiles, coordOverlapFiles),
       lines: wrapLines(c.title),

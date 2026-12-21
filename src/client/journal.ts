@@ -50,6 +50,9 @@ export const bridgeJournalSchema = z.object({
   version: z.literal(1),
   client_id: z.uuid(),
   anonymous: z.boolean().optional(),
+  registrations: z.array(z.object({
+    session_id: z.uuid(), change_id: z.uuid(), conversation_key: z.string().optional(), intent_key: z.string().optional(),
+  }).strict()).optional(),
   server_url: z.string().min(1).optional(),
   instance_id: z.uuid().optional(),
   user_id: z.uuid().optional(),
@@ -233,6 +236,9 @@ export function loadOrCreateJournal(
 export function matchesRegistration(journal: BridgeJournal, tool: string, args: Record<string, unknown>): boolean {
   if (!journal.anonymous || !journal.session_id || (args.session_id && args.session_id !== journal.session_id)) return false;
   if (args.project_id && args.project_id !== journal.project_id) return false;
+  if (journal.registrations?.some(r => r.session_id === journal.session_id && (tool === 'switchboard_begin_work'
+    ? !!args.intent_key && !!args.conversation_key && r.intent_key === args.intent_key && r.conversation_key === args.conversation_key
+    : !!args.session_id && r.change_id === args.change_id))) return true;
   return journal.outbox.some(entry => {
     if (entry.tool !== 'switchboard_begin_work' || entry.state !== 'acked') return false;
     if (tool === 'switchboard_begin_work') {
@@ -290,11 +296,25 @@ export function enqueueOutbox(
   journal.outbox.push(entry);
   const acked = journal.outbox.filter((e) => e.state === 'acked');
   if (acked.length > 50) {
-    const dropIds = new Set(acked.slice(0, acked.length - 50).map((e) => e.id));
+    const expired = acked.slice(0, acked.length - 50);
+    for (const entry of expired) rememberAcknowledgedWork(journal, entry);
+    const dropIds = new Set(expired.map(e => e.id));
     journal.outbox = journal.outbox.filter((e) => !dropIds.has(e.id));
   }
   saveJournal(cwd, journal);
   return entry;
+}
+
+function rememberAcknowledgedWork(journal: BridgeJournal, entry: OutboxEntry) {
+  if (!journal.anonymous || !journal.session_id || entry.tool !== 'switchboard_begin_work' ||
+    entry.state !== 'acked' || !entry.registered_change_id) return;
+  const registrations = journal.registrations ??= [];
+  const { conversation_key, intent_key } = entry.args;
+  if (registrations.some(r => r.session_id === journal.session_id && r.change_id === entry.registered_change_id &&
+    r.conversation_key === conversation_key && r.intent_key === intent_key)) return;
+  registrations.push({ session_id: journal.session_id, change_id: entry.registered_change_id,
+    conversation_key: typeof conversation_key === 'string' ? conversation_key : undefined,
+    intent_key: typeof intent_key === 'string' ? intent_key : undefined });
 }
 
 export function markOutbox(
@@ -307,6 +327,7 @@ export function markOutbox(
   const entry = journal.outbox.find((e) => e.id === entryId);
   if (!entry) return;
   entry.state = state;
+  rememberAcknowledgedWork(journal, entry);
   entry.last_error = lastError;
   entry.updated_at = new Date().toISOString();
   saveJournal(cwd, journal);

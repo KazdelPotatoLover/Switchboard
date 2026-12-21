@@ -6,7 +6,7 @@ import { classifyAdapterError, isPathWithinAllowedScopes, normalizeRepoRelativeP
 import { resilienceSchema, type OrchestrationConfig } from './config.js';
 import { computeWorktreeFingerprint } from './workspace.js';
 import { AdapterError, extractAndParseStructuredJson, type AdapterErrorCode, type AdapterEvent,
-  type AgentAdapter, type AdapterSessionHandle, type CreateSessionOptions } from './types.js';
+  type AgentAdapter, type AdapterSessionHandle, type AdapterUsage, type CreateSessionOptions } from './types.js';
 
 const exec = promisify(execFile);
 const recoverable = new Set<AdapterErrorCode>([
@@ -27,7 +27,7 @@ export function recoveryAdvice(code: string): string {
   }
 }
 
-type Update = { activity: string; effective?: boolean; reason?: string; retry?: number; delay_ms?: number };
+type Update = { activity: string; effective?: boolean; reason?: string; retry?: number; delay_ms?: number; reconnecting?: boolean };
 type Step<T> = {
   adapter: AgentAdapter;
   options: CreateSessionOptions;
@@ -39,6 +39,8 @@ type Step<T> = {
   check: (mode: 'running' | 'retry' | 'dispatch') => void;
   verifyRetry: () => Promise<void>;
   onSession: (handle: AdapterSessionHandle) => void;
+  onReadOnlyStart: (fingerprint: string) => void;
+  onUsage: (usage: AdapterUsage) => void;
   onUpdate: (event: Update) => void;
   onStopUnconfirmed: () => void;
 };
@@ -120,11 +122,13 @@ export async function executeModelStep<T>(step: Step<T>) {
   const files = adapter.kind === 'antigravity_acp' ? await fileIndex(options.cwd, options.deny_write_paths ?? []) : [];
   const prompt = [instructions, files.length ? '已跟踪文件示例：' + JSON.stringify(files) : '', step.prompt].filter(Boolean).join('\n');
   const before = await computeWorktreeFingerprint(options.cwd);
+  if (!writer) step.onReadOnlyStart(before.fingerprint);
   for (;;) {
     let dispatched = false;
     let finished = false;
     let denied = false;
     let failedTool = false;
+    let observedUsage: AdapterUsage | undefined;
     const seen = new Set<string>();
     try {
       checkClock();
@@ -148,6 +152,7 @@ export async function executeModelStep<T>(step: Step<T>) {
       const result = await guard(() => adapter.runTask(active, {
         prompt: prompt + hint, timeout_ms: Math.max(1, hardLimit - Date.now()), output_schema_hint: instructions,
       }, { onEvent(event) {
+        if (!finished && event.type === 'usage' && event.usage) observedUsage = event.usage;
         const update = observe(event, seen);
         if (finished || !update || Date.now() >= Math.min(hardLimit, phaseDeadline)) return;
         if (update.activity === 'permission_denied') denied = true;
@@ -160,6 +165,9 @@ export async function executeModelStep<T>(step: Step<T>) {
       } }));
       finished = true;
       phaseDeadline = Infinity;
+      const usage = result.usage ?? observedUsage;
+      observedUsage = undefined;
+      if (usage) step.onUsage(usage);
       if (!writer && (await computeWorktreeFingerprint(options.cwd)).fingerprint !== before.fingerprint) {
         throw new AdapterError('policy_blocked', '只读步骤执行期间出现工作树变化');
       }
@@ -173,6 +181,7 @@ export async function executeModelStep<T>(step: Step<T>) {
       throw new AdapterError('invalid_output', parsed.ok ? '格式错误' : parsed.error, true);
     } catch (error) {
       finished = true;
+      if (observedUsage) step.onUsage(observedUsage);
       phaseDeadline = Infinity;
       const classified = classifyAdapterError(error);
       const err = ['empty_response', 'invalid_output', 'interrupted'].includes(classified.code) && (denied || failedTool)
@@ -207,7 +216,7 @@ export async function executeModelStep<T>(step: Step<T>) {
       if (format) repairs++; else providerRetries++;
       hint = '\n' + (format ? '上次输出不符合契约，请保留原始任务和验收条件，仅修正 JSON：' + err.message.slice(0, 300)
         : '上一轮未完成（' + code + '）。不要重复被拒绝的操作，使用许可工具和已有证据继续。');
-      step.onUpdate({ activity: 'retry', retry: ++retried, reason: code, delay_ms: delay });
+      step.onUpdate({ activity: 'retry', retry: ++retried, reason: code, delay_ms: delay, reconnecting: !session });
       const until = Date.now() + delay;
       while (Date.now() < until) {
         checkClock();

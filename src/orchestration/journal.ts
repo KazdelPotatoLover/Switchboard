@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { z } from 'zod';
-import { atomicWritePrivateFile, type ConnectionConfig } from '../client/connection.js';
+import { atomicWritePrivateFile, readConnection, type ConnectionConfig } from '../client/connection.js';
 import { redact } from '../domain/contracts.js';
 import { WORKFLOW_RUN_STATES, WORKFLOW_TEMPLATES, type WorkflowRunState } from './types.js';
 
@@ -255,6 +255,8 @@ export const orchestrationRunJournalSchema = z.object({
   parallel_subtasks: z.array(parallelSubtaskStateSchema).default([]),
   pending_resume: pendingResumeRequestSchema.nullable().default(null),
   pending_server_cancel: pendingServerCancelSchema.nullable().default(null),
+  stop_unconfirmed: z.boolean().optional(),
+  read_only_fingerprint: z.string().min(1).optional(),
   pending_completion: pendingCompletionPayloadSchema.nullable().default(null),
   delivery_report: z.record(z.string(), z.unknown()).nullable().default(null),
   finalize_request_id: z.uuid().optional(),
@@ -361,6 +363,24 @@ export function matchesRunConnection(journal: OrchestrationRunJournal, connectio
   return keys.every(key => journal[key] === connection[key]);
 }
 
+export function hasUnconfirmedStop(j: OrchestrationRunJournal): boolean {
+  if (j.pending_server_cancel?.writer_stop_confirmed === false) return true;
+  // Older journals only recorded the reason for an interrupted pause/correction.
+  return j.stop_unconfirmed ?? (j.state === 'recovery_required' &&
+    /无法确认进程树已停止|process stop could not be confirmed|STOP_UNCONFIRMED/i.test(j.waiting_reason ?? ''));
+}
+
+export function assertRunIdentity(cwd: string, j: OrchestrationRunJournal, allowOfflineCancel = false) {
+  if (!j.server_url && !existsSync(resolve(cwd, '.switchboard/connection.json'))) return;
+  let conn: ConnectionConfig;
+  try { conn = readConnection(cwd); } catch {
+    // A broken connection must not prevent persisting a local stop intent (R18).
+    if (allowOfflineCancel) return;
+    throw new Error('IDENTITY_MISMATCH: 无法核对运行身份');
+  }
+  if (!matchesRunConnection(j, conn)) throw new Error('IDENTITY_MISMATCH');
+}
+
 export function findActiveLocalRunForChange(repoRoot: string, changeId: string): OrchestrationRunJournal | null {
   const terminal = new Set<WorkflowRunState>(['completed', 'cancelled', 'failed']);
   return listLocalRunJournals(repoRoot).find(j => j.change_id === changeId && !terminal.has(j.state)) ?? null;
@@ -384,6 +404,8 @@ export function enqueueRunControlCommand(
   try {
     const journal = loadRunJournal(repoRoot, runId);
     if (!journal) throw new Error(`RUN_NOT_FOUND: Run ${runId} not found in local journals`);
+    assertRunIdentity(repoRoot, journal, cmd.action === 'cancel');
+    if (cmd.action !== 'cancel' && hasUnconfirmedStop(journal)) throw new Error('STOP_UNCONFIRMED: 请先核实原执行进程已停止');
     const commands = loadControlQueue(repoRoot, runId);
     const existing = commands.find(c => c.id === cmd.id);
     if (existing) {

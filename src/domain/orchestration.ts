@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { and, asc, desc, eq, gt, isNull, notInArray } from 'drizzle-orm';
+import { and, asc, desc, eq, getTableColumns, gt, inArray, isNull, notInArray, sql } from 'drizzle-orm';
+import { workflowBudgetSchema } from '../orchestration/config.js';
 import type { Database, QueryDatabase } from '../db/client.js';
 import * as t from '../db/schema.js';
 import { recordCompletionIsolationAndReleaseLease, validateChangeCompletion } from './completion.js';
@@ -905,6 +906,10 @@ export class OrchestrationDomain {
     // initial first-time bind from null is permitted ONLY while transitioning from `queued`).
     const nextExecutorSessionId = existing.executor_session_id
       ?? (existing.state === 'queued' ? (rawInput.session_id ?? null) : null);
+    const budget = rawInput.operation === 'update' && rawInput.budget
+      ? workflowBudgetSchema.safeParse(rawInput.budget).data : undefined;
+    const snapshot = rawInput.config_snapshot
+      ? stripLocalSensitiveFields(rawInput.config_snapshot) as Record<string, unknown> : existing.config_snapshot;
     const [updatedRun] = await this.db.update(t.workflowRuns).set({
       executor_session_id: nextExecutorSessionId,
       state: nextState,
@@ -918,7 +923,8 @@ export class OrchestrationDomain {
       waiting_reason: rawInput.waiting_reason !== undefined ? rawInput.waiting_reason : (isTerminal ? null : existing.waiting_reason),
       failure_reason: rawInput.failure_reason !== undefined ? (rawInput.failure_reason ? redact(rawInput.failure_reason) : null) : existing.failure_reason,
       budget_usage: rawInput.budget_usage ? (stripLocalSensitiveFields(rawInput.budget_usage) as Record<string, unknown>) : existing.budget_usage,
-      config_snapshot: rawInput.config_snapshot ? (stripLocalSensitiveFields(rawInput.config_snapshot) as Record<string, unknown>) : existing.config_snapshot,
+      budget: budget ?? existing.budget,
+      config_snapshot: budget ? { ...snapshot, budgets: budget } : snapshot,
       delivery_summary: rawInput.delivery_summary !== undefined
         ? (rawInput.delivery_summary ? stripLocalSensitiveFields(rawInput.delivery_summary) as Record<string, unknown> : null)
         : existing.delivery_summary,
@@ -964,13 +970,19 @@ export async function listProjectRuns(db: Database, actor: Actor, projectId: str
     .limit(50);
 
   const runIds = runs.map(r => r.id);
+  const s = t.workflowSteps;
   const steps = runIds.length
-    ? await db.select().from(t.workflowSteps)
-      .where(eq(t.workflowSteps.project_id, projectId))
-      .orderBy(asc(t.workflowSteps.started_at), asc(t.workflowSteps.id))
+    ? await db.select({
+      run_id: s.run_id, phase: s.phase, attempt: s.attempt, role: s.role, provider_id: s.provider_id,
+      requested_model: s.requested_model, actual_model: s.actual_model, model_verified: s.model_verified,
+      status: s.status, duration_ms: s.duration_ms,
+      reconnecting: sql<boolean>`coalesce(${s.artifact_summary}->>'reconnecting' = 'true', false)`,
+      verdict: sql<string | null>`${s.artifact_summary}->>'verdict'`,
+    }).from(s).where(and(eq(s.project_id, projectId), inArray(s.run_id, runIds)))
+      .orderBy(asc(s.run_epoch), asc(s.started_at), asc(s.id))
     : [];
 
-  const stepsByRun = new Map<string, t.WorkflowStepRow[]>();
+  const stepsByRun = new Map<string, typeof steps>();
   for (const s of steps) {
     const arr = stepsByRun.get(s.run_id) ?? [];
     arr.push(s);
@@ -1014,13 +1026,14 @@ export async function listProjectRuns(db: Database, actor: Actor, projectId: str
           requested_model: latestStep.requested_model,
           actual_model: latestStep.actual_model,
           model_verified: latestStep.model_verified,
+          reconnecting: latestStep.status === 'running' && latestStep.reconnecting,
           status: latestStep.status,
           duration_ms: latestStep.duration_ms,
         }
         : null,
       steps_count: runSteps.length,
       repair_count: repairCount,
-      latest_audit_verdict: (latestAudit?.artifact_summary as { verdict?: string } | undefined)?.verdict ?? null,
+      latest_audit_verdict: latestAudit?.verdict ?? null,
       started_at: r.started_at,
       updated_at: r.updated_at,
       completed_at: r.completed_at,
@@ -1028,9 +1041,9 @@ export async function listProjectRuns(db: Database, actor: Actor, projectId: str
   });
 }
 
-export async function getProjectRunDetail(db: Database, actor: Actor, projectId: string, runId: string) {
+export async function getProjectRunDetail(db: Database, actor: Actor, projectId: string, runId: string, ifNoneMatch?: string) {
   await assertProjectScopeForRead(db, actor, projectId);
-  const [run] = await db.select().from(t.workflowRuns).where(and(
+  const [run] = await db.select({ ...getTableColumns(t.workflowRuns), revision: sql<string>`xmin::text` }).from(t.workflowRuns).where(and(
     eq(t.workflowRuns.id, runId),
     eq(t.workflowRuns.project_id, projectId),
   ));
@@ -1040,6 +1053,14 @@ export async function getProjectRunDetail(db: Database, actor: Actor, projectId:
     throw new DomainError('FORBIDDEN', 'Detailed workflow run reports are visible only to the initiating user', 403);
   }
 
+  // A report updates the run row in the same transaction as its steps and events.
+  // Include the row version so two updates in the same millisecond still invalidate the cache.
+  const etag = `"run-${createHash('sha256').update(JSON.stringify({
+    id: run.id, projectId, u: run.updated_at, revision: run.revision, seq: run.last_event_seq,
+    uid: actor.account?.user_id ?? actor.member,
+  })).digest('hex').slice(0, 24)}"`;
+  if (ifNoneMatch === etag) return { etag, data: null };
+
   const [steps, events] = await Promise.all([
     db.select().from(t.workflowSteps)
       .where(and(eq(t.workflowSteps.project_id, projectId), eq(t.workflowSteps.run_id, runId)))
@@ -1048,16 +1069,6 @@ export async function getProjectRunDetail(db: Database, actor: Actor, projectId:
       .where(and(eq(t.workflowEvents.project_id, projectId), eq(t.workflowEvents.run_id, runId)))
       .orderBy(asc(t.workflowEvents.run_epoch), asc(t.workflowEvents.seq)),
   ]);
-
-  const etag = `"run-${createHash('sha256').update(JSON.stringify({
-    u: run.updated_at,
-    s: run.state,
-    e: run.run_epoch,
-    seq: run.last_event_seq,
-    sc: steps.length,
-    su: steps[steps.length - 1]?.completed_at ?? null,
-    uid: actor.account?.user_id ?? actor.member,
-  })).digest('hex').slice(0, 24)}"`;
 
   return {
     etag,
@@ -1097,18 +1108,27 @@ export async function getProjectRunDetail(db: Database, actor: Actor, projectId:
 export async function computeOrchestrationStats(db: Database, actor: Actor, projectId: string) {
   await assertProjectScopeForRead(db, actor, projectId);
   // Scope stats strictly to runs the actor is authorized to inspect in detail (privacy consistent with detail/list!)
-  const runs = await db.select().from(t.workflowRuns).where(and(
+  const r = t.workflowRuns;
+  const s = t.workflowSteps;
+  const runs = await db.select({ id: r.id, template: r.template, state: r.state }).from(r).where(and(
     eq(t.workflowRuns.project_id, projectId),
     actor.account ? eq(t.workflowRuns.initiator_user_id, actor.account.user_id) : undefined,
   ));
-  const steps = await db.select().from(t.workflowSteps).where(eq(t.workflowSteps.project_id, projectId));
-  const allowedRunIds = new Set(runs.map(r => r.id));
-  const visibleSteps = steps.filter(s => allowedRunIds.has(s.run_id));
+  const visibleSteps = await db.select({
+    run_id: s.run_id, phase: s.phase, provider_id: s.provider_id, status: s.status, model_verified: s.model_verified,
+    actual_model: s.actual_model, requested_model: s.requested_model, duration_ms: s.duration_ms, usage: s.usage,
+    issues: sql<number>`case when jsonb_typeof(${s.artifact_summary}->'issues') = 'array'
+      then jsonb_array_length(${s.artifact_summary}->'issues') else 0 end`,
+  }).from(s).innerJoin(r, and(eq(r.id, s.run_id), eq(r.project_id, s.project_id)))
+    .where(and(eq(s.project_id, projectId), actor.account ? eq(r.initiator_user_id, actor.account.user_id) : undefined,
+      sql`${s.phase} <> 'testing' and ${s.runtime_kind} <> 'deterministic_process'`));
 
   const byModel = new Map<string, {
     model_label: string;
     provider_id: string;
     invocations: number;
+    steps: number;
+    unknown_usage_requests: number;
     completed: number;
     failed: number;
     total_duration_ms: number;
@@ -1120,12 +1140,14 @@ export async function computeOrchestrationStats(db: Database, actor: Actor, proj
   }>();
 
   for (const s of visibleSteps) {
-    const label = s.actual_model ?? `模型未确认 (${s.requested_model})`;
+    const label = s.model_verified && s.actual_model ? s.actual_model : `模型未确认 (${s.requested_model})`;
     const key = `${s.provider_id}::${label}`;
     const entry = byModel.get(key) ?? {
       model_label: label,
       provider_id: s.provider_id,
       invocations: 0,
+      steps: 0,
+      unknown_usage_requests: 0,
       completed: 0,
       failed: 0,
       total_duration_ms: 0,
@@ -1135,24 +1157,26 @@ export async function computeOrchestrationStats(db: Database, actor: Actor, proj
       audit_findings_reported: 0,
       repair_steps: 0,
     };
-    entry.invocations++;
+    const usage = s.usage as { requests?: number; unknown_usage_requests?: number; total_tokens?: number; cost_usd?: number | null; billing_mode?: string } | null;
+    // Legacy records have only a per-step usage snapshot.
+    const requests = typeof usage?.requests === 'number' && Number.isSafeInteger(usage.requests) && usage.requests >= 0 ? usage.requests : 1;
+    entry.invocations += requests;
+    entry.steps++;
+    entry.unknown_usage_requests += typeof usage?.unknown_usage_requests === 'number'
+      ? Math.min(requests, Math.max(0, usage.unknown_usage_requests)) : typeof usage?.total_tokens === 'number' ? 0 : requests;
     if (s.status === 'completed') entry.completed++;
     if (s.status === 'failed') entry.failed++;
     if (typeof s.duration_ms === 'number') {
       entry.total_duration_ms += s.duration_ms;
       entry.duration_samples++;
     }
-    const usage = s.usage as { total_tokens?: number; cost_usd?: number | null; billing_mode?: string } | null;
     if (usage && typeof usage.total_tokens === 'number') {
       entry.total_tokens = (entry.total_tokens ?? 0) + usage.total_tokens;
     }
     if (usage && typeof usage.cost_usd === 'number' && usage.billing_mode === 'api') {
       entry.api_cost_usd = (entry.api_cost_usd ?? 0) + usage.cost_usd;
     }
-    if (s.phase === 'code_review') {
-      const issues = (s.artifact_summary as { issues?: unknown[] } | undefined)?.issues;
-      if (Array.isArray(issues)) entry.audit_findings_reported += issues.length;
-    }
+    if (s.phase === 'code_review') entry.audit_findings_reported += s.issues;
     if (s.phase === 'repairing') entry.repair_steps++;
     byModel.set(key, entry);
   }
@@ -1181,6 +1205,8 @@ export async function computeOrchestrationStats(db: Database, actor: Actor, proj
       model_label: m.model_label,
       provider_id: m.provider_id,
       invocations: m.invocations,
+      steps: m.steps,
+      unknown_usage_requests: m.unknown_usage_requests,
       completed: m.completed,
       failed: m.failed,
       avg_duration_ms: m.duration_samples > 0 ? Math.round(m.total_duration_ms / m.duration_samples) : null,

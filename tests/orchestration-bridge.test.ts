@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -39,7 +40,7 @@ describe('Bridge local orchestration tools (D1/D2/T06/T07/T10)', () => {
     }
   });
 
-  it('切换项目后不展示或接管前一身份的运行', async () => {
+  it('切换项目后不展示或接管前一身份的运行', { timeout: 20000 }, async () => {
     const dir = makeBridgeWorkspace(true);
     process.env.SWITCHBOARD_ORCH_NO_SPAWN = '1';
     const first = new SwitchboardStdioBridge({ cwd: dir, token: 'test-tok' });
@@ -52,6 +53,16 @@ describe('Bridge local orchestration tools (D1/D2/T06/T07/T10)', () => {
         expect((await next.handleCallTool('switchboard_run_status', { run_id })).isError).toBe(true);
         expect(JSON.stringify(await next.handleCallTool('switchboard_run_status', {}))).not.toContain(run_id);
         expect((await next.handleCallTool('switchboard_run_control', { run_id, action: 'cancel', expected_control_version: 1 })).isError).toBe(true);
+        const cli = (action: string, ...args: string[]) => spawnSync(process.execPath,
+          ['--import', 'tsx', 'src/cli/orchestrate.ts', action, '--cwd', dir, ...args], { encoding: 'utf8' });
+        const list = cli('list');
+        expect(list.status).toBe(0);
+        expect(list.stdout).not.toContain(run_id);
+        for (const action of ['status', 'export', 'cancel', 'sync-cancel', 'sync-memory']) {
+          const result = cli(action, '--run-id', run_id, '--control-version', '1');
+          expect(result.status, action).not.toBe(0);
+          expect(result.stderr + result.stdout).toMatch(/IDENTITY_MISMATCH/);
+        }
       } finally { await next.shutdown(); }
     } finally {
       delete process.env.SWITCHBOARD_ORCH_NO_SPAWN;

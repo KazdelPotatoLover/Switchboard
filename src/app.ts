@@ -732,7 +732,7 @@ export function createApp(options: AppOptions) {
     const projectId = uuidSchema.parse(c.req.param('id'));
     const runId = uuidSchema.parse(c.req.param('runId'));
     const actor = await resolveProjectActor(c, projectId);
-    const { etag, data } = await getProjectRunDetail(options.service.db, actor, projectId, runId);
+    const { etag, data } = await getProjectRunDetail(options.service.db, actor, projectId, runId, c.req.header('if-none-match'));
     c.header('ETag', etag);
     if (c.req.header('if-none-match') === etag) return c.body(null, 304);
     return c.json({ data, meta: { request_id: c.get('requestId') } });

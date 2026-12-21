@@ -4,11 +4,11 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readConnection } from '../client/connection.js';
 import { createDefaultOrchestrationConfig, loadOrchestrationConfig, ORCHESTRATION_CONFIG_RELATIVE_PATH, sanitizeConfigForWeb } from '../orchestration/config.js';
-import { applyLocalRunControl, getLocalRunStatus } from '../orchestration/controller.js';
+import { applyLocalRunControl, confirmLocalStop, getLocalRunStatus } from '../orchestration/controller.js';
 import { syncCompletedRunMemoryWrites, syncOfflineRunCancellation } from '../orchestration/control-sync.js';
 import { runOfflineDiagnostics } from '../orchestration/diagnostics.js';
 import { createAdaptersFromConfig, OrchestrationEngine } from '../orchestration/engine.js';
-import { loadRunJournal, matchesRunConnection } from '../orchestration/journal.js';
+import { assertRunIdentity, loadRunJournal, matchesRunConnection } from '../orchestration/journal.js';
 import { McpOrchestrationReporter } from '../orchestration/server-reporter.js';
 import type { WorkflowTemplateName } from '../orchestration/types.js';
 
@@ -78,6 +78,7 @@ async function main() {
       '  resume   --run-id <uuid> [--cwd <repo>]                 Resume a paused/waiting/recovery_required/finalizing run',
       '  pause    --run-id <uuid> --control-version <n> [--reason <text>]',
       '  cancel   --run-id <uuid> --control-version <n> [--reason <text>]',
+      '  confirm-stop --run-id <uuid> --control-version <n>      人工核实原进程树已停止后解除保护，不自动恢复',
       '  sync-cancel --run-id <uuid> [--cwd <repo>]              Reconcile pending offline/outage cancellation with server',
       '  sync-memory --run-id <uuid> [--cwd <repo>]              Idempotently flush unsynced findings/feedback for a completed run',
       '  correct  --run-id <uuid> --control-version <n> --objective <text> [--scope <a,b>]',
@@ -127,11 +128,19 @@ async function main() {
     return;
   }
 
+  if (subcommand === 'confirm-stop') {
+    const runId = strFlag(flags, 'run-id');
+    if (!runId) throw new Error('--run-id is required');
+    console.log(JSON.stringify(confirmLocalStop(cwd, runId, Number(strFlag(flags, 'control-version')))));
+    return;
+  }
+
   if (subcommand === 'export') {
     const runId = strFlag(flags, 'run-id');
     if (!runId) throw new Error('--run-id is required');
     const j = loadRunJournal(cwd, runId);
     if (!j) throw new Error(`Run ${runId} not found`);
+    assertRunIdentity(cwd, j);
     console.log(JSON.stringify({
       run_id: j.run_id,
       project_id: j.project_id,
@@ -210,10 +219,10 @@ async function main() {
     const runId = strFlag(flags, 'run-id');
     if (!runId) throw new Error('--run-id is required');
     const persisted = loadRunJournal(cwd, runId);
-    const effectiveConfigPath = configPath ?? persisted?.config_path;
-    const config = loadOrchestrationConfig(cwd, effectiveConfigPath);
     const conn = readConnection(cwd);
     if (persisted && !matchesRunConnection(persisted, conn)) throw new Error('IDENTITY_MISMATCH');
+    const effectiveConfigPath = configPath ?? persisted?.config_path;
+    const config = loadOrchestrationConfig(cwd, effectiveConfigPath);
     const token = process.env[conn.token_env_var]?.trim() ?? process.env.SWITCHBOARD_AGENT_TOKEN?.trim() ?? '';
     if (!token) throw new Error(`Missing token in ${conn.token_env_var} or SWITCHBOARD_AGENT_TOKEN`);
 

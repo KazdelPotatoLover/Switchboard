@@ -183,6 +183,8 @@ describe('CodexAppServerAdapter (B2)', () => {
       expect(res.status).toBe('completed');
       expect(res.usage?.total_tokens).toBe(290);
       expect(res.usage?.cost_usd).toBeNull();
+      const retry = await adapter.runTask(resumed, { prompt: 'CANDIDATE_SHA: abcdef1234567', timeout_ms: 10000 });
+      expect(retry.usage?.total_tokens).toBe(290);
       expect(JSON.parse(res.final_text).verdict).toBe('pass');
     } finally {
       delete process.env.SWITCHBOARD_AGENT_TOKEN;

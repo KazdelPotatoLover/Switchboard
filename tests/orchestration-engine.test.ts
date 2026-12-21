@@ -10,6 +10,7 @@ import { CodexAppServerAdapter } from '../src/adapter/codex-orchestration.js';
 import { CompanyGPTAPIAdapter } from '../src/adapter/company-gpt.js';
 import { createDefaultOrchestrationConfig, intersectWriteScopes } from '../src/orchestration/config.js';
 import { OrchestrationEngine } from '../src/orchestration/engine.js';
+import { applyLocalRunControl, confirmLocalStop, getLocalRunStatus } from '../src/orchestration/controller.js';
 import { enqueueRunControlCommand, loadRunJournal } from '../src/orchestration/journal.js';
 import { detectParallelScopeOverlaps, integrateParallelBranches } from '../src/orchestration/parallel.js';
 import type {
@@ -124,6 +125,59 @@ function makeTestConfig() {
 }
 
 describe('真实协议故障回归（仅模拟子进程）', () => {
+  it.each(['停机未确认', '只读残留'])('%s：换执行器也不能绕过原运行保护', async mode => {
+    const repo = makeTempRepo();
+    const cfg = makeTestConfig();
+    cfg.resilience.max_retries = 0;
+    const requirement = makeRequirement();
+    const mock = new ScriptedAdapter('antigravity', 'antigravity_acp', opts => {
+      if (mode === '只读残留') writeFileSync(join(opts.cwd, 'src/extra.ts'), '// unexpected');
+      throw new Error('unexpected EOF');
+    });
+    if (mode === '停机未确认') mock.dispose = async () => { throw new Error('STOP_UNCONFIRMED'); };
+    const engine = new OrchestrationEngine(cfg, { antigravity: mock });
+    const next = new OrchestrationEngine(cfg, { antigravity: mock });
+    try {
+      const { journal: j } = await engine.run({ repoRoot: repo, requirement });
+      expect(j.steps[0]?.failure_code).toBe('policy_blocked');
+      if (mode === '停机未确认') {
+        expect(j.state).toBe('recovery_required');
+        expect(() => applyLocalRunControl({ cwd: repo, run_id: j.run_id, action: 'resume', spawnWorker: false,
+          request_id: randomUUID(), expected_control_version: j.control_version })).toThrow(/STOP_UNCONFIRMED/);
+      }
+      await expect(next.resume({ repoRoot: repo, runId: j.run_id, requirement })).rejects.toThrow(/STOP_UNCONFIRMED|只读/);
+      expect(mock.calls).toBe(1);
+      expect(loadRunJournal(repo, j.run_id)?.run_epoch).toBe(j.run_epoch);
+      if (mode === '停机未确认') {
+        expect(applyLocalRunControl({ cwd: repo, run_id: j.run_id, action: 'cancel', spawnWorker: false,
+          request_id: randomUUID(), expected_control_version: j.control_version }).control_status).toBe('rejected');
+        expect(() => confirmLocalStop(repo, j.run_id, j.control_version + 1)).toThrow(/STALE_CONTROL_VERSION/);
+        expect(confirmLocalStop(repo, j.run_id, j.control_version).next).toBe('resume');
+        expect(mock.calls).toBe(1);
+      }
+      if (mode === '只读残留') {
+        rmSync(join(j.worktree_path!, 'src/extra.ts'));
+        await next.resume({ repoRoot: repo, runId: j.run_id, requirement });
+        expect(mock.calls).toBe(2);
+      }
+    } finally { await engine.dispose(); await next.dispose(); rmSync(repo, { recursive: true, force: true }); }
+  });
+  it('恢复后展示生效预算并保留变更记录', async () => {
+    const repo = makeTempRepo();
+    const cfg = makeTestConfig();
+    cfg.budgets.max_model_tasks = 1;
+    cfg.resilience.max_retries = 0;
+    const requirement = makeRequirement();
+    const mock = new ScriptedAdapter('antigravity', 'antigravity_acp', () => { throw new Error('unexpected EOF'); });
+    const engine = new OrchestrationEngine(cfg, { antigravity: mock });
+    try {
+      const { journal: j } = await engine.run({ repoRoot: repo, requirement });
+      cfg.budgets.max_model_tasks = 5;
+      const { journal: updated } = await engine.resume({ repoRoot: repo, runId: j.run_id, requirement });
+      expect(getLocalRunStatus(repo, j.run_id)).toMatchObject({ budget: { max_model_tasks: 5 }, budget_usage: { model_tasks: 2 } });
+      expect(updated.events.filter(e => e.event_type === 'run.budget_changed')).toHaveLength(1);
+    } finally { await engine.dispose(); rmSync(repo, { recursive: true, force: true }); }
+  });
   async function pilot(fault: string, opts: { tasks?: number; stepMs?: number; retries?: number; control?: 'pause' | 'cancel'; workflowMs?: number } = {}) {
     const repo = makeTempRepo();
     const cfg = makeTestConfig();
@@ -183,6 +237,8 @@ describe('真实协议故障回归（仅模拟子进程）', () => {
     expect(prompts[1]).toContain('src/app.ts exports fixed = true');
     expect(prompts[1]).toContain('verification_plan');
     expect(j.budget_usage.model_tasks).toBe(5);
+    if (fault === 'malformed') expect(j.steps[0]?.usage).toMatchObject({ total_tokens: 330, requests: 2 });
+    if (fault === 'eof') expect(j.steps[0]?.usage).toMatchObject({ requests: 2, unknown_usage_requests: 1 });
   });
   it('会话超时后成功重建，不重复计入未发出的模型请求', async () => {
     const { j } = await pilot('slow_once');
@@ -201,6 +257,35 @@ describe('真实协议故障回归（仅模拟子进程）', () => {
     expect(source.match(/partial/g)).toHaveLength(1);
     expect(j.waiting_reason).toContain('stream_eof');
     expect(j.budget_usage.model_tasks).toBe(3);
+  });
+  it('写请求已派发且停机异常时，新的执行器不能重新派发写者', async () => {
+    const repo = makeTempRepo();
+    const requirement = makeRequirement();
+    const cfg = makeTestConfig();
+    const acp = new AntigravityACPAdapter({ binary: process.execPath, args: [MOCK_ACP], env: {
+      MOCK_ACP_FAULT: 'writer_eof', MOCK_ACP_ONCE: join(repo, '.switchboard', 'writer-once'),
+      MOCK_ACP_EDIT_FILE: 'src/app.ts', MOCK_ACP_EDIT_CONTENT: 'export const fixed = true;',
+    } });
+    const dispose = acp.dispose.bind(acp);
+    const runTask = acp.runTask.bind(acp);
+    let writes = 0;
+    acp.runTask = async (s, ...args) => {
+      if (s.access_mode === 'workspace_write') writes++;
+      return runTask(s, ...args);
+    };
+    acp.dispose = async () => {
+      await dispose();
+      if (writes) throw new Error('STOP_UNCONFIRMED');
+    };
+    const adapters = { antigravity: acp, codex: new CodexAppServerAdapter({ binary: process.execPath, args: [MOCK_CODEX] }) };
+    const engine = new OrchestrationEngine(cfg, adapters);
+    const next = new OrchestrationEngine(cfg, adapters);
+    try {
+      const { journal: j } = await engine.run({ repoRoot: repo, requirement });
+      expect(j.state).toBe('recovery_required');
+      await expect(next.resume({ repoRoot: repo, runId: j.run_id, requirement })).rejects.toThrow(/STOP_UNCONFIRMED/);
+      expect(writes).toBe(1);
+    } finally { await engine.dispose(); await next.dispose(); rmSync(repo, { recursive: true, force: true }); }
   });
   it('Codex 连接重置后重建只读审查线程，单独的最终消息也能交付', async () => {
     const reset = await pilot('reset_once');

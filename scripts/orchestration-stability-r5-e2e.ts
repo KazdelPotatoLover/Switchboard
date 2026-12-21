@@ -421,10 +421,22 @@ try {
     await waitForFile(ready);
     await waitForCondition(() => Boolean(listLocalRunJournals(repo)[0]?.parallel_subtasks.some(s => s.status === 'verifying')), 'R26 one subtask verifying');
     const jBefore = listLocalRunJournals(repo)[0]!;
+    const actor = await projectAccess.resolveWebActorForProject(alice.user.id, project.id);
+    const snapshot = await service.execute(actor, 'switchboard_get_project', { project_id: project.id }) as {
+      changes: { id: string; model_name?: string; orchestration?: { state: string; model_source: string } }[];
+    };
+    const verified = jBefore.parallel_subtasks.find(s => s.status === 'verifying')!;
+    const worker = jBefore.steps.find(s => s.subtask_id === verified.subtask_id && s.model_verified);
+    const child = snapshot.changes.find(c => c.id === verified.change_id);
     applyLocalRunControl({ cwd: repo, run_id: jBefore.run_id, action: 'pause', expected_control_version: jBefore.control_version, request_id: randomUUID(), spawnWorker: false });
     const r1 = await p1.done;
     assert.equal(r1.code, 0, `R26 pause failed: ${r1.stderr}`);
     assert.equal(loadRunJournal(repo, jBefore.run_id)?.state, 'paused');
+    assert.ok(worker?.actual_model);
+    assert.equal(child?.model_name, worker.actual_model, '子卡应展示实际执行模型');
+    assert.equal(child?.orchestration?.model_source, 'last_verified');
+    assert.equal(child?.orchestration?.state, 'verifying');
+    assert.notEqual(snapshot.changes.find(c => c.id === work.change.id)?.orchestration?.model_source, 'current_verified');
     const callsBeforeResume = readPrompts(promptLog).length;
 
     // Update parent task acceptance via switchboard_manage_work while paused!
