@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { assertGitBoundary, boundaryReady, capsule } from './isolation.js';
-import { observe, policyGap } from './evidence.js';
+import { observe, policyGap, queueAuditObservation } from './evidence.js';
 import { collect, currentRecords } from './collect.js';
 import { previousAudit } from './state-reconstruct.js';
 import { requiresPolicy } from '../domain/acceptance.js';
@@ -2133,6 +2133,9 @@ export class OrchestrationEngine {
       const pauseForUser = async (reason: string, state: 'waiting_input' | 'failed' | 'recovery_required' = 'waiting_input') => {
         journal!.budget_usage.elapsed_ms = baseElapsedMs + (Date.now() - startedMs);
         if (this.stopUnconfirmed) state='recovery_required';
+        const category=reason.startsWith('已确认违反限制')?'violation':reason.startsWith('Code audit needs user decision:')?'business':
+          reason.startsWith('限制违规尚未核实')?'suspected':/^(补证|缺少历史证据|缺少功能验证)/.test(reason)?'evidence':undefined;
+        if (category==='violation' && !this.stopUnconfirmed) state='failed';
         journal!.state = state;
         if (state === 'failed') {
           journal!.failure_reason = reason;
@@ -2140,7 +2143,12 @@ export class OrchestrationEngine {
         } else {
           journal!.waiting_reason = reason;
         }
-        appendRunEvent(journal!, `run.${state}`, 'local_executor', { reason });
+        appendRunEvent(journal!, `run.${state}`, 'local_executor', { reason,category });
+        if (category && journal!.acceptance_contract && !this.stopUnconfirmed && lease?.lease_id) {
+          queueAuditObservation(journal!,category);
+          saveRunJournal(repoRoot,journal!);
+          await this.flushPendingMemoryWrites(repoRoot,journal!,lease);
+        }
         const delivery = this.buildDeliveryReport(journal!, lastChangedFiles, lastTestReport, lastAudit, implArtifacts);
         journal!.delivery_report = delivery;
         // Release lease ONLY when stop is confirmed (never blindly in recovery_required)
@@ -3366,13 +3374,13 @@ export class OrchestrationEngine {
         journal.budget_usage.elapsed_ms = baseElapsedMs + (Date.now() - startedMs);
 
         // Queue durable memory writes once (deduplicated)
-        if (journal.pending_memory_writes.length === 0) {
+        if (!journal.pending_memory_writes.some(w=>w.kind==='finding' && w.payload.kind==='patch_summary')) {
           for (const impl of implArtifacts) {
             for (const used of impl.used_feedback) {
               journal.pending_memory_writes.push({
                 id: randomUUID(),
                 kind: 'feedback_use',
-                payload: { finding_id: used.finding_id, outcome: used.outcome, rationale: used.reason },
+                payload: { finding_id: used.finding_id, outcome: used.outcome, rationale: journal.acceptance_contract?'受限运行反馈采用状态':used.reason },
                 synced: false,
               });
             }
@@ -3383,7 +3391,7 @@ export class OrchestrationEngine {
               kind: 'finding',
               payload: {
                 kind: 'patch_summary',
-                content: implArtifacts[implArtifacts.length - 1]!.summary.slice(0, 500),
+                content: journal.acceptance_contract?'本地候选通过已批准测试与独立审计；以服务端交付状态为准':implArtifacts[implArtifacts.length - 1]!.summary.slice(0, 500),
                 conditions: `candidate_sha=${finalHead.slice(0, 12)}, template=${templateName}`,
               },
               synced: false,
@@ -3391,6 +3399,7 @@ export class OrchestrationEngine {
           }
         }
 
+        if (journal.collections?.some(c=>c.result==='added') && lastAudit?.verdict==='pass') queueAuditObservation(journal,'resolved');
         // R09 + Section 7.3: Build domain-compliant completion payloads for every integrated parallel child subtask!
         // NEVER fall back to criteria_evidence[0] when a subtask's criterion lacks exact verified passing evidence!
         const completedSubtasks: CompletedSubtaskCompletionItem[] = [];

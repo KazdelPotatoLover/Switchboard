@@ -2020,6 +2020,15 @@ function renderOrchestrationDrawer(body) {
     grid.append(box);
   }
   statSec.append(grid);
+  if (st.audit_effects) {
+    const rate=x=>x==null?'未知':Math.round(x*1000)/10+'%';
+    statSec.append(el('h4','','验收效果 · 按运行去重'));
+    const a=st.audit_effects.total;
+    statSec.append(el('p','small','首审通过 '+rate(a.first_audit_pass_rate)+' · 人工介入 '+rate(a.human_intervention_rate)+' · 重复追问 '+a.repeated_questions+' · 额外审计调用 '+a.extra_audit_calls+'（未知 '+a.unknown_audit_usage+' 条）'));
+    statSec.append(el('p','small','补证成功 '+rate(a.collection_success_rate)+' · 已解决 '+a.resolved+' / 等待 '+a.waiting+' / 终止 '+a.terminated+' · 等待 '+formatDurationMs(a.wait_ms)));
+    statSec.append(el('p','small','业务决定 '+a.business_decisions+' · 缺证 '+a.evidence_gaps+' · 确认违规 '+a.confirmed_violations+' · 未核实疑点 '+a.unconfirmed_suspicions));
+    for (const g of st.audit_effects.groups) statSec.append(el('p','small muted',g.template+' · '+g.model+' · '+g.runs+' 次 · 首审通过 '+rate(g.first_audit_pass_rate)+' · 补证成功 '+rate(g.collection_success_rate)));
+  }
 
   statSec.append(el("h4", "", "各模型表现（真实观测）"));
   for (const m of st.models ?? []) {

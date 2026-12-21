@@ -14,6 +14,14 @@ export function observe(j: Journal, phase: 'start'|'tool'|'written'|'tested'|'au
 export function policyGap(j: Journal, repo: string, report: TestReportArtifact | null, delivery=false) {
   const contract=j.acceptance_contract;
   if (!contract) return;
+  const breach=j.evidence?.find(e=>e.judgment==='violated' && e.source==='local_executor' && e.run_id===j.run_id &&
+    e.project_id===j.project_id && e.change_id===j.change_id && e.base_sha===j.base_sha && e.run_epoch<=j.run_epoch &&
+    contract.rules.some(r=>r.kind==='execution_policy' && r.id===e.rule_id && r.check===e.summary));
+  if (breach) {
+    if (!j.events.some(e=>e.event_type==='policy.violated')) appendRunEvent(j,'policy.violated','local_executor',{
+      step_id:breach.step_id,candidate_sha:breach.candidate_sha,result:breach.summary,first_at:breach.start});
+    return '已确认违反限制：'+breach.summary+'；保留候选并停止交付';
+  }
   const start=j.events.find(e=>e.event_type==='policy.start' && e.source==='local_executor');
   const writes=j.steps.filter(s=>['implementing','repairing'].includes(s.phase) && s.status==='completed');
   const gap='缺少历史证据：从派发到停机的隔离记录不完整；保留候选，需确认后重新受控执行';
@@ -44,4 +52,18 @@ export function policyGap(j: Journal, repo: string, report: TestReportArtifact |
       coverage:rule.criterion_index===null?[]:[rule.criterion_index],source:functional?'test_runner':'local_executor',
       summary:functional?'functional':rule.check,judgment:functional || rule.check==='write_scope'?'verified':'enforced'}));
   }
+}
+
+export function queueAuditObservation(j:Journal,category:'business'|'evidence'|'suspected'|'violation'|'resolved') {
+  if (!j.acceptance_contract || j.template==='audit_only') return;
+  const text={business:'模型提出待决问题；仅原对话可确认，不能以测试结果替代决策。',
+    evidence:'执行器未能核实必要材料；先检查执行期记录，不用结束快照回填。',
+    suspected:'模型提出违规疑点，执行器尚未确认，不能据此归因。',
+    violation:'执行器确认违反约束，当前候选不得交付。',
+    resolved:'执行器补充文件清单并复用同候选测试，复审通过。'};
+  const conditions='workflow:v2:'+j.template+':'+category;
+  if (j.pending_memory_writes.some(w=>w.kind==='finding' && w.payload.conditions===conditions)) return;
+  const model=category==='business' || category==='suspected';
+  j.pending_memory_writes.push({id:randomUUID(),kind:'finding',synced:false,payload:{kind:model?'hypothesis':'observation',
+    content:text[category],conditions,confidence:model?0.5:0.9}});
 }

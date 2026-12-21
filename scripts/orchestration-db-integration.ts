@@ -428,6 +428,10 @@ try {
     const rows = next.steps.find(s => s.phase === 'testing')!.artifact_summary.criteria_evidence as { command_id: string }[];
     assert.deepEqual(rows.map(r => r.command_id), ['unit','unit']);
     assert.equal(next.acceptance_contract?.rules.length,4);
+    const notes=await connection.client`SELECT kind,content FROM findings WHERE change_id=${gap.change.id} AND conditions LIKE 'workflow:v2:%'`;
+    assert.equal(notes.length,1,'T25: 相同判断重放不应重复写入');
+    assert.equal(notes[0]!.kind,'hypothesis');
+    assert.ok(!JSON.stringify(notes).includes('提供执行期间记录'));
     await assert.rejects(connection.client`INSERT INTO workflow_evidence(project_id,run_id,rule_id,evidence_id,record)
       VALUES (${randomUUID()},${next.run_id},'guard',${randomUUID()},'{}')`, { code: '23503' });
   } finally { await replay.dispose(); }

@@ -7,6 +7,7 @@ import { recordCompletionIsolationAndReleaseLease, validateChangeCompletion } fr
 import { DomainError, redact, schemas, type Actor } from './contracts.js';
 import { Management } from './management.js';
 import { appendEvidence, checkEvidence } from './workflow-evidence.js';
+import { summarizeAuditEffects } from './audit-effects.js';
 import { publish } from './reliability.js';
 
 const TERMINAL_STATES = ['completed', 'cancelled', 'failed'] as const;
@@ -1131,13 +1132,22 @@ export async function computeOrchestrationStats(db: Database, actor: Actor, proj
     actor.account ? eq(t.workflowRuns.initiator_user_id, actor.account.user_id) : undefined,
   ));
   const visibleSteps = await db.select({
+    verdict:sql<string|null>`${s.artifact_summary}->>'verdict'`,
     run_id: s.run_id, phase: s.phase, provider_id: s.provider_id, status: s.status, model_verified: s.model_verified,
     actual_model: s.actual_model, requested_model: s.requested_model, duration_ms: s.duration_ms, usage: s.usage,
     issues: sql<number>`case when jsonb_typeof(${s.artifact_summary}->'issues') = 'array'
       then jsonb_array_length(${s.artifact_summary}->'issues') else 0 end`,
   }).from(s).innerJoin(r, and(eq(r.id, s.run_id), eq(r.project_id, s.project_id)))
     .where(and(eq(s.project_id, projectId), actor.account ? eq(r.initiator_user_id, actor.account.user_id) : undefined,
-      sql`${s.phase} <> 'testing' and ${s.runtime_kind} <> 'deterministic_process'`));
+      sql`${s.phase} <> 'testing' and ${s.runtime_kind} <> 'deterministic_process'`))
+    .orderBy(asc(s.run_epoch),asc(s.attempt),asc(s.started_at),asc(s.id));
+  const e=t.workflowEvents;
+  const visibleEvents=await db.select({run_id:e.run_id,event_type:e.event_type,created_at:e.created_at,
+    category:sql<string|null>`${e.payload}->>'category'`}).from(e).innerJoin(r,and(eq(r.id,e.run_id),eq(r.project_id,e.project_id)))
+    .where(and(eq(e.project_id,projectId),actor.account ? eq(r.initiator_user_id,actor.account.user_id) : undefined,
+      inArray(e.event_type,['run.waiting_input','run.resumed','run.completed','run.cancelled','run.failed','evidence.collecting','evidence.added',
+        'control.correct','control.stop_confirmed','control.switch_role_model','control.pause','control.cancel','policy.violated'])))
+    .orderBy(asc(e.run_epoch),asc(e.seq));
 
   const byModel = new Map<string, {
     model_label: string;
@@ -1212,6 +1222,7 @@ export async function computeOrchestrationStats(db: Database, actor: Actor, proj
 
   return {
     total_runs: runs.length,
+    audit_effects:summarizeAuditEffects(runs,visibleSteps,visibleEvents),
     active_runs: runs.filter(r => !TERMINAL_STATES.includes(r.state as (typeof TERMINAL_STATES)[number])).length,
     completed_runs: completedRuns.length,
     failed_runs: runs.filter(r => r.state === 'failed').length,

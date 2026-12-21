@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { defineAcceptance, taskContract } from '../src/domain/acceptance.js';
+import { summarizeAuditEffects } from '../src/domain/audit-effects.js';
 import { evidenceRecordSchema, validateEvidenceCoverage } from '../src/orchestration/types.js';
 
 const record = (rule_id: string, judgment: 'verified' | 'unknown' = 'verified') => evidenceRecordSchema.parse({
@@ -13,6 +14,22 @@ const record = (rule_id: string, judgment: 'verified' | 'unknown' = 'verified') 
 });
 
 describe('orchestration evidence contract', () => {
+  it('T24：控制取消结束等待，重复控制不重复计入人工介入',()=>{
+    const events=['run.waiting_input','control.cancel','control.cancel'].map((event_type,i)=>({run_id:'a',event_type,category:null,created_at:new Date(i*1000).toISOString()}));
+    const {total}=summarizeAuditEffects([{id:'a',template:'standard',state:'cancelled'}],[],events,5000);
+    expect(total).toMatchObject({human_interventions:1,wait_ms:1000,open_waits:0,first_audit_pass_rate:null,collection_success_rate:null});
+  });
+  it('T24：按运行去重，重审不是首次通过，模型怀疑不计真实违规',()=>{
+    const run={id:'a',template:'standard',state:'completed'};
+    const audit={run_id:'a',phase:'code_review',status:'completed',verdict:'missing_evidence',actual_model:'private-request',model_verified:false,usage:{requests:1}};
+    const events=['evidence.collecting','evidence.added','run.waiting_input','run.resumed'].map((event_type,i)=>({run_id:'a',event_type,category:null,created_at:new Date(i*1000).toISOString()}));
+    const data=summarizeAuditEffects([run,run,{...run,id:'b',state:'waiting_input'},{...run,id:'c',state:'failed'}],
+      [audit,{...audit,verdict:'pass'},{...audit,run_id:'b',verdict:'policy_violation'}],
+      [...events,{...events[0]!,run_id:'b'},{...events[0]!,run_id:'c'}],5000);
+    expect(data.total).toMatchObject({runs:3,first_audit_pass_rate:0,collection_runs:3,resolved:1,waiting:1,terminated:1,
+      collection_success_rate:0.333,extra_audit_calls:1,wait_ms:1000,confirmed_violations:0});
+    expect(JSON.stringify(data)).not.toContain('private-request');
+  });
   it('A01/A10：混合项不能被重分类或因父子索引变化失去限制', () => {
     const texts = ['新增 clamp','补充测试','不合并、不推送'];
     const spec = defineAcceptance(texts, '本地候选', undefined, ['src'])!;

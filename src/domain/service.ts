@@ -797,6 +797,13 @@ export class CollaborationService {
       case 'switchboard_publish_findings': {
         const data = schemas.switchboard_publish_findings.parse(input);
         const change = await this.participant(db, actor, data.change_id, data.session_id);
+        const note=data.findings.length===1 ? data.findings[0] : undefined;
+        if (note?.conditions?.startsWith('workflow:v2:') && change.acceptance_contract && ['hypothesis','observation'].includes(note.kind)) {
+          await db.select({id:t.changes.id}).from(t.changes).where(eq(t.changes.id,change.id)).for('update');
+          const existing=await db.select().from(t.findings).where(and(eq(t.findings.project_id,change.project_id),eq(t.findings.change_id,change.id),
+            eq(t.findings.conditions,note.conditions),eq(t.findings.content,note.content),eq(t.findings.kind,note.kind))).limit(1);
+          if (existing.length) return {findings:existing};
+        }
         for (const f of data.findings) {
           if (f.kind === 'failed_attempt' && (!f.conditions || !f.evidence.length)) {
             throw new DomainError('VALIDATION_ERROR', 'Failed attempts require conditions and evidence');
