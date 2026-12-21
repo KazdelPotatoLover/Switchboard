@@ -517,8 +517,13 @@ export class Management {
     const ids = changes.map(c => c.id);
     const children = changes.filter(c => c.parent_run_id).map(c => c.id);
     const scope = pid ? eq(r.project_id, pid) : eq(r.repo, this.actor.repo);
+    // In a single-table selection Drizzle can strip column qualifiers. Keep the outer
+    // run explicit so the subquery never compares e.run_id to the event's own id.
     const phaseInfo={revision:sql<string>`${r}.xmin::text`,wait:r.waiting_reason,failure:r.failure_reason,
-      collection:sql<string | null>`(select event_type from ${t.workflowEvents} e where e.run_id=${r.id} and e.project_id=${r.project_id} and e.event_type like 'evidence.%' order by e.run_epoch desc,e.seq desc limit 1)`};
+      collection:sql<string | null>`case when ${r}.state='code_review' then (
+        select e.event_type from ${t.workflowEvents} e
+        where e.run_id=${r}.id and e.project_id=${r}.project_id and e.event_type like 'evidence.%'
+        order by e.run_epoch desc,e.seq desc limit 1) end`};
     const [parents, bindings] = await Promise.all([this.db.selectDistinctOn([r.change_id], {
       ...phaseInfo,
       id: r.id, project: r.project_id, change: r.change_id, epoch: r.run_epoch,

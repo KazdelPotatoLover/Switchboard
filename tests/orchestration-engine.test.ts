@@ -126,6 +126,24 @@ function makeTestConfig() {
 }
 
 describe('真实协议故障回归（仅模拟子进程）', () => {
+  it('A04：被拒工具产生独立的脱敏事实，不产生已发生的违规',async()=>{
+    const repo=makeTempRepo(),cfg=makeTestConfig(),requirement=makeRequirement();
+    requirement.objective='deny_probe';
+    requirement.acceptance_contract=defineAcceptance(['功能'],'本地候选',undefined,['src'])!;
+    cfg.providers.antigravity!.isolated_stdio_module=MOCK_ACP;
+    cfg.providers.codex!.isolated_stdio_module=MOCK_CODEX;
+    cfg.resilience.backoff_ms=400;
+    const engine=new OrchestrationEngine(cfg);
+    try {
+      const {journal}=await engine.run({repoRoot:repo,requirement});
+      expect(journal.state).not.toBe('completed');
+      const denied=journal.events.filter(e=>e.event_type==='policy.denied');
+      expect(denied.length).toBeGreaterThan(0);
+      expect(denied[0]?.payload.step_id).toBe(journal.steps[0]?.id);
+      expect(JSON.stringify(denied)).not.toContain('/tmp/x');
+      expect(journal.events.some(e=>e.event_type==='policy.violated')).toBe(false);
+    } finally { await engine.dispose(); rmSync(repo,{recursive:true,force:true}); }
+  });
   it.each(['start','audit','violated','external','unknown','wrong_epoch'])('A04/A08/A10：审计通过仍须核对 %s',async fault=>{
     const repo=makeTempRepo(), cfg=makeTestConfig(), requirement=makeRequirement();
     requirement.acceptance_contract=defineAcceptance(['功能'],'本地候选',undefined,['src'])!;

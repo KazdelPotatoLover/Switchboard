@@ -17,6 +17,7 @@ import { ProjectAccessService } from '../src/auth/projects.js';
 import { connectDatabase } from '../src/db/client.js';
 import { migrate } from '../src/db/migrate.js';
 import { CollaborationService } from '../src/domain/service.js';
+import { defineAcceptance } from '../src/domain/acceptance.js';
 import { createDefaultOrchestrationConfig } from '../src/orchestration/config.js';
 import { OrchestrationEngine } from '../src/orchestration/engine.js';
 import { McpOrchestrationReporter } from '../src/orchestration/server-reporter.js';
@@ -213,9 +214,50 @@ try {
   const statsText = await page.locator('#drawer-body').innerText();
   assert.ok(statsText.includes('请求 2 次') && statsText.includes('1 次用量未知'));
   assert.ok(statsText.includes('100%'), 'Expected 100% first-pass rate');
+  assert.ok(statsText.includes('首审通过 100%') && statsText.includes('补证成功 未知'));
   assert.ok(statsText.includes('API 费用：未知'), 'Unavailable API cost must render as 未知, never $0');
 
   // Mobile viewport check
+  await page.click('#drawer-close');
+  const second=await projectAccess.createProject(alice.user.id,alice.user.username,{title:'Other',repo:'org/other-ui'});
+  const seed=new Client({name:'a13',version:'0.1.0'});
+  await seed.connect(new StreamableHTTPClientTransport(new URL(baseUrl+'/mcp'),{requestInit:{headers:{Authorization:'Bearer '+cred.token}}}));
+  const pending=await seed.callTool({name:'switchboard_begin_work',arguments:{request_id:randomUUID(),project_id:project.id,
+    conversation_key:randomUUID(),intent_key:randomUUID(),title:'A13 candidate',objective:'manifest_probe',acceptance:['功能'],
+    acceptance_contract:defineAcceptance(['功能'],'本地候选',undefined,['src']),likely_scope:['src/app.ts']}});
+  await seed.close();
+  const pendingId=(pending.structuredContent as {data:{change:{id:string}}}).data.change.id;
+  cfg.providers.antigravity!.isolated_stdio_module=MOCK_ACP;
+  cfg.providers.codex!.isolated_stdio_module=MOCK_CODEX;
+  const live=new McpOrchestrationReporter({version:1,server_url:baseUrl+'/mcp',project_id:project.id,repo:'org/orch-demo',member:'alice',token_env_var:'SWITCHBOARD_AGENT_TOKEN'},cred.token);
+  const liveEngine=new OrchestrationEngine(cfg,undefined,live);
+  const publish=live.syncRunUpdate.bind(live);
+  const seen:string[]=[];
+  live.syncRunUpdate=async (j,step,lease)=>{
+    await publish(j,step,lease);
+    const label=j.state==='finalizing'?'等待同步':j.collections?.at(-1)?.result==='pending'?'正在补证':null;
+    if (!label || seen.includes(label)) return;
+    const actor=await projectAccess.resolveWebActorForProject(alice.user.id,project.id);
+    const snapshot=await service.execute(actor,'switchboard_get_project',{project_id:project.id}) as {
+      changes:{id:string;orchestration?:{notice:string;state:string}}[]};
+    const projection=snapshot.changes.find(c=>c.id===pendingId)?.orchestration;
+    assert.equal(projection?.notice,label,'A13: '+j.state+' → '+projection?.state+' / '+projection?.notice);
+    await page.waitForFunction(s=>document.querySelector('#status-bar')?.textContent?.includes(s),label,{timeout:15000});
+    assert.match(await page.locator('#status-bar').innerText(),/进行中 1 · 完成 1/);
+    seen.push(label);
+  };
+  try {
+    const {journal}=await liveEngine.run({repoRoot:repo,projectId:project.id,changeId:pendingId});
+    assert.equal(journal.state,'completed',journal.waiting_reason ?? journal.failure_reason ?? 'A13');
+    assert.deepEqual(seen,['正在补证','等待同步']);
+  } finally { await liveEngine.dispose(); }
+  await page.waitForFunction(()=>document.querySelector('#status-bar')?.textContent?.includes('进行中 0 · 完成 2'),null,{timeout:15000});
+  await page.selectOption('#project-select',second.project.id);
+  await page.waitForFunction(()=>document.querySelector('#orch-badge')?.textContent==='0');
+  assert.ok(!(await page.locator('body').innerText()).includes('A13 candidate'));
+  await page.selectOption('#project-select',project.id);
+  await page.waitForFunction(()=>document.querySelector('#orch-badge')?.textContent==='2');
+  await page.click('#btn-orchestration');
   await page.setViewportSize({ width: 390, height: 844 });
   await page.click('[data-orch-tab="runs"]');
   await page.waitForSelector('.orch-run-card');

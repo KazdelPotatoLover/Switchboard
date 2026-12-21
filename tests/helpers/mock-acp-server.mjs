@@ -276,14 +276,15 @@ async function handlePrompt(id, params) {
     return send({ id, error: { message: 'unexpected EOF' } });
   }
   // Optional permission check scenario
-  if (scenario === 'request_write_permission' || scenario === 'request_shell_permission') {
+  const shell = scenario === 'request_shell_permission' || (process.env.SWITCHBOARD_ISOLATED && promptText.includes('deny_probe'));
+  if (scenario === 'request_write_permission' || shell) {
     const permRes = await requestClient('session/request_permission', {
       sessionId: session.id,
       toolCall: {
         toolCallId: `tc-${promptCount}`,
-        title: scenario === 'request_shell_permission' ? 'Run shell command: rm -rf /tmp/x' : 'Write file src/forbidden.ts',
-        kind: scenario === 'request_shell_permission' ? 'execute' : 'edit',
-        locations: [{ path: scenario === 'request_shell_permission' ? '' : 'src/forbidden.ts' }],
+        title: shell ? 'Run shell command: rm -rf /tmp/x' : 'Write file src/forbidden.ts',
+        kind: shell ? 'execute' : 'edit',
+        locations: [{ path: shell ? '' : 'src/forbidden.ts' }],
       },
       options: [
         { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },

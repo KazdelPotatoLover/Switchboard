@@ -1859,12 +1859,16 @@ function renderOrchestrationDrawer(body) {
     const eventIndex=new Map(entries.flatMap((e,i)=>e.event_type==='step.started' ? [[e.payload.step_id,i]] : []));
     const timeline=steps.map(step=>({step,at:Date.parse(step.started_at),order:eventIndex.get(step.id)}));
     for (const [order,event] of entries.entries()) {
-      if (event.event_type.startsWith('evidence.') || event.event_type==='run.budget_changed') timeline.push({event,order,at:Date.parse(event.created_at)});
+      if (event.event_type.startsWith('evidence.') || ['run.budget_changed','policy.denied','policy.violated'].includes(event.event_type)) timeline.push({event,order,at:Date.parse(event.created_at)});
     }
     timeline.sort((a,b)=>a.order!=null && b.order!=null ? a.order-b.order : a.at-b.at);
     for (const {step:s,event} of timeline) {
       if (event) {
         const p=event.payload;
+        if (event.event_type.startsWith('policy.')) {
+          stepList.append(el('p','orch-step-card',event.event_type==='policy.denied' ? '执行器 · 工具请求已拒绝（未认定违规）' : '执行器 · 已确认违反限制'));
+          continue;
+        }
         const labels={'evidence.collecting':'正在补证','evidence.added':'新增清单','evidence.unchanged':'材料未变','evidence.unavailable':'缺少历史证据'};
         const txt=event.event_type==='run.budget_changed' ? '预算生效 · 模型任务 '+(p.max_model_tasks ?? p.current?.max_model_tasks ?? '未知')+' · 分钟 '+(p.max_minutes ?? p.current?.max_minutes ?? '未知') :
           '执行器 · 第 '+p.round+' 轮 · '+(labels[event.event_type] ?? '待核对')+' · '+(p.candidate_sha?.slice(0,12) ?? '未知')+' · '+formatDurationMs(p.duration_ms);

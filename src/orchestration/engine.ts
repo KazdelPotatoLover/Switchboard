@@ -1052,6 +1052,11 @@ export class OrchestrationEngine {
           const status = { activity: update.activity, reconnecting, last_activity_at: lastActivity, last_retry: lastRetry ?? null,
             observed_at: new Date(now).toISOString(), elapsed_ms: now - stepStartMs };
           step.artifact_summary = status;
+          if (params.journal.acceptance_contract && update.activity==='permission_denied' && !update.retry) {
+            appendRunEvent(params.journal,'policy.denied','local_executor',{
+              step_id:stepId,policy_version:params.journal.scope_policy?.policy_version,result:'denied',
+            });
+          }
           const important = firstActivity || ['retry','permission_denied','tool_failed','waiting'].includes(update.activity);
           if (important || (update.effective && previous !== update.activity && now - lastSaved >= 250)) {
             appendRunEvent(params.journal, update.retry ? 'step.retry' : 'step.activity', 'local_executor', {
