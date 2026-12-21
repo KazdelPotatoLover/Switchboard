@@ -5,9 +5,10 @@
 - **第二轮稳定性修复报告（R04–R09 + 迁移 013 + 领域/证据/恢复加固）**：[orchestration-stability-round2.md](orchestration-stability-round2.md)
 - **第三轮稳定性修复报告（R10–R18 + 迁移 014 + 统一控制/恢复状态机 + 组合场景 A–I）**：[orchestration-stability-round3.md](orchestration-stability-round3.md)
 - **第四轮稳定性修复报告（R19–R24 + 迁移 015 + 领域/权限/需求/取消/预算/幂等加固 + 组合场景 J–Q）**：[orchestration-stability-round4.md](orchestration-stability-round4.md)
+- **第五轮独立复验修复（R25–R30 + 迁移 016 同项目复合外键 + `sync-memory` + `try/finally` 异步返回值修正 + Standards #1–#5）**：见 [orchestration-stability-round5.md](orchestration-stability-round5.md)
 - **小规模真实模型试运行准备方案**：[orchestration-real-model-pilot.md](orchestration-real-model-pilot.md)
 - **原进度报告**：[personal-model-orchestration-progress.md](personal-model-orchestration-progress.md)
-- **当前总体状态**：**第一轮 F1–F8（R01–R03）、第二轮（R04–R09 + 迁移 013）、第三轮（R10–R18 + 迁移 014 + 组合场景 A–I）与第四轮（R19–R24 + 迁移 015 + 组合场景 J–Q + 领域层核实加固）均已完成并通过自动化验证**；详见 [orchestration-stability-round4.md](orchestration-stability-round4.md)。真实官方模型额度调用按边界约束仍未执行，已编制完整试运行准备方案待人工验收后启动。
+- **当前总体状态**：**第一轮至第五轮稳定性修复（R01–R30 + 迁移 012–016 + 组合场景 A–Q 与 R25–R30 回归）均已完成并通过自动化验证**；详见 [orchestration-stability-round5.md](orchestration-stability-round5.md)。真实官方模型额度调用按边界约束仍未执行，已编制完整试运行准备方案待人工验收后启动。
 
 ---
 

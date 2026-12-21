@@ -375,6 +375,7 @@ node --test tests/math.test.mjs
 | 执行器进程异常崩溃且存在 `running` 步骤 | 首次 `resume` 会先停在 `waiting_input` | 先按第 12 节检查工作树 `HEAD` 与未提交文件；确认无重复副作用后再执行第二次 `resume` 继续 |
 | 取消/暂停期间无法确认子进程已停止，或会话/租约权威丢失 | `recovery_required` | 先用 `ps -ef` 确认无残留 `agy`/`codex`/测试子进程（必要时手工结束隔离进程），检查工作树状态后选择 `resume` 或 `cancel` + `sync-cancel` |
 | 取消时断网导致服务端未确认 | `cancelling`（保留 `pending_server_cancel`） | 恢复网络后运行 `npm run orch -- sync-cancel --cwd "$PILOT_REPO" --run-id "<run-uuid>"` |
+| 任务已完成但有未同步的 Findings / 反馈记忆 | `completed`（`pending_memory_writes` 中有 `synced: false`） | 恢复网络后运行 `npm run orch -- sync-memory --cwd "$PILOT_REPO" --run-id "<run-uuid>"`（零模型调用、幂等补传并保持 `completed` 终态） |
 
 ---
 
