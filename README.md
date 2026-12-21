@@ -164,6 +164,7 @@ npm run verify
 ## 更多文档
 
 - [单人多模型协同与官方接入指南](docs/orchestration-guide.md) · [配置示例](templates/orchestration/config.example.json)
+- [多模型协同验收、执行约束与自动补证开发计划](docs/plans/orchestration-acceptance-and-evidence.md)
 - [生产部署指南](docs/deployment-guide.md) · [用户与协作使用指南](docs/user-guide.md)
 - [产品说明](docs/product-spec.md) · [单人多模型协同计划](docs/plans/personal-model-orchestration.md) · [对话驱动协作计划](docs/plans/conversation-first-collaboration.md) · [多用户改造方案](docs/plans/multi-user-server.md)
 - [普通对话接入](docs/implementation/client-onboarding.md) · [本地桥接](docs/implementation/client-reliability.md) · [对话入口实现](docs/implementation/conversation-entry.md)
