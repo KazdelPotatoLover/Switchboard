@@ -9,6 +9,7 @@ import { readConnection, sanitizeSecret, type ConnectionConfig } from './connect
 import {
   SAFE_OUTBOX_TOOLS,
   anonymousBacklog,
+  matchesRegistration,
   countMismatchedPendingJournals,
   lockJournal,
   stripRuntimeArgs,
@@ -23,6 +24,7 @@ import {
 } from './journal.js';
 import { BRIDGE_CAPABILITIES, BridgeLifecycle } from './lifecycle.js';
 import { loadOrchestrationConfig } from '../orchestration/config.js';
+import { loadRunJournal, matchesRunConnection } from '../orchestration/journal.js';
 import {
   applyLocalRunControl,
   getLocalRunStatus,
@@ -52,7 +54,7 @@ const LOCAL_ORCHESTRATION_TOOLS: Tool[] = [
   },
   {
     name: 'switchboard_run_status',
-    description: 'Inspect local multi-model orchestration run state, current role/actual model, budget usage, audit verdict, and incremental timeline events.',
+    description: '查询当前阶段、已核实的模型、最近观测活动、耗时、重试、预算和恢复建议。只汇报观测事实，不推断内部进度。委派后可在原对话跟踪至交付或等待输入，无须重复启动。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -344,6 +346,8 @@ export class SwitchboardStdioBridge {
     this.journal.runtime_id = data.runtime.instance_id;
     this.journal.runtime_epoch = data.runtime.epoch;
     this.journal.runtime_version = data.runtime.version;
+    // An expired runtime is not proof of a current primary claim. Never renew a stale lease.
+    this.journal.leases = this.journal.leases.filter(l => Date.parse(l.expires_at) > Date.now());
     saveJournal(this.options.cwd, this.journal);
   }
 
@@ -402,6 +406,7 @@ export class SwitchboardStdioBridge {
         const replayArgs = this.enrichArgs(entry.tool, { ...entry.args, request_id: entry.request_id });
         const res = await this.rawCall(client, entry.tool, replayArgs);
         if (!res.isError) {
+          this.rememberRegistration(entry, res);
           markOutbox(this.options.cwd, this.journal, entry.id, 'acked');
           flushed++;
         } else {
@@ -468,6 +473,7 @@ export class SwitchboardStdioBridge {
       };
     }
     try {
+      if (canonical(readConnection(this.options.cwd)) !== canonical(this.connection)) throw new Error('IDENTITY_MISMATCH');
       if (name === 'switchboard_run_start') {
         const changeId = String(rawArgs.change_id ?? '');
         if (!changeId) throw new Error('change_id is required');
@@ -497,7 +503,7 @@ export class SwitchboardStdioBridge {
       if (name === 'switchboard_run_status') {
         const runId = typeof rawArgs.run_id === 'string' ? rawArgs.run_id : undefined;
         const sinceSeq = typeof rawArgs.since_seq === 'number' ? rawArgs.since_seq : 0;
-        const data = getLocalRunStatus(this.options.cwd, runId, sinceSeq);
+        const data = getLocalRunStatus(this.options.cwd, runId, sinceSeq, this.connection);
         const payload = { data, meta: { source: 'switchboard-bridge-local', repo: this.connection.repo } };
         return { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload };
       }
@@ -509,6 +515,8 @@ export class SwitchboardStdioBridge {
         if (!runId || !action || !Number.isInteger(expectedControlVersion) || expectedControlVersion < 1) {
           throw new Error('run_id, action, and positive expected_control_version are required');
         }
+        const run = loadRunJournal(this.options.cwd, runId);
+        if (!run || !matchesRunConnection(run, this.connection)) throw new Error('IDENTITY_MISMATCH');
         const data = applyLocalRunControl({
           cwd: this.options.cwd,
           run_id: runId,
@@ -567,11 +575,45 @@ export class SwitchboardStdioBridge {
     return this.serial(() => this.forward(name, rawArgs));
   }
 
+  private rememberRegistration(entry: BridgeJournal['outbox'][number], res: UpstreamResult) {
+    if (entry.tool !== 'switchboard_begin_work') return;
+    const data = res.structuredContent?.data as { change?: { id: string }; session_id?: string } | undefined;
+    if (data?.session_id === this.journal.session_id && data?.change?.id) entry.registered_change_id = data.change.id;
+  }
+
+  private async restoreConversation(name: string, args: Record<string, unknown>): Promise<UpstreamResult | undefined> {
+    if (this.options.clientId || (!SAFE_OUTBOX_TOOLS.has(name) && name !== 'switchboard_get_context')) return;
+    if ((args.session_id && args.session_id === this.journal.session_id) || (!args.session_id && name !== 'switchboard_begin_work')) return;
+    if (matchesRegistration(this.journal, name, args)) return;
+    const match = (j: BridgeJournal) => j.server_url === this.connection.server_url && matchesRegistration(j, name, args);
+    const ids = anonymousBacklog(this.options.cwd, this.journal, match);
+    if (!ids.length) return;
+    let owner: SwitchboardStdioBridge | undefined;
+    try {
+      if (ids.length !== 1) throw new Error('Ambiguous conversation');
+      // Reopen the ORIGINAL journal under its exclusive lock. Its own heartbeat/recover,
+      // epoch, participant checks and request ledger apply; never transplant a session_id.
+      owner = new SwitchboardStdioBridge({ ...this.options, clientId: ids[0] });
+      if (!match(owner.journal) || owner.journal.leases.some(l => Date.parse(l.expires_at) > Date.now())) {
+        throw new Error('Original bridge is not available');
+      }
+      const result = await owner.handleCallTool(name, args);
+      this.backlog = undefined;
+      return result;
+    } catch {
+      return { isError: true, content: [{ type: 'text', text: JSON.stringify({ error: {
+        code: 'BRIDGE_RECOVERY_BLOCKED', message: '旧对话身份不唯一、仍在使用或持有有效租约；请在原客户端确认后重试',
+      } }) }] };
+    } finally { await owner?.shutdown(); }
+  }
+
   private async forward(name: string, rawArgs: Record<string, unknown>): Promise<UpstreamResult> {
     this.lifecycle.touch();
     if (LOCAL_ORCHESTRATION_TOOL_NAMES.has(name)) {
       return this.handleLocalOrchestrationTool(name, rawArgs);
     }
+    const restored = await this.restoreConversation(name, rawArgs);
+    if (restored) return restored;
     const requestId = typeof rawArgs.request_id === 'string' ? rawArgs.request_id : randomUUID();
     const isSafe = SAFE_OUTBOX_TOOLS.has(name);
     // Persist the chosen model with the original operation, including offline writes.
@@ -595,6 +637,7 @@ export class SwitchboardStdioBridge {
 
       if (outboxEntry) {
         if (!res.isError) {
+          this.rememberRegistration(outboxEntry, res);
           markOutbox(this.options.cwd, this.journal, outboxEntry.id, 'acked');
         } else {
           const code = this.parseErrorCode(res) ?? 'UPSTREAM_ERROR';

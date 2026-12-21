@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -10,7 +10,7 @@ import { CodexAppServerAdapter } from '../src/adapter/codex-orchestration.js';
 import { CompanyGPTAPIAdapter } from '../src/adapter/company-gpt.js';
 import { createDefaultOrchestrationConfig, intersectWriteScopes } from '../src/orchestration/config.js';
 import { OrchestrationEngine } from '../src/orchestration/engine.js';
-import { enqueueRunControlCommand } from '../src/orchestration/journal.js';
+import { enqueueRunControlCommand, loadRunJournal } from '../src/orchestration/journal.js';
 import { detectParallelScopeOverlaps, integrateParallelBranches } from '../src/orchestration/parallel.js';
 import type {
   AdapterAvailability,
@@ -122,6 +122,112 @@ function makeTestConfig() {
   cfg.default_test_command_ids = ['unit'];
   return cfg;
 }
+
+describe('真实协议故障回归（仅模拟子进程）', () => {
+  async function pilot(fault: string, opts: { tasks?: number; stepMs?: number; retries?: number; control?: 'pause' | 'cancel'; workflowMs?: number } = {}) {
+    const repo = makeTempRepo();
+    const cfg = makeTestConfig();
+    cfg.budgets.max_model_tasks = opts.tasks ?? 8;
+    cfg.budgets.step_timeout_seconds = (opts.stepMs ?? 2500) / 1000;
+    if (opts.workflowMs) cfg.budgets.max_minutes = opts.workflowMs / 60000;
+    cfg.resilience = { ...cfg.resilience, first_response_ms: 350, idle_ms: 280, session_ms: fault.startsWith('slow') ? 140 : 1500,
+      max_retries: opts.retries ?? 1, backoff_ms: opts.control ? 1200 : 80 };
+    const log = join(repo, '.switchboard', 'mock-prompts');
+    const engine = new OrchestrationEngine(cfg, {
+      antigravity: new AntigravityACPAdapter({ binary: process.execPath, args: [MOCK_ACP], env: {
+        MOCK_ACP_FAULT: fault, MOCK_ACP_ONCE: log + '.once', MOCK_ACP_PROMPT_LOG: log,
+        MOCK_ACP_SESSION_DELAY: fault === 'slow' ? '300' : '0', MOCK_ACP_SCENARIO: fault === 'malformed' ? 'invalid_json_once' : 'ok',
+        MOCK_ACP_EDIT_FILE: 'src/app.ts', MOCK_ACP_EDIT_CONTENT: 'export const fixed = true;',
+      } }),
+      codex: new CodexAppServerAdapter({ binary: process.execPath, args: [MOCK_CODEX], env: {
+        MOCK_CODEX_ONCE: log + '.codex',
+        MOCK_CODEX_SCENARIO: fault === 'active' ? 'stream_tools' : ['item_only','reset_once'].includes(fault) ? fault : 'audit_pass',
+      } }),
+    });
+    const requirement = makeRequirement();
+    const runId = randomUUID();
+    const timer = opts.control && setInterval(() => {
+      const j = loadRunJournal(repo, runId);
+      if (!j?.events.some(e => e.event_type === 'step.retry')) return;
+      clearInterval(timer!);
+      enqueueRunControlCommand(repo, runId, { action: opts.control!, expected_control_version: j.control_version,
+        id: randomUUID(), status: 'accepted', applied: false, created_at: new Date().toISOString() });
+    }, 30);
+    try {
+      const first = await engine.run({ repoRoot: repo, runId, requirement });
+      const resumed = first.journal.state === 'paused' ? await engine.resume({ repoRoot: repo, runId, requirement }) : undefined;
+      const prompts = existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n').map(l => String(JSON.parse(l).prompt)) : [];
+      return { j: first.journal, resumed: resumed?.journal, prompts,
+        source: readFileSync(join(first.journal.worktree_path!, 'src/app.ts'), 'utf8') };
+    } finally {
+      if (timer) clearInterval(timer);
+      await engine.dispose();
+      rmSync(repo, { recursive: true, force: true });
+    }
+  }
+  it('ACP 和 Codex 的有效工具事件延长空闲窗口，不记录工具内容', async () => {
+    const { j } = await pilot('active');
+    expect(j.state).toBe('completed');
+    expect(j.events.filter(e => e.event_type === 'step.activity').length).toBeGreaterThan(1);
+    expect(JSON.stringify(j)).not.toContain('SECRET_TOOL_TITLE');
+  });
+  it.each([['slow', 'session_timeout'], ['silent', 'first_response_timeout'], ['repeat', 'idle_timeout'], ['whitespace', 'first_response_timeout']])('%s 独立超时', async (fault, code) => {
+    const { j } = await pilot(fault!, { retries: 0 });
+    expect(j.steps[0]?.failure_code).toBe(code);
+    expect(j.state).toBe('waiting_input');
+  });
+  it.each([['exit', 'process_crashed'], ['tool_failed', 'tool_failed'], ['eof', 'stream_eof'], ['empty', 'empty_response'], ['denied', 'permission_denied'], ['malformed', 'invalid_output']])('%s 保留上下文并准确分类', async (fault, code) => {
+    const { j, prompts } = await pilot(fault!);
+    expect(j.state).toBe('completed');
+    expect(j.events.find(e => e.event_type === 'step.retry')?.payload.reason).toBe(code);
+    expect(prompts[1]).toContain('src/app.ts exports fixed = true');
+    expect(prompts[1]).toContain('verification_plan');
+    expect(j.budget_usage.model_tasks).toBe(5);
+  });
+  it('会话超时后成功重建，不重复计入未发出的模型请求', async () => {
+    const { j } = await pilot('slow_once');
+    expect(j.state).toBe('completed');
+    expect(j.events.find(e => e.event_type === 'step.retry')?.payload.reason).toBe('session_timeout');
+    expect(j.budget_usage.model_tasks).toBe(4);
+  });
+  it('只读角色实际改动工作树时阻止交付', async () => {
+    const { j } = await pilot('read_mutation');
+    expect(j.steps[0]?.failure_code).toBe('policy_blocked');
+    expect(j.budget_usage.model_tasks).toBe(1);
+  });
+  it('写入后 EOF 不重复执行', async () => {
+    const { j, source } = await pilot('writer_eof');
+    expect(j.state).toBe('waiting_input');
+    expect(source.match(/partial/g)).toHaveLength(1);
+    expect(j.waiting_reason).toContain('stream_eof');
+    expect(j.budget_usage.model_tasks).toBe(3);
+  });
+  it('Codex 连接重置后重建只读审查线程，单独的最终消息也能交付', async () => {
+    const reset = await pilot('reset_once');
+    expect(reset.j.state).toBe('completed');
+    expect(reset.j.events.find(e => e.event_type === 'step.retry')?.payload.reason).toBe('network_error');
+    expect(reset.j.budget_usage.model_tasks).toBe(5);
+    expect((await pilot('item_only')).j.state).toBe('completed');
+  });
+  it('不突破调用预算', async () => {
+    const { j, prompts } = await pilot('eof', { tasks: 1 });
+    expect(prompts).toHaveLength(1);
+    expect(j.waiting_reason).toContain('max_model_tasks');
+  });
+  it.each(['pause', 'cancel'] as const)('退避期间响应 %s', async control => {
+    const { j, resumed } = await pilot('eof', { control });
+    expect(j.state).toBe(control === 'pause' ? 'paused' : 'cancelled');
+    expect(j.budget_usage.model_tasks).toBe(1);
+    if (control === 'pause') {
+      expect(resumed?.run_id).toBe(j.run_id);
+      expect(resumed?.state).toBe('completed');
+    }
+  });
+  it('有效活动也无法越过单步及工作流上限', async () => {
+    expect((await pilot('active', { stepMs: 370 })).j.steps[0]?.failure_code).toBe('step_timeout');
+    expect((await pilot('active', { workflowMs: 480 })).j.steps[0]?.failure_code).toBe('workflow_timeout');
+  });
+});
 
 describe('OrchestrationEngine serial, audit/repair, SHA invalidation, parallel, and Company API', () => {
   it('T02: executes full serial workflow via real mock ACP + Codex subprocesses in isolated worktree', async () => {

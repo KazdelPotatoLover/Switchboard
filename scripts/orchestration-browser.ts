@@ -104,6 +104,7 @@ try {
 
   const cfg = createDefaultOrchestrationConfig();
   cfg.enabled = true;
+  cfg.resilience.backoff_ms = 80;
   cfg.test_commands = [{
     id: 'unit', label: 'Unit', command: process.execPath,
     args: ['-e', 'const fs=require("fs"); if(!fs.readFileSync("src/app.ts","utf8").includes("fixed = true")) process.exit(1);'],
@@ -113,7 +114,8 @@ try {
 
   const acp = new AntigravityACPAdapter({
     binary: process.execPath, args: [MOCK_ACP],
-    env: { MOCK_ACP_EDIT_FILE: 'src/app.ts', MOCK_ACP_EDIT_CONTENT: 'export const fixed = true;\n' },
+    env: { MOCK_ACP_EDIT_FILE: 'src/app.ts', MOCK_ACP_EDIT_CONTENT: 'export const fixed = true;\n',
+      MOCK_ACP_FAULT: 'eof', MOCK_ACP_ONCE: join(repo, '.switchboard', 'ui-once') },
   });
   const codex = new CodexAppServerAdapter({
     binary: process.execPath, args: [MOCK_CODEX],
@@ -155,6 +157,8 @@ try {
   assert.ok(runsText.includes('Gemini Hydrogen'), 'Expected Hydrogen step in orchestration timeline');
   assert.ok(runsText.includes('gpt-5'), 'Expected GPT audit step in orchestration timeline');
   assert.ok(runsText.includes('已完成交付'), 'Expected completed state badge');
+  assert.ok(runsText.includes('重试 1 次：stream_eof'), '缺少重试原因');
+  assert.ok(runsText.includes('最近有效活动'), '缺少真实活动时间');
   assert.ok(!runsText.includes(repo), 'UI must never display local absolute worktree path');
 
   // Switch to Config subtab

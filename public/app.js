@@ -33,6 +33,15 @@ const statusLabels = {
   cancelled: "已取消",
   archived: "已归档",
   probable: "准备中",
+  planning: "规划中",
+  plan_review: "方案审查",
+  testing: "本地测试",
+  code_review: "代码审计",
+  waiting_input: "等待输入",
+  recovery_required: "待恢复",
+  queued: "排队中",
+  finalizing: "交付核对",
+  cancelling: "取消中",
   implementing: "进行中",
   verifying: "验证中",
   completed: "已报告完成",
@@ -450,6 +459,7 @@ function graphSignature(atlas, findings) {
     c: (atlas?.changes ?? []).map((c) => `${c.id}:${c.model_name}:${c.version}:${c.status}:${c.claim?.member ?? ""}:${c.claim_state ?? ""}:${c.waiting_for_coordination ? 1 : 0}:${(c.likely_scope ?? []).join(",")}`),
     r: (atlas?.collaboration?.relations ?? []).map((r) => `${r.id}:${r.status}:${r.stale ? 1 : 0}`),
     blockers: (atlas?.changes ?? []).map((c) => c.blocked_reasons),
+    workflow: (atlas?.changes ?? []).map((c) => c.orchestration),
     u: (atlas?.collaboration?.feedback_uses ?? []).map((u) => `${u.id}:${u.outcome}`),
     d: (atlas?.decisions ?? []).map((d) => `${d.id}:${d.version}:${d.status}`),
     f: neg,
@@ -1597,11 +1607,13 @@ function formatDurationMs(ms) {
   return `${sec}s`;
 }
 
-async function loadOrchestrationRunDetail(projectId, runId) {
+async function loadOrchestrationRunDetail(projectId, runId, quiet = false) {
   const reqId = ++orchRequest;
   const gen = sessionGeneration;
-  orchestrationDetailData = { loading: true, runId };
-  if (drawerState?.mode === "orchestration") renderDrawer();
+  if (!quiet) {
+    orchestrationDetailData = { loading: true, runId };
+    if (drawerState?.mode === "orchestration") renderDrawer();
+  }
   try {
     const res = await api(`/api/v1/projects/${encodeURIComponent(projectId)}/runs/${encodeURIComponent(runId)}`);
     if (reqId !== orchRequest || gen !== sessionGeneration) return;
@@ -1618,7 +1630,15 @@ async function loadOrchestrationRunDetail(projectId, runId) {
   if (drawerState?.mode === "orchestration") renderDrawer();
 }
 
-async function loadOrchestrationData() {
+let refreshingOrchestration = false;
+setInterval(async () => {
+  if (document.hidden || drawerState?.mode !== "orchestration" || orchSubtab !== "runs" || refreshingOrchestration ||
+    orchestrationRunsData?.loading || orchestrationDetailData?.loading) return;
+  refreshingOrchestration = true;
+  try { await loadOrchestrationData(true); } finally { refreshingOrchestration = false; }
+}, 5000);
+
+async function loadOrchestrationData(quiet = false) {
   const projectId = activeOrchestrationProjectId();
   if (!projectId) {
     orchestrationRunsData = { loading: false, runs: [] };
@@ -1628,9 +1648,11 @@ async function loadOrchestrationData() {
   }
   const reqId = ++orchRequest;
   const gen = sessionGeneration;
-  orchestrationRunsData = { loading: true, runs: orchestrationRunsData?.runs ?? [] };
-  orchestrationStatsData = { loading: true, stats: orchestrationStatsData?.stats ?? null };
-  if (drawerState?.mode === "orchestration") renderDrawer();
+  if (!quiet) {
+    orchestrationRunsData = { loading: true, runs: orchestrationRunsData?.runs ?? [] };
+    orchestrationStatsData = { loading: true, stats: orchestrationStatsData?.stats ?? null };
+    if (drawerState?.mode === "orchestration") renderDrawer();
+  }
   try {
     const [runsRes, statsRes] = await Promise.all([
       api(`/api/v1/projects/${encodeURIComponent(projectId)}/runs`),
@@ -1644,9 +1666,10 @@ async function loadOrchestrationData() {
     if (runs.length > 0 && (!selectedOrchRunId || !runs.some((r) => r.id === selectedOrchRunId))) {
       selectedOrchRunId = runs[0].id;
     }
-    if (drawerState?.mode === "orchestration") renderDrawer();
+    if (!runs.length) { selectedOrchRunId = null; orchestrationDetailData = null; }
+    if ((!quiet || !selectedOrchRunId) && drawerState?.mode === "orchestration") renderDrawer();
     if (selectedOrchRunId && orchSubtab === "runs") {
-      await loadOrchestrationRunDetail(projectId, selectedOrchRunId);
+      await loadOrchestrationRunDetail(projectId, selectedOrchRunId, quiet);
     }
   } catch (error) {
     if (reqId !== orchRequest || gen !== sessionGeneration) return;
@@ -1720,7 +1743,7 @@ function renderOrchestrationDrawer(body) {
       card.append(head);
 
       const cur = run.current_step;
-      const curModel = cur ? (cur.actual_model ?? `模型未确认 (${cur.requested_model})`) : "等待步骤";
+      const curModel = cur ? (cur.model_verified && cur.actual_model ? cur.actual_model : '模型未确认（请求：' + cur.requested_model + '）') : '等待步骤';
       card.append(el("p", "small muted", `当前阶段：${cur ? (orchStateLabels[cur.phase] ?? cur.phase) : "-"} · 模型：${curModel} · 返修：${run.repair_count} 次`));
       if (run.latest_audit_verdict) {
         card.append(el("p", "small", `最近审计：${run.latest_audit_verdict === "pass" ? "通过" : run.latest_audit_verdict === "changes_requested" ? "退回修复" : "待用户决策"}`));
@@ -1769,16 +1792,29 @@ function renderOrchestrationDrawer(body) {
     detailSec.append(el("p", "small muted", `预算使用：模型任务 ${usage.model_tasks ?? 0}/${budget.max_model_tasks ?? "-"} · 方案修订 ${usage.plan_revisions ?? 0}/${budget.max_plan_revisions ?? "-"} · 返修 ${usage.repairs ?? 0}/${budget.max_repairs ?? "-"} · 耗时 ${formatDurationMs(usage.elapsed_ms)}`));
 
     const stepList = el("div", "orch-step-list");
+    const observed = { startup: '启动客户端', initialize: '初始化协议', session: '创建会话并核实模型', waiting: '等待模型响应',
+      output: '收到模型输出', reading: '收到文件读取或搜索事件', tool: '收到工具调用', tool_result: '收到工具结果',
+      permission_denied: '工具权限被拒绝', tool_failed: '工具执行失败', retry: '准备重试' };
     for (const s of detail.steps ?? []) {
       const sc = el("div", `orch-step-card ${s.status}`);
       const sh = el("div", "list-card-head");
-      const actualLabel = s.actual_model ? s.actual_model : `模型未确认（请求：${s.requested_model}）`;
+      const actualLabel = s.model_verified && s.actual_model ? s.actual_model : `模型未确认（请求：${s.requested_model}）`;
       sh.append(
         el("strong", "", `${orchStateLabels[s.phase] ?? s.phase} #${s.attempt}${s.subtask_id ? ` [${s.subtask_id}]` : ""}`),
         el("span", "badge", s.status),
       );
       sc.append(sh);
       sc.append(el("p", "small muted", `角色：${s.role} · 渠道：${s.provider_id} · 模型：${actualLabel} · 耗时：${formatDurationMs(s.duration_ms)}`));
+      const progress = s.artifact_summary ?? {};
+      const history = (detail.events ?? []).filter(e => e.payload?.step_id === s.id);
+      const retries = history.filter(e => e.event_type === 'step.retry');
+      const lastActivity = progress.last_activity_at ?? history.filter(e => e.payload.last_activity_at).at(-1)?.payload.last_activity_at;
+      if (s.status === 'running') {
+        const elapsed = Math.max(0, Date.now() - Date.parse(s.started_at));
+        sc.append(el('p', 'small', '最近观测：' + (observed[progress.activity] ?? '等待上报') + ' · 本步骤已用 ' + formatDurationMs(elapsed)));
+      }
+      if (lastActivity) sc.append(el('p', 'small muted', '最近有效活动：' + new Date(lastActivity).toLocaleString()));
+      if (retries.length) sc.append(el('p', 'small warn', '重试 ' + retries.length + ' 次：' + retries.map(e => e.payload.reason).join('、')));
       if (s.candidate_sha) {
         sc.append(el("p", "orch-mono muted", `绑定 SHA：${s.candidate_sha.slice(0, 12)}`));
       }
@@ -1792,7 +1828,7 @@ function renderOrchestrationDrawer(body) {
           sc.append(el("p", "orch-mono", `${cmd.passed ? "✓" : "✕"} ${cmd.command_id} (${cmd.command_display}) exit=${cmd.exit_code ?? "err"} ${formatDurationMs(cmd.duration_ms)}`));
         }
       }
-      if (s.phase === "code_review" && s.artifact_summary) {
+      if (s.phase === "code_review" && s.artifact_summary?.verdict) {
         sc.append(el("p", "small", `审计结论：${s.artifact_summary.verdict ?? "unknown"} — ${s.artifact_summary.summary ?? ""}`));
         for (const issue of s.artifact_summary.issues ?? []) {
           const item = el("div", "orch-issue-item");
@@ -2204,10 +2240,12 @@ function renderDrawer() {
 
   const headSec = el("section", "drawer-section");
   const badges = el("div", "badge-row");
-  const statusKey = c.waiting_for_coordination ?? c.waiting_for_decision ? "waiting" : c.status;
+  const statusKey = c.orchestration?.state ?? ((c.waiting_for_coordination ?? c.waiting_for_decision) ? "waiting" : c.status);
   badges.append(el("span", `badge ${statusKey}`, statusLabels[statusKey] ?? statusKey));
-  badges.append(el("span", "badge", modelLabel(c)));
-  if (c.lifecycle === "managed" && !c.claim && !["completed", "abandoned"].includes(c.status)) {
+  const source = c.orchestration?.model_source;
+  badges.append(el("span", "badge", (source === 'last_verified' ? '最近确认 · ' : source === 'current_verified' ? '当前 · ' : '') + modelLabel(c)));
+  if (c.orchestration?.model_phase) badges.append(el('span', 'badge', orchStateLabels[c.orchestration.model_phase] ?? c.orchestration.model_phase));
+  if (!c.orchestration && c.lifecycle === "managed" && !c.claim && !["completed", "abandoned"].includes(c.status)) {
     badges.append(el("span", "badge", c.claim_state === "expired" ? "租约已过期" : "未认领"));
   }
   badges.append(el("span", "small muted", `${c.id.slice(0, 8)} · v${c.version}`));

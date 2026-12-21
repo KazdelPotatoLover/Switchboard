@@ -73,6 +73,12 @@ export function classifyAdapterError(err: unknown, fallbackCode: AdapterErrorCod
   if (err instanceof AdapterError) return err;
   const msg = err instanceof Error ? err.message : String(err);
   const lower = msg.toLowerCase();
+  if (/model.*(?:unavailable|not found|does not exist)|unknown model|unsupported model/i.test(lower)) {
+    return new AdapterError('model_unavailable', '模型不可用', false);
+  }
+  if (/unexpected eof|unexpected end of stream|premature close/i.test(lower)) {
+    return new AdapterError('stream_eof', '流在响应完成前中断', true);
+  }
   if (/enoent|not found|not installed/i.test(lower)) {
     return new AdapterError('cli_not_installed', msg, false);
   }
@@ -84,9 +90,6 @@ export function classifyAdapterError(err: unknown, fallbackCode: AdapterErrorCod
   }
   if (/rate limit|too many requests|429/i.test(lower)) {
     return new AdapterError('rate_limited', msg, true);
-  }
-  if (/model.*unavailable|unknown model|unsupported model/i.test(lower)) {
-    return new AdapterError('model_unavailable', msg, false);
   }
   if (/read-only|permission denied|blocked by read-only|policy_violation|forbidden/i.test(lower)) {
     return new AdapterError('permission_denied', msg, false);
@@ -100,7 +103,7 @@ export function classifyAdapterError(err: unknown, fallbackCode: AdapterErrorCod
   if (/process exited|crashed|epipe|broken pipe/i.test(lower)) {
     return new AdapterError('process_crashed', msg, true);
   }
-  if (/econnrefused|enotfound|network|fetch failed/i.test(lower)) {
+  if (/econnrefused|econnreset|etimedout|enotfound|eai_again|socket hang up|network|fetch failed|connection reset|connection lost/i.test(lower)) {
     return new AdapterError('network_error', msg, true);
   }
   return new AdapterError(fallbackCode, msg, false);
@@ -113,6 +116,7 @@ export function normalizeRepoRelativePath(cwd: string, targetPath: string): { ok
   try {
     // Check symlink escape if file exists (including dangling symlinks!)
     const st = lstatSync(abs);
+    if (!st.isSymbolicLink()) checkedAbs = realpathSync(abs);
     if (st.isSymbolicLink()) {
       try {
         checkedAbs = realpathSync(abs);
@@ -147,6 +151,10 @@ export function normalizeRepoRelativePath(cwd: string, targetPath: string): { ok
     return { ok: false, reason: `Target path "${targetPath}" escapes worktree boundary` };
   }
   const lower = rel.toLowerCase();
+  if ([lower, relative(rootReal, abs).replace(/\\/g, '/').toLowerCase()].some(p =>
+    p.split('/').some(part => SENSITIVE_FILE_FRAGMENTS.includes(part) || /^\.env\.|\.(?:pem|key)$|^\.(?:npmrc|netrc|ssh)$/.test(part)))) {
+    return { ok: false, reason: 'Protected path' };
+  }
   if (SENSITIVE_FILE_FRAGMENTS.some(frag => lower === frag || lower.startsWith(`${frag}/`) || lower.endsWith(`/${frag}`) || lower.includes(`/${frag}/`))) {
     return { ok: false, reason: `Target path "${rel}" touches a protected sensitive path` };
   }
@@ -182,13 +190,18 @@ export function evaluatePermissionPolicy(
   },
 ): PermissionDecision {
   const denyOption = request.raw_options?.find(o => /reject|deny|cancel/i.test(o.kind ?? o.option_id))?.option_id;
-  const allowOption = request.raw_options?.find(o => /allow_once|allow/i.test(o.kind ?? o.option_id))?.option_id;
+  const allowOption = request.raw_options?.find(o => (o.kind ?? o.option_id) === 'allow_once')?.option_id;
+  if (request.raw_options && !allowOption) return { decision: 'deny', option_id: denyOption, reason: 'No single-use permission option' };
 
   if (request.tool_name && FORBIDDEN_ORCHESTRATION_TOOLS.has(request.tool_name)) {
     return { decision: 'deny', option_id: denyOption, reason: `Subagent is forbidden from invoking recursive orchestration tool "${request.tool_name}"` };
   }
 
   if (request.action === 'read') {
+    if (!request.target_paths?.length || request.target_paths.some(path => {
+      const checked = normalizeRepoRelativePath(policy.cwd, path);
+      return !checked.ok || !isPathWithinAllowedScopes(checked.relPath, ['.'], policy.denyWritePaths);
+    })) return { decision: 'deny', option_id: denyOption, reason: 'Missing or protected read target' };
     return { decision: 'allow_once', option_id: allowOption, reason: 'Read-only inspection permitted' };
   }
 

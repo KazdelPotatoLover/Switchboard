@@ -276,6 +276,12 @@ try {
     afterStepHook: async (phase, j) => {
       if (phase === 'planning' && !checkedFencing) {
         checkedFencing = true;
+        const view = await aliceJar.req('/api/v1/atlas?project_id=' + projectId);
+        const atlas = (view.body as { data: { changes: { id: string; model_name?: string; orchestration?: { state: string } }[] } }).data;
+        const card = atlas.changes.find(c => c.id === work.change.id);
+        assert.equal(card?.model_name, 'Gemini Neon', '规划阶段的已确认模型必须进入画板');
+        assert.equal(card?.orchestration?.state, 'planning');
+        assert.equal(atlas.changes.find(c => c.id === priorWork.change.id)?.orchestration, undefined);
         // 1. Duplicate run registration on same change must fail with RUN_ALREADY_ACTIVE
         await assert.rejects(
           mcpCall(entryClient, 'switchboard_report_run', {
@@ -354,6 +360,30 @@ try {
   const findings = (findingsRes.body as { data: { findings: { id: string; uses: { outcome: string }[] }[] } }).data.findings;
   const priorFinding = findings.find(f => f.id === priorFindingId);
   assert.ok(priorFinding?.uses.some(u => u.outcome === 'adopted'), 'Expected adopted feedback use record');
+
+  // Reproduce a verified planner followed by a failed session/new in the next epoch.
+  const interrupted = await mcpCall<{ change: { id: string } }>(entryClient, 'switchboard_begin_work', {
+    request_id: randomUUID(), project_id: projectId, conversation_key: randomUUID(), intent_key: randomUUID(),
+    title: 'Planner attribution', objective: 'Check planner attribution after reconnect', acceptance: ['Keep verified identity'],
+  });
+  const probe = (env: Record<string, string>) => new OrchestrationEngine({ ...cfg,
+    resilience: { ...cfg.resilience, max_retries: 0, session_ms: 200 } }, {
+    antigravity: new AntigravityACPAdapter({ binary: process.execPath, args: [MOCK_ACP], env }),
+  }, reporter);
+  const firstProbe = probe({ MOCK_ACP_FAULT: 'eof', MOCK_ACP_ONCE: join(repo, '.switchboard', 'planner-eof') });
+  const slowProbe = probe({ MOCK_ACP_SESSION_DELAY: '600' });
+  try {
+    const first = await firstProbe.run({ repoRoot: repo, projectId, changeId: interrupted.change.id });
+    assert.equal(first.journal.steps[0]?.failure_code, 'stream_eof');
+    const resumed = await slowProbe.resume({ repoRoot: repo, runId: first.journal.run_id });
+    assert.equal(resumed.journal.steps.at(-1)?.failure_code, 'session_timeout');
+    const view = await aliceJar.req('/api/v1/atlas?project_id=' + projectId);
+    const atlas = (view.body as { data: { changes: { id: string; model_name?: string; orchestration?: { state: string; model_source: string } }[] } }).data;
+    const card = atlas.changes.find(c => c.id === interrupted.change.id);
+    assert.equal(card?.model_name, 'Gemini Neon');
+    assert.equal(card?.orchestration?.state, 'waiting_input');
+    assert.equal(card?.orchestration?.model_source, 'last_verified');
+  } finally { await Promise.all([firstProbe.dispose(), slowProbe.dispose()]); }
 
   await entryClient.close();
   console.log('✓ C1/C3/T06/T07/T08: DB migration 011, single-active-run fencing, seq gap guard, atomic completion, ETag 304, privacy isolation, stats, and memory adoption verified');

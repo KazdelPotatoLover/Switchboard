@@ -6,6 +6,7 @@ import {
   listLocalRunJournals,
   loadRunJournal,
   lockRunJournal,
+  matchesRunConnection,
   markControlCommandOutcome,
   readPendingControlCommands,
   saveRunJournal,
@@ -77,6 +78,7 @@ export async function syncOfflineRunCancellation(params: {
       let conn;
       try {
         conn = readConnection(params.cwd);
+        if (journal.server_url && !matchesRunConnection(journal, conn)) throw new Error('IDENTITY_MISMATCH');
       } catch (err) {
         if (registeredOnServer) {
           // R18: NEVER falsely mark a server-registered run `cancelled` when connection.json is missing or corrupt!
@@ -269,6 +271,7 @@ export async function syncCompletedRunMemoryWrites(params: {
       let conn;
       try {
         conn = readConnection(params.cwd);
+        if (journal.server_url && !matchesRunConnection(journal, conn)) throw new Error('IDENTITY_MISMATCH');
       } catch (err) {
         const msg = `Cannot read .switchboard/connection.json: ${err instanceof Error ? err.message : String(err)}`;
         return { run_id: journal.run_id, state: 'completed', synced: false, flushed: 0, remaining: unsynced.length, error: msg };

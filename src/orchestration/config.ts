@@ -82,8 +82,20 @@ const templateDefinitionSchema = z.object({
   'Workflow template steps must not contain duplicate entries',
 );
 
+export const resilienceSchema = z.object({
+  startup_ms: z.number().int().min(100).max(120000).default(10000),
+  initialize_ms: z.number().int().min(100).max(300000).default(30000),
+  session_ms: z.number().int().min(100).max(300000).default(60000),
+  first_response_ms: z.number().int().min(100).max(1200000).default(120000),
+  idle_ms: z.number().int().min(100).max(1200000).default(90000),
+  max_retries: z.number().int().min(0).max(3).default(2),
+  backoff_ms: z.number().int().min(50).max(30000).default(2000),
+}).strict();
+export type Resilience = z.infer<typeof resilienceSchema>;
+
 export const orchestrationConfigSchema = z.object({
   version: z.literal(1),
+  resilience: resilienceSchema.prefault({}),
   enabled: z.boolean().default(false),
   default_template: z.enum(WORKFLOW_TEMPLATES).default('standard'),
   providers: z.record(z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/), baseProviderSchema),
@@ -181,6 +193,9 @@ export const orchestrationConfigSchema = z.object({
 
   // 3. Validate roles reference known model profiles and compatible access modes
   for (const [roleId, role] of Object.entries(cfg.roles)) {
+    if (['planner', 'plan_reviewer', 'auditor'].includes(roleId) && role.access_mode !== 'read_only') {
+      ctx.addIssue({ code: 'custom', path: ['roles', roleId, 'access_mode'], message: '规划、方案审查与审计必须只读' });
+    }
     const model = cfg.models[role.model_profile];
     if (!model) {
       ctx.addIssue({
@@ -477,6 +492,7 @@ export function sanitizeConfigForWeb(config: OrchestrationConfig) {
       description: r.description,
     })),
     budgets: config.budgets,
+    resilience: config.resilience,
     test_command_ids: config.test_commands.map(c => ({ id: c.id, label: c.label })),
     templates: Object.values(config.templates ?? DEFAULT_TEMPLATES).map(t => ({
       name: t.name,

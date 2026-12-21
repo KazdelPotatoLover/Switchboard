@@ -8,7 +8,7 @@ import { applyLocalRunControl, getLocalRunStatus } from '../orchestration/contro
 import { syncCompletedRunMemoryWrites, syncOfflineRunCancellation } from '../orchestration/control-sync.js';
 import { runOfflineDiagnostics } from '../orchestration/diagnostics.js';
 import { createAdaptersFromConfig, OrchestrationEngine } from '../orchestration/engine.js';
-import { loadRunJournal } from '../orchestration/journal.js';
+import { loadRunJournal, matchesRunConnection } from '../orchestration/journal.js';
 import { McpOrchestrationReporter } from '../orchestration/server-reporter.js';
 import type { WorkflowTemplateName } from '../orchestration/types.js';
 
@@ -213,6 +213,7 @@ async function main() {
     const effectiveConfigPath = configPath ?? persisted?.config_path;
     const config = loadOrchestrationConfig(cwd, effectiveConfigPath);
     const conn = readConnection(cwd);
+    if (persisted && !matchesRunConnection(persisted, conn)) throw new Error('IDENTITY_MISMATCH');
     const token = process.env[conn.token_env_var]?.trim() ?? process.env.SWITCHBOARD_AGENT_TOKEN?.trim() ?? '';
     if (!token) throw new Error(`Missing token in ${conn.token_env_var} or SWITCHBOARD_AGENT_TOKEN`);
 
@@ -239,6 +240,13 @@ async function main() {
     const runId = strFlag(flags, 'run-id') || randomUUID();
     const config = loadOrchestrationConfig(cwd, configPath);
     const conn = readConnection(cwd);
+    const existing = loadRunJournal(cwd, runId);
+    if (existing && (!matchesRunConnection(existing, conn) || existing.change_id !== changeId)) throw new Error('IDENTITY_MISMATCH');
+    // A worker can start after a queued run was cancelled. Let the engine acknowledge
+    // that control without registering a server session or dispatching a model.
+    const cancelledBeforeStart = existing?.state === 'cancelled' && !existing.server_registered &&
+      !existing.executor_session_id && !existing.steps.length && !existing.events.length;
+    if (existing && existing.state !== 'queued' && !cancelledBeforeStart) throw new Error('请用 resume 恢复已有运行，不要重复 exec');
     const token = process.env[conn.token_env_var]?.trim() ?? process.env.SWITCHBOARD_AGENT_TOKEN?.trim() ?? '';
     if (!token) throw new Error(`Missing token in ${conn.token_env_var} or SWITCHBOARD_AGENT_TOKEN`);
 

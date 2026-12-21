@@ -184,6 +184,10 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       return;
     }
     turnCount++;
+    if (scenario === 'reset_once' && !existsSync(process.env.MOCK_CODEX_ONCE)) {
+      writeFileSync(process.env.MOCK_CODEX_ONCE, '1');
+      return send({ id, error: { message: 'ECONNRESET' } });
+    }
     const turnId = `codex-turn-${nextTurn++}`;
     const promptText = Array.isArray(params.input) ? params.input.map(i => i.text ?? '').join('\n') : '';
     if (process.env.MOCK_CODEX_PROMPT_LOG) {
@@ -233,8 +237,18 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       return;
     }
 
+    if (scenario === 'stream_tools') {
+      for (let i = 0; i < 9; i++) setTimeout(() => send({ method: 'item/started', params: {
+        threadId: thread.id, turnId, item: { type: 'commandExecution', id: String(i), command: 'SECRET_TOOL_TITLE' },
+      } }), i * 55);
+    }
     setTimeout(() => {
       const text = pickResponseText(promptText);
+      if (scenario === 'item_only') {
+        send({ method: 'item/completed', params: { threadId: thread.id, turnId, item: { type: 'agentMessage', phase: 'final_answer', text } } });
+        send({ method: 'turn/completed', params: { turn: { id: turnId, status: 'completed', items: [] } } });
+        return;
+      }
       send({ method: 'thread/tokenUsage/updated', params: { tokenUsage: { total: { inputTokens: 210, outputTokens: 80, totalTokens: 290 } } } });
       const turn = {
         id: turnId,
@@ -243,7 +257,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       };
       thread.turns.push(turn);
       send({ method: 'turn/completed', params: { turn } });
-    }, 15);
+    }, scenario === 'stream_tools' ? 510 : 15);
   } else if (method === 'turn/interrupt') {
     const cancel = activeTurns.get(params.turnId);
     if (cancel) {

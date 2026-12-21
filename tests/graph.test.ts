@@ -20,6 +20,22 @@ describe('collaboration flow canvas graph layout', () => {
     expect(matched.nodes.map(n => n.entityId)).toEqual(['b']);
   });
 
+  it('编排失败并释放租约后保留最近核实的模型，不显示为正在负责或准备中', () => {
+    const snapshot = { changes: [
+      { id: 'a', title: '新增 clamp 和单元测试', lifecycle: 'managed', status: 'probable', claim: null,
+        model_name: 'gemini-4-neon', orchestration: { state: 'waiting_input', model_source: 'last_verified' } },
+      { id: 'b', title: '审查', lifecycle: 'managed', status: 'probable', model_name: 'gpt-5',
+        orchestration: { state: 'plan_review', model_source: 'current_verified' } },
+      { id: 'c', title: '建会话', lifecycle: 'managed', status: 'probable', model_name: null,
+        orchestration: { state: 'planning', model_source: 'unconfirmed' } },
+    ] };
+    const cards = buildCollaborationGraph(snapshot).nodes;
+    expect(cards.map(n => [n.headerLeft, n.headerRight])).toEqual([
+      ['最近 · gemini-4-neon', 'waiting_input'], ['gpt-5', 'plan_review'], ['模型待确认', 'planning'],
+    ]);
+    expect(buildCollaborationGraph(snapshot, [], { filterModel: 'gemini-4-neon' }).nodes).toHaveLength(1);
+  });
+
   it('fits all 100 shared-file tasks inside desktop and phone viewports', () => {
     const changes = Array.from({ length: 100 }, (_, i) => ({
       id: String(i), goal_id: 'g' + i, title: 'Task ' + i, created_by: 'm' + i,

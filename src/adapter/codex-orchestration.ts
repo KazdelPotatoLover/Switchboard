@@ -38,7 +38,7 @@ type SessionRuntimeState = {
 function extractFinalAgentText(turn: Turn): string {
   const messages = (turn.items ?? []).filter(item => item.type === 'agentMessage' && typeof item.text === 'string');
   if (messages.length === 0) return '';
-  return messages.map(m => m.text!).join('\n').trim();
+  return (messages.filter(m => m.phase === 'final_answer').at(-1) ?? messages.filter(m => m.phase !== 'commentary').at(-1))?.text?.trim() ?? '';
 }
 
 export class CodexAppServerAdapter implements AgentAdapter {
@@ -106,14 +106,36 @@ export class CodexAppServerAdapter implements AgentAdapter {
     };
   }
 
-  private async ensureClient(envStripKeys: string[] = []): Promise<CodexClient> {
+  private activeThread?: string;
+  private activeTurn?: string;
+  private finalMessage = '';
+
+  isolated() {
+    return new CodexAppServerAdapter({ providerId: this.providerId, binary: this.binary, args: this.args, env: this.extraEnv });
+  }
+
+  private async ensureClient(envStripKeys: string[] = [], options?: Partial<CreateSessionOptions>): Promise<CodexClient> {
     if (this.client && this.initialized) return this.client;
     await this.dispose();
+    options?.onPhase?.('startup');
     const client = new CodexClient(this.binary, {
       args: this.args,
       env: buildSanitizedChildEnv(envStripKeys, this.extraEnv),
     });
+    this.client = client;
     client.onNotification = (method, params) => {
+      if (this.client !== client || !this.activeThread || (params.threadId && params.threadId !== this.activeThread)
+        || (this.activeTurn && params.turnId && params.turnId !== this.activeTurn)) return;
+      if (method === 'item/started' || method === 'item/completed') {
+        const item = params.item as Record<string, unknown> | undefined;
+        if (item?.type === 'agentMessage' && method === 'item/completed' && typeof item.text === 'string' && item.phase !== 'commentary') {
+          this.finalMessage = item.text;
+        }
+        if (!item || !['commandExecution', 'mcpToolCall', 'fileChange', 'fileRead', 'dynamicToolCall'].includes(String(item.type))) return;
+        this.activeHandlers?.onEvent?.({ type: 'tool_call', timestamp: new Date().toISOString(), summary: 'Codex 工具事件',
+          data: { id: item.id, kind: item.type === 'fileRead' ? 'read' : 'other',
+            status: method === 'item/started' ? 'in_progress' : item.status === 'failed' ? 'failed' : 'completed' } });
+      }
       if (method === 'thread/tokenUsage/updated') {
         const total = (params.tokenUsage as { total?: Record<string, unknown> } | undefined)?.total;
         if (total) {
@@ -130,7 +152,7 @@ export class CodexAppServerAdapter implements AgentAdapter {
             summary: `tokens=${this.latestUsage.total_tokens ?? 'unknown'}`,
           });
         }
-      } else if (method === 'item/agentMessage/delta') {
+      } else if (method === 'item/agentMessage/delta' && typeof params.delta === 'string' && params.delta.trim()) {
         this.activeHandlers?.onEvent?.({
           timestamp: new Date().toISOString(),
           type: 'message_delta',
@@ -139,12 +161,16 @@ export class CodexAppServerAdapter implements AgentAdapter {
       }
     };
     try {
-      await client.initialize();
+      await client.spawned;
+      if (this.client !== client) throw new AdapterError('interrupted', '启动已取消');
+      options?.onPhase?.('initialize');
+      await client.initialize(options?.timing?.initialize_ms);
     } catch (err) {
-      await client.close().catch(() => {});
+      if (this.client === client) await this.dispose();
+      if (err instanceof Error && /timed out/.test(err.message)) throw new AdapterError('initialize_timeout', 'Codex 初始化超时', true);
       throw classifyAdapterError(err, 'protocol_error');
     }
-    this.client = client;
+    if (this.client !== client) throw new AdapterError('interrupted', '启动已取消');
     this.initialized = true;
     return client;
   }
@@ -186,7 +212,8 @@ export class CodexAppServerAdapter implements AgentAdapter {
   }
 
   async createSession(options: CreateSessionOptions): Promise<AdapterSessionHandle> {
-    const client = await this.ensureClient(options.env_strip_keys);
+    const client = await this.ensureClient(options.env_strip_keys, options);
+    options.onPhase?.('session');
     const sandboxMode = options.access_mode === 'read_only' ? 'read-only' : 'workspace-write';
     const baseInstructions = options.access_mode === 'read_only'
       ? [
@@ -203,8 +230,10 @@ export class CodexAppServerAdapter implements AgentAdapter {
         sandboxMode,
         model: options.requested_model,
         reasoningEffort: options.reasoning_effort,
+        timeoutMs: options.timing?.session_ms ?? 60000,
       });
     } catch (err) {
+      if (err instanceof Error && /timed out/.test(err.message)) throw new AdapterError('session_timeout', 'Codex 创建线程超时', true);
       throw classifyAdapterError(err, 'protocol_error');
     }
 
@@ -258,14 +287,17 @@ export class CodexAppServerAdapter implements AgentAdapter {
     if (!state) throw new AdapterError('protocol_error', `Codex session ${session.session_id} not found`);
 
     this.activeHandlers = handlers;
+    this.activeThread = session.session_id;
+    this.finalMessage = '';
     this.latestUsage = null;
     state.eventsCount = 0;
     const started = Date.now();
 
     try {
-      const turnId = await client.begin(session.session_id, input.prompt);
+      const turnId = await client.begin(session.session_id, input.prompt, input.timeout_ms);
+      this.activeTurn = turnId;
       state.activeTurnId = turnId;
-      const turn = await client.completed(turnId, input.timeout_ms);
+      const turn = await client.completed(turnId, Math.max(1, input.timeout_ms - (Date.now() - started)));
       state.activeTurnId = undefined;
 
       if (turn.status === 'interrupted') {
@@ -293,9 +325,12 @@ export class CodexAppServerAdapter implements AgentAdapter {
           false,
         );
       }
-      const text = extractFinalAgentText(turn);
+      const text = extractFinalAgentText(turn) || this.finalMessage.trim();
+      if (isCheckpointOnlyTurn({ ...turn, items: [{ type: 'agentMessage', text }] })) {
+        throw new AdapterError('invalid_output', '仅收到压缩检查点');
+      }
       if (!text) {
-        throw new AdapterError('invalid_output', 'Codex returned an empty response; refusing to treat as pass', false);
+        throw new AdapterError('empty_response', 'Codex 未返回最终消息', true);
       }
 
       return {
@@ -313,6 +348,8 @@ export class CodexAppServerAdapter implements AgentAdapter {
     } finally {
       state.activeTurnId = undefined;
       this.activeHandlers = undefined;
+      this.activeThread = this.activeTurn = undefined;
+      this.finalMessage = '';
     }
   }
 
@@ -332,14 +369,15 @@ export class CodexAppServerAdapter implements AgentAdapter {
   }
 
   async resumeSession(session: AdapterSessionHandle, options: Partial<CreateSessionOptions>): Promise<AdapterSessionHandle> {
-    const client = await this.ensureClient(options.env_strip_keys);
+    const client = await this.ensureClient(options.env_strip_keys, options);
+    options.onPhase?.('session');
     const accessMode = options.access_mode ?? session.access_mode;
     const sandboxMode = accessMode === 'read_only' ? 'read-only' : 'workspace-write';
     const cwd = options.cwd ?? session.cwd;
     const requestedModel = options.requested_model ?? session.requested_model;
 
     try {
-      await client.resume(session.session_id, cwd, { sandboxMode, model: requestedModel });
+      await client.resume(session.session_id, cwd, { sandboxMode, model: requestedModel, timeoutMs: options.timing?.session_ms ?? 60000 });
     } catch (err) {
       throw classifyAdapterError(err, 'protocol_error');
     }
@@ -382,6 +420,6 @@ export class CodexAppServerAdapter implements AgentAdapter {
     this.client = null;
     this.initialized = false;
     this.sessions.clear();
-    if (old) await old.close().catch(() => {});
+    if (old) await old.close();
   }
 }

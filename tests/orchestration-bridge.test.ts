@@ -39,6 +39,27 @@ describe('Bridge local orchestration tools (D1/D2/T06/T07/T10)', () => {
     }
   });
 
+  it('切换项目后不展示或接管前一身份的运行', async () => {
+    const dir = makeBridgeWorkspace(true);
+    process.env.SWITCHBOARD_ORCH_NO_SPAWN = '1';
+    const first = new SwitchboardStdioBridge({ cwd: dir, token: 'test-tok' });
+    try {
+      const start = await first.handleCallTool('switchboard_run_start', { change_id: randomUUID(), request_id: randomUUID() });
+      const run_id = (start.structuredContent?.data as { run_id: string }).run_id;
+      writeConnection(dir, { ...first.connection, project_id: randomUUID() }, { overwrite: true });
+      const next = new SwitchboardStdioBridge({ cwd: dir, token: 'test-tok' });
+      try {
+        expect((await next.handleCallTool('switchboard_run_status', { run_id })).isError).toBe(true);
+        expect(JSON.stringify(await next.handleCallTool('switchboard_run_status', {}))).not.toContain(run_id);
+        expect((await next.handleCallTool('switchboard_run_control', { run_id, action: 'cancel', expected_control_version: 1 })).isError).toBe(true);
+      } finally { await next.shutdown(); }
+    } finally {
+      delete process.env.SWITCHBOARD_ORCH_NO_SPAWN;
+      await first.shutdown();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('exposes local tools when enabled, handles start/dedup/status/control, and blocks subagent recursion', async () => {
     const dir = makeBridgeWorkspace(true);
     process.env.SWITCHBOARD_ORCH_NO_SPAWN = '1';

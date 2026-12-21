@@ -502,11 +502,30 @@ export class Management {
     }
   }
 
+  // Keep the board a projection, not a second source of execution truth. No private
+  // step artifacts, provider configuration, raw prompts or requested models are selected.
+  private async boardRuns(ids: string[], pid?: string) {
+    const r = t.workflowRuns;
+    const s = t.workflowSteps;
+    const runs = await this.db.selectDistinctOn([r.change_id], {
+      id: r.id, project: r.project_id, change: r.change_id, epoch: r.run_epoch,
+      state: r.state, executor: r.executor_session_id, updated: r.updated_at,
+    }).from(r).where(and(pid ? eq(r.project_id, pid) : eq(r.repo, this.actor.repo), inArray(r.change_id, ids)))
+      .orderBy(r.change_id, desc(r.started_at), desc(r.id));
+    const models = runs.length ? await this.db.selectDistinctOn([s.run_id], {
+      run: s.run_id, project: s.project_id, epoch: s.run_epoch, phase: s.phase, status: s.status, name: s.actual_model,
+    }).from(s).where(and(inArray(s.run_id, runs.map(run => run.id)), eq(s.model_verified, true),
+      sql`${s.actual_model} is not null and ${s.phase} <> 'testing' and ${s.runtime_kind} <> 'deterministic_process'`))
+      .orderBy(s.run_id, desc(s.run_epoch), desc(s.started_at), desc(s.attempt), desc(s.id)) : [];
+    const byRun = new Map(models.map(model => [model.run, model]));
+    return new Map(runs.map(run => [run.change, { ...run, model: byRun.get(run.id) }]));
+  }
+
   async workViews(changes: t.Change[]) {
     if (!changes.length) return [];
     const ids = changes.map(c => c.id);
     const pid = this.acctProjectId();
-    const [latestLeases, edges, duplicates] = await Promise.all([
+    const [latestLeases, edges, duplicates, boardRuns] = await Promise.all([
       this.db.selectDistinctOn([t.claims.change_id]).from(t.claims)
         .where(and(pid ? eq(t.claims.project_id, pid) : eq(t.claims.repo, this.actor.repo), inArray(t.claims.change_id, ids)))
         .orderBy(t.claims.change_id, desc(t.claims.epoch)),
@@ -514,6 +533,7 @@ export class Management {
         .innerJoin(t.changes, eq(t.changes.id, t.dependencies.depends_on_id))
         .where(and(pid ? eq(t.dependencies.project_id, pid) : undefined, inArray(t.dependencies.change_id, ids))),
       this.claimedDuplicates(ids, pid),
+      this.boardRuns(ids, pid),
     ]);
     const goalIds = [...new Set([...changes.map(c => c.goal_id), ...edges.map(e => e.work.goal_id)])];
     const goalRows = goalIds.length
@@ -542,6 +562,13 @@ export class Management {
       const g = goalById.get(c.goal_id)!;
       const lease = leaseByChange.get(c.id);
       const active = Boolean(lease && !lease.released_at && Date.parse(lease.expires_at) > nowMs && !closed(c.status));
+      const run = boardRuns.get(c.id);
+      const attached = run && run.project === c.project_id && c.status !== 'abandoned' &&
+        (!active || lease?.session_id === run.executor) &&
+        (!['failed', 'cancelled'].includes(run.state) || Date.parse(c.updated_at) <= Date.parse(run.updated));
+      const model = run?.model?.project === c.project_id ? run.model : undefined;
+      const current = active && run && model && model.epoch === run.epoch && model.status === 'running' &&
+        (model.phase === run.state || (model.phase === 'repairing' && run.state === 'implementing'));
       const dependencies = (edgesByChange.get(c.id) ?? []).map(e => ({
         change_id: e.work.id,
         title: e.work.title,
@@ -557,6 +584,13 @@ export class Management {
       ];
       return {
         ...c,
+        ...(attached ? {
+          model_name: model?.name ?? null,
+          orchestration: {
+            state: run.state, model_phase: model?.phase ?? null,
+            model_source: !model ? 'unconfirmed' : current ? 'current_verified' : 'last_verified',
+          },
+        } : {}),
         project_id: g.goal.project_id,
         dependencies,
         blocked_reasons,

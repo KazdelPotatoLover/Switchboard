@@ -227,6 +227,50 @@ async function handlePrompt(id, params) {
     }
   }
 
+  const fault = process.env.MOCK_ACP_FAULT;
+  const marker = process.env.MOCK_ACP_ONCE;
+  const planning = promptText.includes('PLAN_ARTIFACT');
+  if (fault && marker && !existsSync(marker) && planning && fault !== 'writer_eof') {
+    writeFileSync(marker, '1');
+    if (fault === 'exit') process.exit(17);
+    if (fault === 'tool_failed') {
+      send({ method: 'session/update', params: { sessionId: session.id, update: {
+        sessionUpdate: 'tool_call_update', toolCallId: 'read-1', kind: 'read', status: 'failed' } } });
+      return send({ id, result: { stopReason: 'end_turn' } });
+    }
+    if (fault === 'read_mutation') appendFileSync(resolve(session.cwd, 'src/app.ts'), '// unexpected');
+    if (fault === 'whitespace') {
+      for (let i = 0; i < 10; i++) {
+        send({ method: 'session/update', params: { sessionId: session.id, update: {
+          sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: ' ' } } } });
+        await new Promise(resolve => setTimeout(resolve, 55));
+      }
+    }
+    if (fault === 'eof') return send({ id, error: { message: 'stream reading error: unexpected EOF' } });
+    if (fault === 'empty') return send({ id, result: { stopReason: 'end_turn' } });
+    if (fault === 'denied') {
+      const permission = await requestClient('session/request_permission', {
+        sessionId: session.id, toolCall: { kind: 'execute', title: 'find .', toolCallId: 'denied' },
+        options: [{ optionId: 'allow', kind: 'allow_always' }, { optionId: 'deny', kind: 'reject_once' }],
+      });
+      if (permission.outcome.optionId !== 'deny') throw new Error('Shell must be rejected');
+      return send({ id, result: { stopReason: 'cancelled' } });
+    }
+    if (fault === 'silent') return;
+    if (fault === 'repeat' || fault === 'active') {
+      for (let i = 0; i < 10; i++) {
+        send({ method: 'session/update', params: { sessionId: session.id, update: {
+          sessionUpdate: 'tool_call', title: 'SECRET_TOOL_TITLE', kind: 'read', status: 'in_progress',
+          toolCallId: fault === 'repeat' ? 'same' : String(i),
+        } } });
+        await new Promise(resolve => setTimeout(resolve, 55));
+      }
+    }
+  }
+  if (fault === 'writer_eof' && !planning) {
+    appendFileSync(resolve(session.cwd, 'src/app.ts'), '// partial\n');
+    return send({ id, error: { message: 'unexpected EOF' } });
+  }
   // Optional permission check scenario
   if (scenario === 'request_write_permission' || scenario === 'request_shell_permission') {
     const permRes = await requestClient('session/request_permission', {
@@ -261,7 +305,7 @@ async function handlePrompt(id, params) {
   }
 
   // Optional file edit when running inside an integration worktree
-  if (process.env.MOCK_ACP_EDIT_FILE && process.env.MOCK_ACP_EDIT_CONTENT !== undefined) {
+  if (!planning && !promptText.includes('PARALLEL_SPLIT_ARTIFACT') && process.env.MOCK_ACP_EDIT_FILE && process.env.MOCK_ACP_EDIT_CONTENT !== undefined) {
     const isRepairPrompt = promptText.includes('Repair the verified issues');
     const content = isRepairPrompt && process.env.MOCK_ACP_REPAIR_EDIT_CONTENT !== undefined
       ? process.env.MOCK_ACP_REPAIR_EDIT_CONTENT
@@ -310,7 +354,7 @@ async function handlePrompt(id, params) {
   });
 }
 
-createInterface({ input: process.stdin }).on('line', (line) => {
+createInterface({ input: process.stdin }).on('line', async (line) => {
   if (!line.trim()) return;
   let msg;
   try {
@@ -346,6 +390,11 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       },
     });
   } else if (method === 'session/new') {
+    if (process.env.MOCK_ACP_FAULT === 'slow_once' && !existsSync(process.env.MOCK_ACP_ONCE)) {
+      writeFileSync(process.env.MOCK_ACP_ONCE, '1');
+      await new Promise(resolve => setTimeout(resolve, 400));
+    }
+    if (process.env.MOCK_ACP_SESSION_DELAY) await new Promise(resolve => setTimeout(resolve, Number(process.env.MOCK_ACP_SESSION_DELAY)));
     const sid = `acp-sess-${nextSession++}`;
     const session = { id: sid, cwd: params.cwd ?? process.cwd(), model: 'Gemini Neon', thoughtLevel: 'high' };
     sessions.set(sid, session);

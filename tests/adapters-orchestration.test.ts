@@ -89,6 +89,19 @@ describe('AntigravityACPAdapter (B1)', () => {
     }
   });
 
+  it('只读检查只允许单次访问安全路径，拒绝无目标、受保护文件和永久授权', () => {
+    const policy = { cwd: process.cwd(), accessMode: 'read_only' as const, allowedWritePaths: [], denyWritePaths: ['private'] };
+    const read = (paths: string[], kind = 'allow_once') => evaluatePermissionPolicy({
+      request_id: 'p', action: 'read', target_paths: paths, summary: '读取文件',
+      raw_options: [{ option_id: 'allow', label: '允许', kind }],
+    }, policy).decision;
+    expect(read(['src/adapter/codex.ts'])).toBe('allow_once');
+    for (const targets of [[], ['.env.local'], ['private/file'], ['../outside'], ['src/a.key'], ['src/file', '.git/config']]) {
+      expect(read(targets)).toBe('deny');
+    }
+    expect(read(['src/adapter/codex.ts'], 'allow_always')).toBe('deny');
+  });
+
   it('blocks recursive orchestration tool calls via permission policy (T06)', () => {
     const decision = evaluatePermissionPolicy(
       { request_id: 'r1', action: 'mcp_tool', tool_name: 'switchboard_run_start', summary: 'start nested run' },
@@ -181,7 +194,7 @@ describe('CodexAppServerAdapter (B2)', () => {
     for (const [scenario, expectedCode] of [
       ['attempt_write_in_readonly', 'permission_denied'],
       ['checkpoint_only', 'invalid_output'],
-      ['empty_response', 'invalid_output'],
+      ['empty_response', 'empty_response'],
       ['quota_exhausted', 'quota_exhausted'],
     ] as const) {
       const adapter = new CodexAppServerAdapter({

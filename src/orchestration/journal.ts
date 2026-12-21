@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { z } from 'zod';
-import { atomicWritePrivateFile } from '../client/connection.js';
+import { atomicWritePrivateFile, type ConnectionConfig } from '../client/connection.js';
 import { redact } from '../domain/contracts.js';
 import { WORKFLOW_RUN_STATES, WORKFLOW_TEMPLATES, type WorkflowRunState } from './types.js';
 
@@ -350,6 +350,15 @@ export function listLocalRunJournals(repoRoot: string): OrchestrationRunJournal[
     }
   }
   return results.sort((a, b) => b.started_at.localeCompare(a.started_at));
+}
+
+export function matchesRunConnection(journal: OrchestrationRunJournal, connection: ConnectionConfig): boolean {
+  // An accounts endpoint can move between proxies. Both the stable instance and the account
+  // binding must match; local mode has no stable instance and requires the exact URL.
+  if (journal.server_url !== connection.server_url && !(journal.instance_id && journal.user_id && journal.credential_id)) return false;
+  const keys = ['project_id', 'repo', 'member', 'instance_id', 'user_id', 'membership_id',
+    'credential_id', 'repo_binding_version'] as const;
+  return keys.every(key => journal[key] === connection[key]);
 }
 
 export function findActiveLocalRunForChange(repoRoot: string, changeId: string): OrchestrationRunJournal | null {

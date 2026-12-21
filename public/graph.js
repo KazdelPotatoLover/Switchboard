@@ -135,6 +135,7 @@ function shortFileName(file) {
 }
 
 export function modelLabel(record) {
+  if (record?.orchestration?.model_source === 'unconfirmed') return '模型待确认';
   return record?.model_name?.trim() || '模型未上报';
 }
 
@@ -317,7 +318,8 @@ export function buildCollaborationGraph(atlas, findings = [], options = {}) {
               ? 'violet'
               : 'active';
     let claimHint = modelLabel(c);
-    if (c.lifecycle === 'managed' && !['completed', 'abandoned'].includes(c.status)) {
+    if (c.orchestration?.model_source === 'last_verified') claimHint = '最近 · ' + claimHint;
+    if (!c.orchestration && c.lifecycle === 'managed' && !['completed', 'abandoned'].includes(c.status)) {
       if (c.claim) claimHint += ' 负责';
       else claimHint += c.claim_state === 'expired' ? ' · 租约过期' : ' · 未认领';
     }
@@ -330,7 +332,7 @@ export function buildCollaborationGraph(atlas, findings = [], options = {}) {
       hasOverlap: hasUncoordOverlap,
       hasCoordinatedOverlap: hasAnyOverlap && !hasUncoordOverlap,
       headerLeft: claimHint,
-      headerRight: waiting ? 'waiting' : blocked ? 'blocked' : c.status,
+      headerRight: c.orchestration?.state ?? (waiting ? 'waiting' : blocked ? 'blocked' : c.status),
       label: c.title,
       footer: shortScope(c.likely_scope, uncoordOverlapFiles, coordOverlapFiles),
       lines: wrapLines(c.title),

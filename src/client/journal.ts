@@ -34,6 +34,7 @@ export const outboxEntrySchema = z.object({
   state: z.enum(['queued', 'in_flight', 'acked', 'conflict']),
   attempts: z.number().int().min(0),
   last_error: z.string().optional(),
+  registered_change_id: z.uuid().optional(),
   created_at: z.string(),
   updated_at: z.string(),
 }).strict();
@@ -128,7 +129,8 @@ export function journalMatchesContext(loaded: BridgeJournal, expected: JournalId
   return true;
 }
 
-export function anonymousBacklog(cwd: string, current: BridgeJournal): string[] {
+export function anonymousBacklog(cwd: string, current: BridgeJournal,
+  match: (candidate: BridgeJournal) => boolean = j => pendingOutbox(j).length > 0): string[] {
   const dir = resolve(cwd, BRIDGE_JOURNALS_RELATIVE_DIR);
   if (!existsSync(dir)) return [];
   const ids: string[] = [];
@@ -147,7 +149,7 @@ export function anonymousBacklog(cwd: string, current: BridgeJournal): string[] 
     if (!file.endsWith('.json') || file === current.client_id + '.json') continue;
     try {
       const j = bridgeJournalSchema.parse(JSON.parse(readFileSync(join(dir, file), 'utf8')));
-      if (j.anonymous && file === j.client_id + '.json' && journalMatchesContext(j, expected) && pendingOutbox(j).length) {
+      if (j.anonymous && file === j.client_id + '.json' && journalMatchesContext(j, expected) && match(j)) {
         ids.push(j.client_id);
       }
     } catch { /* An unrelated unreadable journal cannot safely be replayed. */ }
@@ -224,6 +226,22 @@ export function loadOrCreateJournal(
   };
   saveJournal(cwd, fresh);
   return fresh;
+}
+
+// Match only an acknowledged conversation registration, never an executor or a peer's lease.
+// Legacy journals lack registered_change_id; the server must still verify participation.
+export function matchesRegistration(journal: BridgeJournal, tool: string, args: Record<string, unknown>): boolean {
+  if (!journal.anonymous || !journal.session_id || (args.session_id && args.session_id !== journal.session_id)) return false;
+  if (args.project_id && args.project_id !== journal.project_id) return false;
+  return journal.outbox.some(entry => {
+    if (entry.tool !== 'switchboard_begin_work' || entry.state !== 'acked') return false;
+    if (tool === 'switchboard_begin_work') {
+      return !!args.intent_key && !!args.conversation_key && args.intent_key === entry.args.intent_key &&
+        args.conversation_key === entry.args.conversation_key;
+    }
+    if (!args.change_id || !args.session_id) return false;
+    return !entry.registered_change_id || entry.registered_change_id === args.change_id;
+  });
 }
 
 export function saveJournal(cwd: string, journal: BridgeJournal): string {

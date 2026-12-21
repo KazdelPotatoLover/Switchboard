@@ -95,6 +95,15 @@
       "allow_fallback": false
     }
   },
+  "resilience": {
+    "startup_ms": 10000,
+    "initialize_ms": 30000,
+    "session_ms": 60000,
+    "first_response_ms": 120000,
+    "idle_ms": 90000,
+    "max_retries": 2,
+    "backoff_ms": 2000
+  },
   "budgets": {
     "max_minutes": 30,
     "max_model_tasks": 8,

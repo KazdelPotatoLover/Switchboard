@@ -5,6 +5,7 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readConnection } from '../client/connection.js';
 import { canonical } from '../domain/contracts.js';
+import { recoveryAdvice } from './model-step.js';
 import { buildInitialScopePolicy, loadOrchestrationConfig, sanitizeConfigForWeb, type OrchestrationConfig } from './config.js';
 import {
   enqueueRunControlCommand,
@@ -14,6 +15,8 @@ import {
   listLocalRunJournals,
   loadControlQueue,
   loadRunJournal,
+  lockRunJournal,
+  matchesRunConnection,
   markControlCommandOutcome,
   saveRunJournal,
   type OrchestrationRunJournal,
@@ -88,7 +91,14 @@ export function launchLocalOrchestrationRun(
   if (isOrchestrationSubagentProcess()) {
     throw new Error('POLICY_BLOCKED: Subagents are forbidden from starting recursive orchestration runs');
   }
+  // Serialize the entire deduplication + seed operation across independent bridge processes.
+  const unlock = lockRunJournal(input.cwd, 'start');
+  try { return seedLocalRun(input, opts); } finally { unlock(); }
+}
+
+function seedLocalRun(input: LocalRunStartInput, opts: { spawnWorker?: boolean; token?: string; configOverride?: OrchestrationConfig }) {
   const config = opts.configOverride ?? loadOrchestrationConfig(input.cwd, input.config_path);
+  const conn = existsSync(resolve(input.cwd, '.switchboard/connection.json')) ? readConnection(input.cwd) : null;
   if (!config.enabled) {
     throw new Error('ORCHESTRATION_DISABLED: Local orchestration is disabled. Enable it in .switchboard/orchestration.json first.');
   }
@@ -109,6 +119,7 @@ export function launchLocalOrchestrationRun(
   // F1: Request-ID idempotency & parameter conflict check across existing runs
   const existingByReq = listLocalRunJournals(input.cwd).find(j => j.start_request_id === input.request_id);
   if (existingByReq) {
+    if (conn && !matchesRunConnection(existingByReq, conn)) throw new Error('IDENTITY_MISMATCH');
     if (existingByReq.start_params_hash && existingByReq.start_params_hash !== paramsHash) {
       throw new Error(`IDEMPOTENCY_CONFLICT: request_id ${input.request_id} was already used with different start parameters`);
     }
@@ -123,6 +134,7 @@ export function launchLocalOrchestrationRun(
   // Single active run guard per change
   const active = findActiveLocalRunForChange(input.cwd, input.change_id);
   if (active) {
+    if (conn && !matchesRunConnection(active, conn)) throw new Error('IDENTITY_MISMATCH');
     return {
       run_id: active.run_id,
       status: active.state,
@@ -137,7 +149,6 @@ export function launchLocalOrchestrationRun(
     if (!config.models[profile]) throw new Error(`VALIDATION_ERROR: Unknown model_profile "${profile}" in role_overrides`);
   }
 
-  const conn = existsSync(resolve(input.cwd, '.switchboard/connection.json')) ? readConnection(input.cwd) : null;
   const runId = randomUUID();
   const nowIso = new Date().toISOString();
 
@@ -229,9 +240,9 @@ export function launchLocalOrchestrationRun(
   };
 }
 
-export function getLocalRunStatus(cwd: string, runId?: string, sinceSeq = 0) {
+export function getLocalRunStatus(cwd: string, runId?: string, sinceSeq = 0, connection?: ReturnType<typeof readConnection>) {
   if (!runId) {
-    const runs = listLocalRunJournals(cwd);
+    const runs = listLocalRunJournals(cwd).filter(run => !connection || matchesRunConnection(run, connection));
     return {
       runs: runs.slice(0, 20).map(r => ({
         run_id: r.run_id,
@@ -252,11 +263,26 @@ export function getLocalRunStatus(cwd: string, runId?: string, sinceSeq = 0) {
     };
   }
   const journal = loadRunJournal(cwd, runId);
+  if (journal && connection && !matchesRunConnection(journal, connection)) throw new Error('IDENTITY_MISMATCH');
   if (!journal) throw new Error(`RUN_NOT_FOUND: Run ${runId} was not found in local journals`);
   const config = loadOrchestrationConfig(cwd);
   const controls = loadControlQueue(cwd, runId);
+  const active = journal.steps.filter(s => s.status === 'running' && s.run_epoch === journal.run_epoch);
+  const latest = journal.steps.at(-1);
+  const progress = (s: OrchestrationRunJournal['steps'][number]) => ({
+    step_id: s.id, phase: s.phase, role: s.role, status: s.status,
+    actual_model: s.model_verified ? s.actual_model : null,
+    observed_activity: s.artifact_summary.activity ?? null,
+    last_activity_at: s.artifact_summary.last_activity_at ?? null,
+    observed_at: s.artifact_summary.observed_at ?? s.completed_at ?? s.started_at,
+    elapsed_ms: s.duration_ms ?? Math.max(0, Date.now() - Date.parse(s.started_at)),
+    last_retry: s.artifact_summary.last_retry ?? null,
+    failure_code: s.failure_code, suggestion: s.failure_code ? recoveryAdvice(s.failure_code) : null,
+  });
   return {
     run_id: journal.run_id,
+    progress: (active.length ? active : latest ? [latest] : []).map(progress),
+    retries: journal.events.filter(e => e.event_type === 'step.retry').map(e => ({ ...e.payload, at: e.created_at })),
     project_id: journal.project_id,
     change_id: journal.change_id,
     template: journal.template,

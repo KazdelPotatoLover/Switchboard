@@ -32,6 +32,7 @@ import {
   type RunControlCommand,
   type RunStepRecord,
 } from './journal.js';
+import { executeModelStep } from './model-step.js';
 import { detectParallelScopeOverlaps } from './parallel.js';
 import { executeParallelWaves } from './parallel-runner.js';
 import {
@@ -191,7 +192,7 @@ export class OrchestrationEngine {
 
   private checkBudget(journal: OrchestrationRunJournal, startedMs: number, baseElapsedMs: number, needsModelTask = false): string | null {
     journal.budget_usage.elapsed_ms = baseElapsedMs + (Date.now() - startedMs);
-    if (journal.budget_usage.elapsed_ms > this.config.budgets.max_minutes * 60_000) {
+    if (journal.budget_usage.elapsed_ms >= this.config.budgets.max_minutes * 60_000) {
       return `Budget exceeded: max_minutes (${this.config.budgets.max_minutes}m) reached`;
     }
     if (needsModelTask && journal.budget_usage.model_tasks >= this.config.budgets.max_model_tasks) {
@@ -830,7 +831,6 @@ export class OrchestrationEngine {
     cwd: string;
     prompt: string;
     schema: Parameters<typeof extractAndParseStructuredJson<T>>[1];
-    schemaHint: string;
     startedMs: number;
     baseElapsedMs: number;
     candidateSha?: string | null;
@@ -886,122 +886,126 @@ export class OrchestrationEngine {
     saveRunJournal(params.repoRoot, params.journal);
     await this.safeSync(params.journal, step);
 
-    const activeKey = `${stepId}`;
-    let session: AdapterSessionHandle | null = null;
+    const activeKey = stepId;
+    const worker = params.subtaskId && (adapter instanceof AntigravityACPAdapter || adapter instanceof CodexAppServerAdapter)
+      ? adapter.isolated() : adapter;
+    let session: AdapterSessionHandle | undefined;
+    let lastSaved = 0;
+    let lastPublished = 0;
+    let lastActivity: string | null = null;
+    let lastRetry: { reason: string; retry: number; delay_ms: number } | undefined;
+    let publishing: Promise<void> | undefined;
+    let publishError: unknown;
+    const elapsed = () => params.baseElapsedMs + Date.now() - params.startedMs;
+    const persist = () => {
+      params.journal.budget_usage.elapsed_ms = elapsed();
+      saveRunJournal(params.repoRoot, params.journal);
+    };
+    const effectiveWritePaths = params.allowedWritePaths ?? params.journal.allowed_write_paths;
+    const isWriter = roleCfg.access_mode === 'workspace_write';
+    const publish = () => {
+      if (!this.reporter || publishing || publishError) return;
+      lastPublished = Date.now();
+      publishing = this.safeSync(params.journal, { ...step }).catch(err => { publishError = err; })
+        .finally(() => { publishing = undefined; });
+    };
+    // Accounting snapshots are not model activity. Persist elapsed time even during silent waits.
+    const accounting = setInterval(() => {
+      if (step.status !== 'running') return;
+      try { persist(); publish(); } catch (err) { publishError = err; }
+    }, 5000);
+    accounting.unref();
     this.busy = true;
     try {
-      const effectiveWritePaths = params.allowedWritePaths ?? params.journal.allowed_write_paths;
-      session = await adapter.createSession({
-        role: params.roleId,
-        cwd: params.cwd,
-        access_mode: roleCfg.access_mode,
-        requested_model: modelCfg.model_id,
-        reasoning_effort: modelCfg.reasoning_effort,
-        allowed_write_paths: effectiveWritePaths,
-        deny_write_paths: params.denyWritePaths ?? this.config.workspace.deny_write_paths,
-        project_id: params.journal.project_id,
-        run_id: params.journal.run_id,
+      const { result, data } = await executeModelStep({
+        adapter: worker, config: this.config, started: stepStartMs,
+        workflowDeadline: params.startedMs + this.config.budgets.max_minutes * 60000 - params.baseElapsedMs,
+        options: {
+          role: params.roleId, cwd: params.cwd, access_mode: roleCfg.access_mode,
+          requested_model: modelCfg.model_id, reasoning_effort: modelCfg.reasoning_effort,
+          allowed_write_paths: effectiveWritePaths, deny_write_paths: params.denyWritePaths ?? this.config.workspace.deny_write_paths,
+          project_id: params.journal.project_id, run_id: params.journal.run_id,
+        },
+        prompt: params.prompt, schema: params.schema,
+        verifyRetry: async () => {
+          if (!this.reporter) return;
+          const current = await this.reporter.inspectRun({ runId: params.journal.run_id, changeId: params.journal.change_id });
+          if (current.goal.definition_version !== step.input_version || current.change.definition_version !== step.task_definition_version ||
+            !current.run || current.run.run_epoch !== step.run_epoch || ['cancelled', 'failed', 'completed'].includes(current.run.state)) {
+            throw new AdapterError('policy_blocked', '运行或需求版本已变化，禁止重发');
+          }
+        },
+        check: mode => {
+          if (this.fatalFenceError || this.liveControlSignal || this.livePolicyViolation || publishError) {
+            throw new AdapterError('interrupted', '已停止调度');
+          }
+          if (mode === 'running') return;
+          const issue = this.checkBudget(params.journal, params.startedMs, params.baseElapsedMs, true);
+          if (issue) throw new AdapterError('quota_exhausted', issue);
+          if (isWriter && this.transientUnreachable) throw new AdapterError('policy_blocked', '服务端不可达');
+          if (mode === 'retry') return;
+          if (isWriter && (this.defaultConfigPath || params.journal.config_path || existsSync(resolveOrchestrationConfigPath(params.repoRoot)))) {
+            const latest = loadLatestWorkspaceScopePolicy(params.repoRoot, params.journal.config_path ?? this.defaultConfigPath);
+            if (!latest.ok || effectiveWritePaths.some(path => !intersectWriteScopes(effectiveWritePaths,
+              latest.policy.allowed_write_paths, latest.policy.deny_write_paths).includes(path)) ||
+              latest.policy.deny_write_paths.some(p => !(params.denyWritePaths ?? this.config.workspace.deny_write_paths).includes(p))) {
+              throw new AdapterError('policy_blocked', '写权限已变化，请重新核对工作范围');
+            }
+          }
+          params.journal.budget_usage.model_tasks++;
+          persist();
+        },
+        onSession: handle => {
+          session = handle;
+          this.activeAdapters.set(activeKey, { adapter: worker, session, isWriter, allowedWritePaths: [...effectiveWritePaths] });
+          params.journal.provider_sessions[[params.phase, params.attempt, params.subtaskId ?? ''].join(':')] = handle.session_id;
+          step.actual_model = session.actual_model;
+          step.model_verified = session.model_verified;
+        },
+        onStopUnconfirmed: () => { this.stopUnconfirmed = true; },
+        onUpdate: update => {
+          const now = Date.now();
+          const firstActivity = update.effective && lastActivity === null;
+          if (update.effective) lastActivity = new Date(now).toISOString();
+          if (update.retry) lastRetry = { retry: update.retry, reason: update.reason!, delay_ms: update.delay_ms! };
+          const previous = step.artifact_summary.activity;
+          const status = { activity: update.activity, last_activity_at: lastActivity, last_retry: lastRetry ?? null,
+            observed_at: new Date(now).toISOString(), elapsed_ms: now - stepStartMs };
+          step.artifact_summary = status;
+          const important = firstActivity || ['retry','permission_denied','tool_failed','waiting'].includes(update.activity);
+          if (important || (update.effective && previous !== update.activity && now - lastSaved >= 250)) {
+            appendRunEvent(params.journal, update.retry ? 'step.retry' : 'step.activity', 'local_executor', {
+              step_id: stepId, phase: step.phase, ...update, last_activity_at: lastActivity,
+            });
+          }
+          if (!important && now - lastSaved < 1000) return;
+          lastSaved = now;
+          persist();
+          if (important || now - lastPublished >= 3000) publish();
+        },
       });
-      this.activeAdapters.set(activeKey, {
-        adapter,
-        session,
-        isWriter: roleCfg.access_mode === 'workspace_write',
-        allowedWritePaths: [...effectiveWritePaths],
-      });
-      params.journal.provider_sessions[`${params.phase}:${params.attempt}:${params.subtaskId ?? ''}`] = session.session_id;
-
-      const maxRepairs = this.config.budgets.max_format_repairs_per_step;
-      let currentPrompt = params.prompt;
-      let lastError = '';
-      let lastResult: Awaited<ReturnType<AgentAdapter['runTask']>> | null = null;
-
-      for (let formatAttempt = 0; formatAttempt <= maxRepairs; formatAttempt++) {
-        if (this.fatalFenceError) throw this.fatalFenceError;
-        if (this.liveControlSignal || this.livePolicyViolation) {
-          step.status = 'interrupted';
-          step.duration_ms = Date.now() - stepStartMs;
-          step.completed_at = new Date().toISOString();
-          saveRunJournal(params.repoRoot, params.journal);
-          await this.safeSync(params.journal, step).catch(() => {});
-          return {
-            ok: false,
-            step,
-            reason: this.livePolicyViolation ?? 'Interrupted by user control',
-            errorCode: this.livePolicyViolation ? 'policy_blocked' : 'interrupted',
-          };
-        }
-        const bErr = this.checkBudget(params.journal, params.startedMs, params.baseElapsedMs, true);
-        if (bErr) throw new AdapterError('quota_exhausted', bErr, false);
-        params.journal.budget_usage.model_tasks += 1;
-        saveRunJournal(params.repoRoot, params.journal);
-
-        lastResult = await adapter.runTask(session, {
-          prompt: currentPrompt,
-          timeout_ms: this.config.budgets.step_timeout_seconds * 1000,
-          output_schema_hint: params.schemaHint,
-        });
-
-        step.actual_model = lastResult.actual_model;
-        step.model_verified = lastResult.model_verified;
-        step.usage = lastResult.usage ? { ...lastResult.usage } : null;
-
-        // F4 + R21: Late model response after cancel/pause/correct, live policy violation, or fatal fence MUST be discarded!
-        if (lastResult.status === 'interrupted' || this.liveControlSignal || this.livePolicyViolation || this.fatalFenceError) {
-          step.status = 'interrupted';
-          step.duration_ms = Date.now() - stepStartMs;
-          step.completed_at = new Date().toISOString();
-          appendRunEvent(params.journal, 'step.interrupted', 'local_executor', { step_id: step.id, phase: step.phase });
-          saveRunJournal(params.repoRoot, params.journal);
-          await this.safeSync(params.journal, step).catch(() => {});
-          return {
-            ok: false,
-            step,
-            reason: this.livePolicyViolation ?? 'Step interrupted',
-            errorCode: this.livePolicyViolation ? 'policy_blocked' : 'interrupted',
-          };
-        }
-
-        const parsed = extractAndParseStructuredJson(lastResult.final_text, params.schema);
-        if (parsed.ok) {
-          step.status = 'completed';
-          step.artifact_summary = parsed.data as Record<string, unknown>;
-          step.duration_ms = Date.now() - stepStartMs;
-          step.completed_at = new Date().toISOString();
-          appendRunEvent(params.journal, 'step.completed', 'local_executor', {
-            step_id: step.id,
-            phase: step.phase,
-            attempt: step.attempt,
-            actual_model: step.actual_model,
-            model_verified: step.model_verified,
-            duration_ms: step.duration_ms,
-          });
-          saveRunJournal(params.repoRoot, params.journal);
-          await this.safeSync(params.journal, step);
-          return { ok: true, data: parsed.data, step };
-        }
-
-        lastError = parsed.error;
-        if (formatAttempt < maxRepairs) {
-          currentPrompt = `Your previous output did not conform to the required JSON schema (${lastError}). Return ONLY a valid JSON object matching:\n${params.schemaHint}`;
-        }
-      }
-
-      step.status = 'failed';
-      step.failure_code = 'invalid_output';
-      step.failure_message = `Structured JSON validation failed after format repair: ${lastError}`;
+      clearInterval(accounting);
+      await publishing;
+      if (publishError) throw publishError;
+      if (this.liveControlSignal || this.livePolicyViolation || this.fatalFenceError) throw new AdapterError('interrupted', '结果已失效');
+      step.actual_model = result.actual_model;
+      step.model_verified = result.model_verified;
+      step.usage = result.usage ? { ...result.usage } : null;
+      step.status = 'completed';
+      step.artifact_summary = data as Record<string, unknown>;
       step.duration_ms = Date.now() - stepStartMs;
       step.completed_at = new Date().toISOString();
-      appendRunEvent(params.journal, 'step.failed', 'local_executor', {
-        step_id: step.id,
-        phase: step.phase,
-        failure_code: step.failure_code,
-        failure_message: step.failure_message,
+      appendRunEvent(params.journal, 'step.completed', 'local_executor', {
+        step_id: step.id, phase: step.phase, attempt: step.attempt, actual_model: step.actual_model,
+        model_verified: step.model_verified, duration_ms: step.duration_ms, last_activity_at: lastActivity, last_retry: lastRetry ?? null,
       });
-      saveRunJournal(params.repoRoot, params.journal);
+      persist();
       await this.safeSync(params.journal, step);
-      return { ok: false, step, reason: step.failure_message, errorCode: 'invalid_output' };
+      return { ok: true, data, step };
     } catch (err) {
-      const classified = err instanceof AdapterError ? err : new AdapterError('unknown', err instanceof Error ? err.message : String(err));
+      clearInterval(accounting);
+      await publishing;
+      const classified = err instanceof AdapterError ? err : new AdapterError('unknown', '步骤异常，检查执行器状态和工作树');
       step.status = classified.code === 'interrupted' ? 'interrupted' : 'failed';
       step.failure_code = classified.code;
       step.failure_message = classified.message;
@@ -1019,7 +1023,8 @@ export class OrchestrationEngine {
     } finally {
       this.activeAdapters.delete(activeKey);
       this.busy = this.activeAdapters.size > 0;
-      if (session) await adapter.closeSession(session).catch(() => {});
+      if (session) await worker.closeSession(session).catch(() => {});
+      if (worker !== adapter) await worker.dispose();
     }
   }
 
@@ -2327,6 +2332,7 @@ export class OrchestrationEngine {
       };
 
       const checkFenceOrControl = async (): Promise<'continue' | 'replan' | { stop: { journal: OrchestrationRunJournal; delivery: DeliveryReportArtifact } }> => {
+        if (this.stopUnconfirmed) return { stop: await pauseForUser('无法确认进程树已停止，请检查执行器', 'recovery_required') };
         if (this.fatalFenceError) {
           return { stop: await pauseForUser(`Execution authority lost: ${this.fatalFenceError.message}`, 'recovery_required') };
         }
@@ -2336,6 +2342,9 @@ export class OrchestrationEngine {
           return { stop: await pauseForUser(reason, 'waiting_input') };
         }
         const ctrl = await this.applyControlIfNeeded(repoRoot, journal!, requirement, lease, getLatestWorkspacePolicy);
+        if (ctrl === 'continue' && this.checkBudget(journal!, startedMs, baseElapsedMs)) {
+          return { stop: await pauseForUser('workflow_timeout: max_minutes') };
+        }
         if (ctrl === 'paused' || ctrl === 'cancelled' || ctrl === 'cancelling' || ctrl === 'completed' || ctrl === 'recovery_required' || ctrl === 'waiting_input') {
           const delivery = this.buildDeliveryReport(journal!, lastChangedFiles, lastTestReport, lastAudit, implArtifacts);
           journal!.delivery_report = delivery;
@@ -2403,7 +2412,6 @@ export class OrchestrationEngine {
                 cwd: currentWorktree.worktree_path,
                 prompt: planPrompt,
                 schema: planArtifactSchema,
-                schemaHint: '{ summary, steps, expected_files, risks, verification_plan, referenced_feedback_ids, open_questions }',
                 startedMs,
                 baseElapsedMs,
               });
@@ -2442,7 +2450,6 @@ export class OrchestrationEngine {
               cwd: currentWorktree.worktree_path,
               prompt: reviewPrompt,
               schema: planReviewArtifactSchema,
-              schemaHint: '{ verdict, summary, issues, questions_for_user }',
               startedMs,
               baseElapsedMs,
             });
@@ -2568,7 +2575,6 @@ export class OrchestrationEngine {
                 cwd: currentWorktree.worktree_path,
                 prompt: splitPrompt,
                 schema: parallelSplitArtifactSchema,
-                schemaHint: '{ summary, subtasks, integration_notes }',
                 startedMs,
                 baseElapsedMs,
               });
@@ -2634,7 +2640,6 @@ export class OrchestrationEngine {
                   cwd: subCwd,
                   prompt: subPrompt,
                   schema: implementationArtifactSchema,
-                  schemaHint: '{ summary, changed_files_claimed, unresolved_items, used_feedback, recommended_test_ids, addressed_issue_ids }',
                   startedMs,
                   baseElapsedMs,
                   allowedWritePaths,
@@ -2746,7 +2751,6 @@ export class OrchestrationEngine {
               cwd: currentWorktree.worktree_path,
               prompt: implPrompt,
               schema: implementationArtifactSchema,
-              schemaHint: '{ summary, changed_files_claimed, unresolved_items, used_feedback, recommended_test_ids, addressed_issue_ids }',
               startedMs,
               baseElapsedMs,
               candidateSha: journal.candidate_sha,
@@ -2875,9 +2879,13 @@ export class OrchestrationEngine {
             completed_at: null,
           };
           journal.steps.push(testStep);
+          saveRunJournal(repoRoot, journal);
+          await this.safeSync(journal, testStep);
 
           const abortCtrl = new AbortController();
           this.activeTestAbort = abortCtrl;
+          const remainingMs = this.config.budgets.max_minutes * 60000 - baseElapsedMs - (Date.now() - startedMs);
+          const budgetTimer = setTimeout(() => abortCtrl.abort(), Math.max(1, remainingMs));
           let testReport: TestReportArtifact;
           const runPromise = runApprovedTestCommands({
             worktreePath: currentWorktree.worktree_path,
@@ -2906,6 +2914,7 @@ export class OrchestrationEngine {
             if (postAbort === 'replan') continue mainLoop;
             return await pauseForUser(`Local tests interrupted: ${msg}`, this.stopUnconfirmed ? 'recovery_required' : 'waiting_input');
           } finally {
+            clearTimeout(budgetTimer);
             this.activeTestAbort = null;
             this.activeTestPromise = null;
           }
@@ -3031,7 +3040,6 @@ export class OrchestrationEngine {
             cwd: currentWorktree.worktree_path,
             prompt: auditPrompt,
             schema: auditArtifactSchema,
-            schemaHint: '{ verdict, reviewed_sha, summary, issues, resolved_previous_issue_ids, questions_for_user }',
             startedMs,
             baseElapsedMs,
             candidateSha: diffInfo.head_sha,

@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import type { ConnectionConfig } from '../client/connection.js';
+import { modelNameSchema } from '../domain/contracts.js';
 import type { OrchestrationRunJournal, RunStepRecord } from './journal.js';
 import type { DeliveryReportArtifact, RequirementSnapshot, TestReportArtifact, WorkflowTemplateName } from './types.js';
 
@@ -1119,6 +1120,8 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
     }
 
     const totalIterations = Math.max(1, currentBatches.length, priorBatches.length);
+    const confirmedModel = step?.model_verified && step.phase !== 'testing' && step.runtime_kind !== 'deterministic_process'
+      ? modelNameSchema.safeParse(step.actual_model).data : undefined;
 
     for (let b = 0; b < totalIterations; b++) {
       const batch = currentBatches[b] ?? [];
@@ -1143,6 +1146,7 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
         delivery_summary: journal.delivery_report,
         // Section 6.4: Preserve the step's TRUE original run_epoch (NEVER strip it and overwrite into current epoch!)
         ...(isLast && step ? { step: { ...step } } : {}),
+        ...(isLast && confirmedModel && step?.run_epoch === journal.run_epoch ? { model_name: confirmedModel } : {}),
         ...(priorBatch.length ? {
           prior_events: priorBatch.map(e => ({
             run_epoch: e.run_epoch,

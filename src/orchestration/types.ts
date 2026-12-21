@@ -52,6 +52,16 @@ export const ADAPTER_ERROR_CODES = [
   'permission_denied',
   'protocol_error',
   'invalid_output',
+  'empty_response',
+  'stream_eof',
+  'tool_failed',
+  'startup_timeout',
+  'initialize_timeout',
+  'session_timeout',
+  'first_response_timeout',
+  'idle_timeout',
+  'step_timeout',
+  'workflow_timeout',
   'timeout',
   'interrupted',
   'process_crashed',
@@ -171,6 +181,8 @@ export type AdapterSessionHandle = {
 };
 
 export type CreateSessionOptions = {
+  timing?: Pick<import('./config.js').Resilience, 'startup_ms' | 'initialize_ms' | 'session_ms'>;
+  onPhase?: (phase: 'startup' | 'initialize' | 'session') => void;
   role: string;
   cwd: string;
   access_mode: AccessMode;
@@ -450,9 +462,10 @@ export function extractAndParseStructuredJson<T>(rawText: string, schema: z.ZodT
       const parsed: unknown = JSON.parse(candidate);
       const checked = schema.safeParse(parsed);
       if (checked.success) return { ok: true, data: checked.data };
-      lastError = checked.error.issues.map(i => `${i.path.join('.') || '(root)'}: ${i.message}`).join('; ');
-    } catch (err) {
-      lastError = err instanceof Error ? err.message : String(err);
+      lastError = checked.error.issues.slice(0, 6).map(i => i.path.join('.') + ': ' + i.code).join('; ');
+    } catch {
+      // Avoid exposing model text from JSON.parse exceptions.
+      continue;
     }
   }
   return { ok: false, error: lastError };

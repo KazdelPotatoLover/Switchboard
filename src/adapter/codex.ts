@@ -1,13 +1,14 @@
 import { modelNameSchema } from '../domain/contracts.js';
 import { execFile, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createInterface } from 'node:readline';
+import { once } from 'node:events';
 import { promisify } from 'node:util';
 import { realpath } from 'node:fs/promises';
 import { spawnInProcessGroup, terminateProcessTree } from '../orchestration/process-tree.js';
 
 type Rpc = { id?: number | string; method?: string; params?: Record<string, unknown>; result?: Record<string, unknown>; error?: { message: string } };
 export type ToolSpec = { name: string; description?: string; inputSchema: Record<string, unknown> };
-export type Turn = { id: string; status: string; items?: { type: string; text?: string }[]; error?: unknown };
+export type Turn = { id: string; status: string; items?: { type: string; text?: string; phase?: string }[]; error?: unknown };
 export function isCheckpointOnlyTurn(turn: Turn) {
   const messages = turn.items?.filter(item => item.type === 'agentMessage' && item.text?.trim()) ?? [];
   return messages.length > 0 && messages.every(item => /^Conversation compacted\. Continue from the encrypted checkpoint\./.test(item.text!.trim()));
@@ -17,6 +18,7 @@ export type CodexClientOptions = {
   env?: NodeJS.ProcessEnv;
 };
 export type CodexThreadOptions = {
+  timeoutMs?: number;
   sandboxMode?: 'workspace-write' | 'read-only';
   model?: string;
   reasoningEffort?: string;
@@ -47,6 +49,7 @@ export class CodexClient {
   }
   get pid() { return this.process.pid; }
   private failure?: Error;
+  readonly spawned: Promise<unknown>;
   private serial = 0;
   private pending = new Map<number, { resolve: (r: Record<string, unknown>) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
   private turns = new Map<string, Turn>();
@@ -58,6 +61,9 @@ export class CodexClient {
       stdio: 'pipe',
       ...(options.env ? { env: options.env } : {}),
     }) as ChildProcessWithoutNullStreams;
+    this.spawned = once(this.process, 'spawn');
+    void this.spawned.catch(() => {});
+    this.process.stdin.on('error', e => this.fail(e));
     this.process.stderr.on('data', () => {}); // Never persist raw client stderr or inference payloads.
     createInterface({ input: this.process.stdout }).on('line', line => {
       try { void this.receive(JSON.parse(line) as Rpc).catch(() => this.fail(new Error('Codex protocol handler failed'))); } catch { this.fail(new Error('Invalid Codex protocol response')); }
@@ -103,8 +109,8 @@ export class CodexClient {
       this.pending.set(id, { resolve, reject, timer }); this.send({ id, method, params });
     });
   }
-  async initialize() {
-    await this.request('initialize', { clientInfo: { name: 'switchboard', version: '0.1.0' }, capabilities: { experimentalApi: true } });
+  async initialize(timeout = 30000) {
+    await this.request('initialize', { clientInfo: { name: 'switchboard', version: '0.1.0' }, capabilities: { experimentalApi: true } }, timeout);
     this.send({ method: 'initialized', params: {} });
   }
   async start(cwd: string, tools: ToolSpec[] = [], instructions = '', options: CodexThreadOptions = {}) {
@@ -117,7 +123,7 @@ export class CodexClient {
       ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
       developerInstructions: instructions,
       ...(tools.length > 0 ? { dynamicTools: tools.map(t => ({ ...t, description: t.description ?? t.name, type: 'function' })) } : {}),
-    });
+    }, options.timeoutMs);
     this.rememberModel(r);
     return (r.thread as { id: string }).id;
   }
@@ -129,13 +135,14 @@ export class CodexClient {
       approvalPolicy: 'never',
       ...perms,
       ...(options.model ? { model: options.model } : {}),
-    }));
+    }, options.timeoutMs));
   }
-  async begin(threadId: string, text: string) {
-    const r = await this.request('turn/start', { threadId, input: [{ type: 'text', text }] }); return (r.turn as Turn).id;
+  async begin(threadId: string, text: string, timeout?: number) {
+    const r = await this.request('turn/start', { threadId, input: [{ type: 'text', text }] }, timeout); return (r.turn as Turn).id;
   }
   async completed(turnId: string, timeout = 180000) {
     const existing = this.turns.get(turnId); if (existing) return existing;
+    if (this.failure) throw this.failure;
     return new Promise<Turn>((resolve, reject) => {
       const timer = setTimeout(() => { this.waiters.set(turnId, (this.waiters.get(turnId) ?? []).filter(w => w.timer !== timer)); reject(new Error('Codex turn completion timed out')); }, timeout);
       this.waiters.set(turnId, [...(this.waiters.get(turnId) ?? []), { resolve, reject, timer }]);

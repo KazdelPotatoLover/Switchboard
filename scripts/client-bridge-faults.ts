@@ -250,6 +250,9 @@ try {
   const first = await spawnBridgeClient(anonymous);
   activeClients.push(first.client);
   await first.client.listTools();
+  const original = { conversation_key: randomUUID(), intent_key: randomUUID(), title: 'Restore feedback', objective: 'Keep one change', acceptance: ['Once'] };
+  type Registered = { change: { id: string }; goal: { id: string }; session_id: string };
+  const registered = await call<Registered>(first.client, 'switchboard_begin_work', original);
   faultMode = 'offline';
   const queued = await call<{ queued: boolean }>(first.client, 'switchboard_begin_work', {
     conversation_key: randomUUID(), intent_key: randomUUID(), title: 'Offline restart',
@@ -261,6 +264,20 @@ try {
   const next = await spawnBridgeClient(anonymous);
   activeClients.push(next.client);
   await next.client.listTools();
+  const note = { change_id: registered.change.id, session_id: registered.session_id, request_id: randomUUID(),
+    content: 'Planner did not finish', reason: 'timeout', conditions: 'pilot', basis: 'agent_hypothesis', disposition: 'failed' };
+  const foreign = await next.client.callTool({ name: 'switchboard_record_feedback', arguments: { ...note, request_id: randomUUID(), session_id: workB.session_id } });
+  assert(foreign.isError, 'Cannot borrow a peer session');
+  const result = await call<{ finding: { id: string } }>(next.client, 'switchboard_record_feedback', note);
+  const again = await call<{ finding: { id: string } }>(next.client, 'switchboard_record_feedback', note);
+  assert.equal(again.finding.id, result.finding.id);
+  await call(next.client, 'switchboard_get_context', { change_id: registered.change.id, session_id: registered.session_id });
+  const same = await call<Registered>(next.client, 'switchboard_begin_work', original);
+  assert.equal(same.goal.id, registered.goal.id);
+  assert.equal(same.change.id, registered.change.id);
+  assert.equal(same.session_id, registered.session_id);
+  const findings = await service.readFindings(human, { scope: 'change', change_id: registered.change.id });
+  assert.equal(findings.findings.filter(f => f.content === note.content).length, 1);
   const recovered = await service.project(human, proj.id);
   assert.equal(recovered.goals.filter(g => g.title === 'Offline restart').length, 1);
   assert.equal(recovered.goals.find(g => g.title === 'Offline restart')?.model_name, 'bridge-fixture');

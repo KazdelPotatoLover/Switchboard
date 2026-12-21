@@ -1,6 +1,7 @@
 import { execFile, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { createInterface } from 'node:readline';
+import { once } from 'node:events';
 import { promisify } from 'node:util';
 import { spawnInProcessGroup, terminateProcessTree } from '../orchestration/process-tree.js';
 import {
@@ -137,9 +138,14 @@ export class AntigravityACPAdapter implements AgentAdapter {
     };
   }
 
-  private async ensureProcess(envStripKeys: string[] = []): Promise<void> {
+  isolated() {
+    return new AntigravityACPAdapter({ providerId: this.providerId, binary: this.binary, args: this.args, env: this.extraEnv });
+  }
+
+  private async ensureProcess(envStripKeys: string[] = [], options?: Partial<CreateSessionOptions>): Promise<void> {
     if (this.proc && this.initialized && !this.failure) return;
     await this.dispose();
+    options?.onPhase?.('startup');
     this.failure = null;
 
     const child = spawnInProcessGroup(this.binary, this.args, {
@@ -150,13 +156,15 @@ export class AntigravityACPAdapter implements AgentAdapter {
     child.stderr.on('data', () => {
       // Never persist raw stderr or potential token/inference output.
     });
-    child.on('error', err => this.failAll(classifyAdapterError(err, 'cli_not_installed')));
+    child.stdin.on('error', err => { if (this.proc === child) this.failAll(classifyAdapterError(err, 'process_crashed')); });
+    child.on('error', err => { if (this.proc === child) this.failAll(classifyAdapterError(err, 'cli_not_installed')); });
     child.on('exit', code => {
+      if (this.proc !== child) return;
       this.failAll(new AdapterError('process_crashed', `Antigravity ACP process exited with code ${code ?? 'signal'}`, true));
     });
 
     createInterface({ input: child.stdout }).on('line', line => {
-      if (!line.trim()) return;
+      if (this.proc !== child || !line.trim()) return;
       try {
         const msg = JSON.parse(line) as JsonRpcMessage;
         void this.handleMessage(msg).catch(err => this.failAll(classifyAdapterError(err, 'protocol_error')));
@@ -165,11 +173,14 @@ export class AntigravityACPAdapter implements AgentAdapter {
       }
     });
 
+    await once(child, 'spawn');
+    if (this.proc !== child) throw new AdapterError('interrupted', '启动已取消');
+    options?.onPhase?.('initialize');
     const initRes = await this.rpc('initialize', {
       protocolVersion: 1,
       clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
       clientInfo: { name: 'switchboard', version: '0.1.0' },
-    }, 15000);
+    }, options?.timing?.initialize_ms ?? 30000);
     const caps = (initRes.agentCapabilities ?? {}) as { loadSession?: boolean };
     this.supportsLoadSession = Boolean(caps.loadSession);
     this.initialized = true;
@@ -198,7 +209,8 @@ export class AntigravityACPAdapter implements AgentAdapter {
       const id = ++this.serial;
       const timer = setTimeout(() => {
         this.pending.delete(id);
-        rejectReq(new AdapterError('timeout', `ACP ${method} timed out after ${timeoutMs}ms`, true));
+        const code = method === 'initialize' ? 'initialize_timeout' : method === 'session/prompt' ? 'timeout' : 'session_timeout';
+        rejectReq(new AdapterError(code, 'ACP ' + method + ' 超时', true));
       }, timeoutMs);
       this.pending.set(id, { resolve: resolveReq, reject: rejectReq, timer });
       try {
@@ -255,6 +267,7 @@ export class AntigravityACPAdapter implements AgentAdapter {
         const content = (update.content ?? {}) as { type?: string; text?: string };
         if (content.type === 'text' && typeof content.text === 'string') {
           state.messageBuffer.push(content.text);
+          if (!content.text.trim()) return;
           this.emit(state, {
             timestamp: new Date().toISOString(),
             type: 'message_delta',
@@ -265,8 +278,8 @@ export class AntigravityACPAdapter implements AgentAdapter {
         this.emit(state, {
           timestamp: new Date().toISOString(),
           type: 'tool_call',
-          summary: String(update.title ?? update.toolCallId ?? 'tool_call'),
-          data: { status: update.status, kind: update.kind },
+          summary: 'ACP 工具事件',
+          data: { id: update.toolCallId, status: update.status, kind: mapAcpToolKind(update.kind) },
         });
       } else if (updateType === 'config_option_update' && Array.isArray(update.configOptions)) {
         state.configOptions = update.configOptions as AcpConfigOption[];
@@ -303,8 +316,8 @@ export class AntigravityACPAdapter implements AgentAdapter {
       this.emit(state, {
         timestamp: new Date().toISOString(),
         type: 'permission_request',
-        summary: req.summary,
-        data: { action: req.action, target_paths: req.target_paths },
+        summary: '权限请求',
+        data: { action: req.action, id: req.request_id },
       });
     }
 
@@ -323,7 +336,7 @@ export class AntigravityACPAdapter implements AgentAdapter {
       this.emit(state, {
         timestamp: new Date().toISOString(),
         type: 'permission_decision',
-        summary: `${decision.decision}: ${decision.reason}`,
+        summary: decision.decision + ': ' + req.action,
         data: { action: req.action, decision: decision.decision },
       });
     }
@@ -410,11 +423,12 @@ export class AntigravityACPAdapter implements AgentAdapter {
   }
 
   async createSession(options: CreateSessionOptions): Promise<AdapterSessionHandle> {
-    await this.ensureProcess(options.env_strip_keys);
+    await this.ensureProcess(options.env_strip_keys, options);
+    options.onPhase?.('session');
     const res = await this.rpc('session/new', {
       cwd: options.cwd,
       mcpServers: [], // Subagents never inherit Switchboard orchestration MCP servers
-    }, 20000);
+    }, options.timing?.session_ms ?? 60000);
     const sessionId = String(res.sessionId ?? '');
     if (!sessionId) throw new AdapterError('protocol_error', 'ACP session/new did not return a sessionId');
     const configOptions = (Array.isArray(res.configOptions) ? res.configOptions : []) as AcpConfigOption[];
@@ -454,7 +468,7 @@ export class AntigravityACPAdapter implements AgentAdapter {
       sessionId: session.session_id,
       configId: modelConfigId,
       value: modelId,
-    }, 15000);
+    }, state.options.timing?.session_ms ?? 60000);
 
     const updatedOptions = (Array.isArray(res.configOptions) ? res.configOptions : state.configOptions) as AcpConfigOption[];
     state.configOptions = updatedOptions;
@@ -477,7 +491,9 @@ export class AntigravityACPAdapter implements AgentAdapter {
           sessionId: session.session_id,
           configId: thoughtOpt.id,
           value: reasoningEffort,
-        }, 15000).catch(() => { /* reasoning effort is optional when unsupported */ });
+        }, state.options.timing?.session_ms ?? 60000).catch(err => {
+          if (!(err instanceof AdapterError) || err.code !== 'protocol_error') throw err;
+        });
       }
     }
 
@@ -561,7 +577,8 @@ export class AntigravityACPAdapter implements AgentAdapter {
   }
 
   async resumeSession(session: AdapterSessionHandle, options: Partial<CreateSessionOptions>): Promise<AdapterSessionHandle> {
-    await this.ensureProcess(options.env_strip_keys);
+    await this.ensureProcess(options.env_strip_keys, options);
+    options.onPhase?.('session');
     if (!this.supportsLoadSession) {
       throw new AdapterError('unsupported_operation', 'Antigravity ACP server does not advertise loadSession capability', false);
     }
@@ -569,7 +586,7 @@ export class AntigravityACPAdapter implements AgentAdapter {
       sessionId: session.session_id,
       cwd: options.cwd ?? session.cwd,
       mcpServers: [],
-    }, 20000);
+    }, options.timing?.session_ms ?? 60000);
     const configOptions = (Array.isArray(res.configOptions) ? res.configOptions : []) as AcpConfigOption[];
     const actualModel = this.readCurrentModel(configOptions);
     const mergedOptions: CreateSessionOptions = {
@@ -612,6 +629,7 @@ export class AntigravityACPAdapter implements AgentAdapter {
     this.initialized = false;
     this.sessions.clear();
     if (!child) return;
+    this.failAll(new AdapterError('interrupted', 'ACP 进程关闭'));
     try { child.stdin.end(); } catch { /* ignore */ }
     const { confirmedStopped } = await terminateProcessTree(child, { graceMs: 600, hardKillMs: 1500 });
     if (!confirmedStopped) {

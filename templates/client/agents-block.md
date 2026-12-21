@@ -16,8 +16,9 @@
   6. 普通工程实现分歧通过 `switchboard_propose_decision` / `switchboard_review_decision` 协商；若涉及改变用户明确需求边界，回到当前对话向用户澄清。
 - 多模型协同模式（仅用户明确要求“用协同模式 / 让多模型协同”且本地桥接启用时使用）：
   1. 先调用 `switchboard_begin_work` 登记目标与未认领工作（**不要**提前认领主租约），再调用本地工具 `switchboard_run_start` 传入 `change_id` 与模板（默认 `standard`，可选 `quick_fix` / `audit_only` / `parallel_split`）。
-  2. 一旦委派给本地执行器，**立即停止在本对话直接修改代码**，避免与执行器重复写入；通过 `switchboard_run_status` 查询阶段、实际模型、测试与审计进展，并在原对话汇报候选分支与结果。
+  2. 委派后停止直接改代码。保留 `run_id`；在客户端支持等待时，间隔查询 `switchboard_run_status`，直至交付、停止或需要用户决定。等待响应和退避由执行器自行推进，不要为此重复启动或要求用户说“继续”。只汇报 `progress` 中观测到的活动、实际模型、重试原因和剩余预算。交付时附候选分支、SHA、测试与审计结果。
   3. 用户在原对话发出控制指令时映射为明确操作：「暂停/继续/取消」→ `switchboard_run_control(pause|resume|cancel)`；「换 Hydrogen/Helium 实现」→ `switchboard_run_control(switch_role_model)`；「只改前端 / 换个方向 / 补充约束」→ 先同步 `switchboard_update_intent` 或 `switchboard_record_feedback`，再调用 `switchboard_run_control(correct)` 使旧方案/测试/审计失效并重算。
   4. 被编排的子 Agent 严禁递归调用 `switchboard_run_start` 或 `switchboard_run_control`。直接 HTTP MCP 模式无本地桥接时，提示用户通过本机 `npm run orch` 启动或控制，不声称可远程操控本机进程。
+  5. 对话重连后用原 `run_id` 查询状态，用原 `change_id` 与对话的 `session_id` 读取上下文或补发反馈，重发同一反馈用原 `request_id`。执行器会话不代表对话身份。身份不匹配或旧桥接仍在使用时停止写入，说明冲突；不要借用同伴会话或代领旧租约。
 - 能力边界（直接 HTTP 模式）：Switchboard MCP 不会自动监听聊天消息，上述登记、续租和反馈同步依赖本会话遵守规则；若服务不可达，不要阻塞正常编码，但向用户说明本次未完成共享查重与同步，恢复后补查。
 <!-- SWITCHBOARD:MANAGED:END -->
