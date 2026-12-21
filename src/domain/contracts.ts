@@ -83,6 +83,8 @@ export const schemas = {
     error_fingerprints: z.array(text.max(200)).max(20).default([]),
     mode: z.enum(['propose', 'claim']).optional(), task_acceptance: z.array(text.max(500)).min(1).max(30).optional(),
     goal_criteria_indices: z.array(z.number().int().min(0)).min(1).max(30).optional(), depends_on_change_ids: z.array(id).max(50).default([]),
+    workflow_run_id: id.optional(),
+    subtask_id: z.string().trim().min(1).max(64).optional(),
   }).strict(),
   switchboard_get_context: z.object({ change_id: id.optional(), session_id: id.optional(), goal_id: id.optional() }).strict().refine(d => Boolean(d.goal_id) !== Boolean(d.change_id) && (!d.change_id || Boolean(d.session_id)), 'Use goal_id or change_id with session_id'),
   switchboard_report_progress: z.object({ ...mutation,
@@ -166,7 +168,7 @@ export const schemas = {
     kind: findingKind.optional(), cursor: z.string().max(300).optional(), limit: z.number().int().min(1).max(50).default(20) }).strict(),
   switchboard_report_run: z.object({
     ...mutation,
-    operation: z.enum(['register', 'inspect', 'resume', 'update', 'complete']),
+    operation: z.enum(['register', 'inspect', 'resume', 'update', 'complete', 'attach_memory_session']),
     run_id: id,
     change_id: id,
     session_id: id.optional(),
@@ -194,6 +196,7 @@ export const schemas = {
     delivery_summary: z.record(z.string(), z.unknown()).nullable().optional(),
     step: z.object({
       id: id.optional(),
+      run_epoch: z.number().int().positive().optional(),
       phase: z.enum(['intake', 'planning', 'plan_review', 'implementing', 'integrating', 'testing', 'code_review', 'repairing', 'finalizing']),
       attempt: z.number().int().positive(),
       subtask_id: z.string().max(64).default(''),

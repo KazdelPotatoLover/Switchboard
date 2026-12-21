@@ -559,6 +559,45 @@ export class CollaborationService {
           throw new DomainError('VALIDATION_ERROR', 'Use managed task mode');
         }
         const session = await management.session(data.session_id, data.agent_type, project.id);
+        let boundRunId: string | null = null;
+        if (data.workflow_run_id !== undefined || data.subtask_id !== undefined) {
+          if (!data.workflow_run_id || !data.subtask_id) {
+            throw new DomainError('VALIDATION_ERROR', 'Subtask provenance requires both workflow_run_id and subtask_id');
+          }
+          if (data.existing_change_id || !data.mode) {
+            throw new DomainError('VALIDATION_ERROR', 'Subtask provenance can only be established when creating a new managed subtask');
+          }
+          const [parentRun] = await db.select().from(t.workflowRuns).where(and(
+            eq(t.workflowRuns.id, data.workflow_run_id),
+            eq(t.workflowRuns.project_id, project.id),
+          ));
+          if (!parentRun) {
+            throw new DomainError('RUN_NOT_FOUND', 'Parent workflow run was not found in this project', 404);
+          }
+          if (parentRun.goal_id !== goal.id) {
+            throw new DomainError('FORBIDDEN', 'Parent workflow run does not belong to this goal', 403);
+          }
+          if (parentRun.template !== 'parallel_split') {
+            throw new DomainError('FORBIDDEN', 'Only parallel_split workflow runs may create bound subtasks', 403);
+          }
+          if (['completed', 'cancelled', 'failed'].includes(parentRun.state)) {
+            throw new DomainError('RUN_TERMINAL', `Parent workflow run is already in terminal state "${parentRun.state}"`, 409);
+          }
+          const isRunInitiator = actor.account
+            ? (!parentRun.initiator_user_id || parentRun.initiator_user_id === actor.account.user_id)
+            : parentRun.initiator_member === actor.member;
+          if (!isRunInitiator) {
+            throw new DomainError('FORBIDDEN', 'Only the parent workflow run initiator may create bound subtasks', 403);
+          }
+          const [existingSub] = await db.select().from(t.workflowRunSubtasks).where(and(
+            eq(t.workflowRunSubtasks.run_id, parentRun.id),
+            eq(t.workflowRunSubtasks.subtask_id, data.subtask_id),
+          ));
+          if (existingSub && existingSub.status !== 'abandoned') {
+            throw new DomainError('CONFLICT', `Subtask "${data.subtask_id}" is already bound to workflow run ${parentRun.id}`, 409);
+          }
+          boundRunId = parentRun.id;
+        }
         let change: t.Change;
         if (data.existing_change_id) {
           if (data.mode === 'propose') throw new DomainError('VALIDATION_ERROR', 'Propose creates a new task');
@@ -585,9 +624,36 @@ export class CollaborationService {
             task_acceptance: data.task_acceptance ?? [],
             goal_criteria_indices: data.goal_criteria_indices ?? [],
             goal_definition_version: goal.definition_version,
+            parent_run_id: boundRunId,
           }).returning();
           if (!created) throw new Error('Missing change');
           change = created;
+          if (boundRunId && data.subtask_id) {
+            const ts = now();
+            await db.insert(t.workflowRunSubtasks).values({
+              id: randomUUID(),
+              project_id: project.id,
+              run_id: boundRunId,
+              change_id: change.id,
+              subtask_id: data.subtask_id,
+              worker_session_id: session.id,
+              status: 'bound',
+              subtask_sha: null,
+              integrated_sha: null,
+              created_at: ts,
+              updated_at: ts,
+            }).onConflictDoUpdate({
+              target: [t.workflowRunSubtasks.run_id, t.workflowRunSubtasks.subtask_id],
+              set: {
+                change_id: change.id,
+                worker_session_id: session.id,
+                status: 'bound',
+                subtask_sha: null,
+                integrated_sha: null,
+                updated_at: ts,
+              },
+            });
+          }
         }
         if (change.lifecycle === 'managed') {
           management.criteria(change.goal_criteria_indices, goal);

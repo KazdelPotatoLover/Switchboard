@@ -26,7 +26,7 @@ function stripLocalSensitiveFields(value: unknown): unknown {
   if (value && typeof value === 'object') {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      if (['worktree_path', 'binary', 'binary_path', 'api_key_env', 'journal_path', 'socket_path'].includes(k)) {
+      if (['worktree_path', 'binary', 'binary_path', 'api_key_env', 'journal_path', 'socket_path', 'config_path'].includes(k)) {
         continue;
       }
       out[k] = stripLocalSensitiveFields(v);
@@ -262,7 +262,7 @@ export class OrchestrationDomain {
       return { run, change, goal };
     }
 
-    // ---- LOAD & FENCE EXISTING RUN (resume / update / complete) ----
+    // ---- LOAD & FENCE EXISTING RUN (attach_memory_session / resume / update / complete) ----
     const [existing] = await this.db.select().from(t.workflowRuns).where(and(
       eq(t.workflowRuns.id, rawInput.run_id),
       eq(t.workflowRuns.project_id, projectId),
@@ -270,6 +270,28 @@ export class OrchestrationDomain {
     ));
     if (!existing) throw new DomainError('RUN_NOT_FOUND', 'Workflow run was not found in this project', 404);
     this.assertInitiator(existing);
+
+    // Section 6.3: Allow the initiating actor of an already-completed workflow run to attach a verified
+    // reconciliation session strictly to THIS run's change_id (and NO other change!) to flush unsynced findings/feedback.
+    if (rawInput.operation === 'attach_memory_session') {
+      if (!rawInput.session_id) {
+        throw new DomainError('VALIDATION_ERROR', 'attach_memory_session requires an owned session_id', 400);
+      }
+      if (existing.state !== 'completed') {
+        throw new DomainError('INVALID_TRANSITION', `attach_memory_session is only allowed for completed workflow runs (current state="${existing.state}")`, 409);
+      }
+      await this.db.insert(t.changeSessions).values({
+        project_id: projectId,
+        change_id: change.id,
+        session_id: rawInput.session_id,
+      }).onConflictDoNothing();
+      await this.db.update(t.sessions).set({ last_seen_at: nowIso }).where(eq(t.sessions.id, rawInput.session_id));
+      await publish(this.db, this.actor, 'workflow.memory_session_attached', existing.id, {
+        change_id: change.id,
+        session_id: rawInput.session_id,
+      }, this.clock);
+      return { run: existing, change_id: change.id, session_id: rawInput.session_id, attached: true };
+    }
 
     if (rawInput.operation !== 'resume' && rawInput.run_epoch < existing.run_epoch) {
       throw new DomainError(
@@ -306,15 +328,22 @@ export class OrchestrationDomain {
       if (rawInput.prior_events?.length) {
         await this.appendPriorEpochEvents(projectId, existing, rawInput.run_epoch, rawInput.prior_events, nowIso);
       }
-      // If resuming a finalizing run whose previous executor exited after network drop (NEVER recovery_required!),
-      // release ONLY the previous executor session's stale claim on this change so the new epoch can immediately reclaim & reconcile.
+      // Section 6.2: ONLY trust authoritative SERVER state (`existing.state === 'finalizing'`), NEVER client-claimed `rawInput.state`!
+      // NEVER release leases for `recovery_required` or active writing states (`implementing`/`code_review`/etc.).
+      // When handing over a server-confirmed `finalizing` run to a new epoch, also stop the prior executor runtime
+      // atomically so the old session is strictly fenced out and can never act as a concurrent writer.
       if (
-        existing.state !== 'recovery_required' &&
-        (existing.state === 'finalizing' || rawInput.state === 'finalizing') &&
+        existing.state === 'finalizing' &&
         existing.executor_session_id &&
         existing.executor_session_id !== rawInput.session_id &&
         change.lifecycle === 'managed'
       ) {
+        await this.db.update(t.runtimes)
+          .set({ state: 'stopped' })
+          .where(and(
+            eq(t.runtimes.project_id, projectId),
+            eq(t.runtimes.session_id, existing.executor_session_id),
+          ));
         await this.db.update(t.claims)
           .set({ released_at: nowIso, release_reason: 'epoch_resumed' })
           .where(and(
@@ -409,13 +438,6 @@ export class OrchestrationDomain {
       if (!rawInput.session_id) {
         throw new DomainError('VALIDATION_ERROR', 'Active workflow updates and completion require session_id', 400);
       }
-      if (rawInput.operation === 'complete' && existing.executor_session_id && rawInput.session_id !== existing.executor_session_id) {
-        throw new DomainError(
-          'STALE_SESSION',
-          `Session ${rawInput.session_id} does not own run epoch ${existing.run_epoch} (owned by ${existing.executor_session_id})`,
-          409,
-        );
-      }
       // Managed non-audit_only changes MUST present a valid primary lease during active execution
       // (during parallel_split implementing wave, subtasks own individual leases while coordinator releases primary lease)
       const needsPrimaryLease =
@@ -430,7 +452,10 @@ export class OrchestrationDomain {
       }
     }
 
-    // Section 7.1: Authoritative subtask-to-run binding for parallel_split runs
+    // Section 7.1 + Round 4 Section 6.1: Authoritative subtask-to-run binding verification.
+    // Bindings MUST be established at creation time via `switchboard_start_work(workflow_run_id, subtask_id)`.
+    // Ordinary run updates may ONLY advance status/SHAs of an ALREADY bound subtask owned by THIS run
+    // and may NEVER fabricate bindings onto independent changes or swap `change_id`.
     if (rawInput.subtask_binding) {
       if (existing.template !== 'parallel_split') {
         throw new DomainError('FORBIDDEN', 'Subtask bindings are only permitted for parallel_split workflow runs', 403);
@@ -439,54 +464,70 @@ export class OrchestrationDomain {
       if (sb.change_id === change.id) {
         throw new DomainError('VALIDATION_ERROR', 'Subtask binding cannot reference the parent change itself', 400);
       }
-      const subChange = await this.verifyChangeAccess(sb.change_id);
-      if (subChange.goal_id !== change.goal_id) {
-        throw new DomainError('FORBIDDEN', `Subtask change ${sb.change_id} does not belong to goal ${change.goal_id}`, 403);
-      }
-      // Prevent hijacking a subtask already bound to another non-terminal run
-      const otherBindings = await this.db.select({
-        binding: t.workflowRunSubtasks,
-        runState: t.workflowRuns.state,
-      })
-        .from(t.workflowRunSubtasks)
-        .innerJoin(t.workflowRuns, eq(t.workflowRuns.id, t.workflowRunSubtasks.run_id))
-        .where(and(
-          eq(t.workflowRunSubtasks.project_id, projectId),
-          eq(t.workflowRunSubtasks.change_id, sb.change_id),
-        ));
-      const conflict = otherBindings.find(
-        row => row.binding.run_id !== existing.id && !TERMINAL_STATES.includes(row.runState as (typeof TERMINAL_STATES)[number]),
-      );
-      if (conflict) {
-        throw new DomainError('FORBIDDEN', `Subtask change ${sb.change_id} is already bound to active run ${conflict.binding.run_id}`, 409);
-      }
-
       const [existingBinding] = await this.db.select().from(t.workflowRunSubtasks).where(and(
+        eq(t.workflowRunSubtasks.project_id, projectId),
         eq(t.workflowRunSubtasks.run_id, existing.id),
         eq(t.workflowRunSubtasks.subtask_id, sb.subtask_id),
       ));
-      if (existingBinding) {
-        await this.db.update(t.workflowRunSubtasks).set({
-          change_id: sb.change_id,
-          status: sb.status,
-          subtask_sha: sb.subtask_sha !== undefined ? sb.subtask_sha : existingBinding.subtask_sha,
-          integrated_sha: sb.integrated_sha !== undefined ? sb.integrated_sha : existingBinding.integrated_sha,
-          updated_at: nowIso,
-        }).where(eq(t.workflowRunSubtasks.id, existingBinding.id));
-      } else {
-        await this.db.insert(t.workflowRunSubtasks).values({
-          id: randomUUID(),
-          project_id: projectId,
-          run_id: existing.id,
-          change_id: sb.change_id,
-          subtask_id: sb.subtask_id,
-          status: sb.status,
-          subtask_sha: sb.subtask_sha ?? null,
-          integrated_sha: sb.integrated_sha ?? null,
-          created_at: nowIso,
-          updated_at: nowIso,
-        });
+      if (!existingBinding) {
+        throw new DomainError(
+          'FORBIDDEN',
+          `Subtask "${sb.subtask_id}" has no authoritative run binding; create subtasks via switchboard_start_work with workflow_run_id and subtask_id`,
+          403,
+        );
       }
+      if (existingBinding.change_id !== sb.change_id) {
+        throw new DomainError(
+          'FORBIDDEN',
+          `Cannot replace bound change_id for subtask "${sb.subtask_id}" (bound to ${existingBinding.change_id}, received ${sb.change_id})`,
+          403,
+        );
+      }
+      const subChange = await this.verifyChangeAccess(sb.change_id);
+      if (subChange.goal_id !== change.goal_id || subChange.parent_run_id !== existing.id) {
+        throw new DomainError('FORBIDDEN', `Subtask change ${sb.change_id} is not authoritatively owned by workflow run ${existing.id}`, 403);
+      }
+
+      const activeSubClaim = await this.management.currentClaim(subChange.id, projectId);
+      const hasLiveSubClaim = Boolean(activeSubClaim && Date.parse(activeSubClaim.expires_at) > this.clock().getTime());
+
+      if (sb.status === 'verifying') {
+        if (subChange.status !== 'verifying') {
+          throw new DomainError('INVALID_TRANSITION', `Subtask change ${sb.change_id} must be in status="verifying" before marking binding verifying (current="${subChange.status}")`, 409);
+        }
+        if (hasLiveSubClaim) {
+          throw new DomainError('LEASE_CONFLICT', `Subtask change ${sb.change_id} still has an active lease; release lease before marking verifying`, 409);
+        }
+        if (!sb.subtask_sha && !existingBinding.subtask_sha) {
+          throw new DomainError('VALIDATION_ERROR', 'Marking subtask binding verifying requires subtask_sha', 400);
+        }
+      } else if (sb.status === 'integrated') {
+        if (!['verifying', 'integrated'].includes(existingBinding.status)) {
+          throw new DomainError('INVALID_TRANSITION', `Subtask "${sb.subtask_id}" must reach verifying before integrated (current="${existingBinding.status}")`, 409);
+        }
+        if (subChange.status !== 'verifying') {
+          throw new DomainError('INVALID_TRANSITION', `Subtask change ${sb.change_id} must be in status="verifying" before integration (current="${subChange.status}")`, 409);
+        }
+        if (hasLiveSubClaim) {
+          throw new DomainError('LEASE_CONFLICT', `Subtask change ${sb.change_id} still has an active lease and cannot be marked integrated`, 409);
+        }
+        const resolvedSubSha = sb.subtask_sha ?? existingBinding.subtask_sha;
+        const resolvedIntSha = sb.integrated_sha ?? existingBinding.integrated_sha;
+        if (!resolvedSubSha || !resolvedIntSha) {
+          throw new DomainError('VALIDATION_ERROR', 'Marking subtask binding integrated requires both subtask_sha and integrated_sha', 400);
+        }
+      } else if (sb.status === 'abandoned') {
+        if (hasLiveSubClaim && activeSubClaim?.session_id !== rawInput.session_id) {
+          throw new DomainError('LEASE_CONFLICT', `Subtask change ${sb.change_id} has an active lease held by another session`, 409);
+        }
+      }
+
+      await this.db.update(t.workflowRunSubtasks).set({
+        status: sb.status,
+        subtask_sha: sb.subtask_sha !== undefined ? sb.subtask_sha : existingBinding.subtask_sha,
+        integrated_sha: sb.integrated_sha !== undefined ? sb.integrated_sha : existingBinding.integrated_sha,
+        updated_at: nowIso,
+      }).where(eq(t.workflowRunSubtasks.id, existingBinding.id));
     }
 
     // R07: When cancelling a run (including offline cancel after pause/crash), release any active claim held by its executor session
@@ -512,13 +553,17 @@ export class OrchestrationDomain {
       ? await this.appendFencedEvents(projectId, existing, rawInput.run_epoch, rawInput.events, nowIso)
       : existing.last_event_seq;
 
-    // Upsert step record SCOPED TO run_epoch so newer epochs NEVER overwrite historical epoch steps!
+    // Upsert step record SCOPED TO run_epoch so newer epochs NEVER overwrite historical epoch steps (Section 6.4)!
     let savedStep: t.WorkflowStepRow | undefined;
     if (rawInput.step) {
       const s = rawInput.step;
+      const stepEpoch = s.run_epoch ?? rawInput.run_epoch;
+      if (stepEpoch > rawInput.run_epoch) {
+        throw new DomainError('VALIDATION_ERROR', `Step run_epoch (${stepEpoch}) cannot exceed current run_epoch (${rawInput.run_epoch})`, 400);
+      }
       const [foundStep] = await this.db.select().from(t.workflowSteps).where(and(
         eq(t.workflowSteps.run_id, existing.id),
-        eq(t.workflowSteps.run_epoch, rawInput.run_epoch),
+        eq(t.workflowSteps.run_epoch, stepEpoch),
         eq(t.workflowSteps.phase, s.phase),
         eq(t.workflowSteps.attempt, s.attempt),
         eq(t.workflowSteps.subtask_id, s.subtask_id),
@@ -527,7 +572,21 @@ export class OrchestrationDomain {
       const sanitizedUsage = s.usage ? stripLocalSensitiveFields(s.usage) as Record<string, unknown> : null;
       const stepTaskDefVersion = s.task_definition_version ?? change.definition_version;
 
-      if (foundStep) {
+      if (stepEpoch < rawInput.run_epoch) {
+        // Prior-epoch step updates are ONLY permitted to reconcile an existing crashed `running` step to `interrupted`!
+        if (!foundStep) {
+          throw new DomainError('RUN_STALE_EPOCH', `Cannot insert a new step into prior run_epoch ${stepEpoch}`, 409);
+        }
+        if (foundStep.status !== 'running' || s.status !== 'interrupted') {
+          throw new DomainError('RUN_STALE_EPOCH', `Prior-epoch step ${foundStep.id} (status=${foundStep.status}) can only transition running -> interrupted during crash reconciliation`, 409);
+        }
+        [savedStep] = await this.db.update(t.workflowSteps).set({
+          status: 'interrupted',
+          failure_code: s.failure_code ?? 'ambiguous_crash_reconciled',
+          failure_message: s.failure_message ? redact(s.failure_message) : foundStep.failure_message,
+          completed_at: s.completed_at ?? nowIso,
+        }).where(eq(t.workflowSteps.id, foundStep.id)).returning();
+      } else if (foundStep) {
         [savedStep] = await this.db.update(t.workflowSteps).set({
           actual_model: s.actual_model ?? foundStep.actual_model,
           model_verified: s.model_verified,
@@ -547,7 +606,7 @@ export class OrchestrationDomain {
           id: s.id ?? randomUUID(),
           project_id: projectId,
           run_id: existing.id,
-          run_epoch: rawInput.run_epoch,
+          run_epoch: stepEpoch,
           phase: s.phase,
           attempt: s.attempt,
           subtask_id: s.subtask_id,
@@ -692,9 +751,14 @@ export class OrchestrationDomain {
         verification: rawInput.verification,
       });
 
-      // R09 + Section 7.1: Atomically complete ONLY parallel child subtasks authoritatively bound to THIS parallel_split run!
-      if ((rawInput.completed_subtasks?.length ?? 0) > 0 && existing.template !== 'parallel_split') {
+      // R09 + Section 7.1 + Round 4 Section 6.1: Atomically complete ALL & ONLY parallel child subtasks
+      // authoritatively created & bound to THIS parallel_split run!
+      const submittedSubtasks = rawInput.completed_subtasks ?? [];
+      if (submittedSubtasks.length > 0 && existing.template !== 'parallel_split') {
         throw new DomainError('FORBIDDEN', 'completed_subtasks is only allowed for parallel_split workflow runs', 403);
+      }
+      if (new Set(submittedSubtasks.map(s => s.change_id)).size !== submittedSubtasks.length) {
+        throw new DomainError('VALIDATION_ERROR', 'completed_subtasks contains duplicate change_id entries', 400);
       }
       const boundRows = existing.template === 'parallel_split'
         ? await this.db.select().from(t.workflowRunSubtasks).where(and(
@@ -702,14 +766,34 @@ export class OrchestrationDomain {
           eq(t.workflowRunSubtasks.run_id, existing.id),
         ))
         : [];
+      const requiredBindings = boundRows.filter(r => r.status !== 'abandoned');
       const boundByChangeId = new Map(boundRows.map(r => [r.change_id, r]));
+      const submittedIds = new Set(submittedSubtasks.map(s => s.change_id));
 
-      for (const sub of rawInput.completed_subtasks ?? []) {
+      // Section 6.1: Parent cannot complete while omitting required bound subtasks or leaving any bound subtask unintegrated!
+      for (const reqBind of requiredBindings) {
+        if (reqBind.status !== 'integrated' || reqBind.integrated_sha !== rawInput.candidate_sha) {
+          throw new DomainError(
+            'SUBTASK_NOT_INTEGRATED',
+            `Bound subtask "${reqBind.subtask_id}" (${reqBind.change_id}) is not integrated into candidate_sha ${rawInput.candidate_sha} (status=${reqBind.status})`,
+            409,
+          );
+        }
+        if (!submittedIds.has(reqBind.change_id)) {
+          throw new DomainError(
+            'SUBTASK_COMPLETION_MISSING',
+            `Bound integrated subtask "${reqBind.subtask_id}" (${reqBind.change_id}) must be included in completed_subtasks with verification evidence`,
+            409,
+          );
+        }
+      }
+
+      for (const sub of submittedSubtasks) {
         if (sub.change_id === change.id) {
           throw new DomainError('VALIDATION_ERROR', 'completed_subtasks cannot reference the parent change itself');
         }
         const binding = boundByChangeId.get(sub.change_id);
-        if (!binding) {
+        if (!binding || binding.status === 'abandoned') {
           throw new DomainError('FORBIDDEN', `Subtask change ${sub.change_id} is not authoritatively bound to workflow run ${existing.id}`, 403);
         }
         if (binding.status !== 'integrated' || binding.integrated_sha !== rawInput.candidate_sha || binding.subtask_sha !== sub.subtask_sha) {
@@ -720,15 +804,15 @@ export class OrchestrationDomain {
           );
         }
         const subChange = await this.verifyChangeAccess(sub.change_id);
-        if (subChange.goal_id !== change.goal_id) {
-          throw new DomainError('FORBIDDEN', `Subtask change ${sub.change_id} does not belong to goal ${change.goal_id}`, 403);
+        if (subChange.goal_id !== change.goal_id || subChange.parent_run_id !== existing.id) {
+          throw new DomainError('FORBIDDEN', `Subtask change ${sub.change_id} is not authoritatively owned by workflow run ${existing.id}`, 403);
         }
         if (sub.verification.head_sha !== rawInput.candidate_sha) {
           throw new DomainError('SHA_MISMATCH', `Subtask ${sub.change_id} verification.head_sha must match integrated candidate_sha`, 409);
         }
-        // Section 7.1: NEVER release or complete a change actively leased by another session!
+        // Section 6.1: Subtask MUST have ZERO active unexpired leases before atomic parent-led completion!
         const activeSubClaim = await this.management.currentClaim(subChange.id, projectId);
-        if (activeSubClaim && Date.parse(activeSubClaim.expires_at) > this.clock().getTime() && activeSubClaim.session_id !== rawInput.session_id) {
+        if (activeSubClaim && Date.parse(activeSubClaim.expires_at) > this.clock().getTime()) {
           throw new DomainError('LEASE_CONFLICT', `Subtask change ${sub.change_id} still has an active lease held by session ${activeSubClaim.session_id}`, 409);
         }
 

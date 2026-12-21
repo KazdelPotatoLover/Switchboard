@@ -161,6 +161,7 @@ export const changes = pgTable('changes', {
   goal_criteria_indices: jsonb('goal_criteria_indices').$type<number[]>().notNull().default([]),
   definition_version: integer('definition_version').notNull().default(1), goal_definition_version: integer('goal_definition_version').notNull().default(1),
   claim_epoch: integer('claim_epoch').notNull().default(0),
+  parent_run_id: uuid('parent_run_id'),
 }, t => [index('changes_repo_idx').on(t.repo, t.updated_at)]);
 export const dependencies = pgTable('change_dependencies', {
   project_id: uuid('project_id').notNull().references(() => projects.id),
@@ -361,6 +362,7 @@ export const workflowRunSubtasks = pgTable('workflow_run_subtasks', {
   run_id: uuid('run_id').notNull().references(() => workflowRuns.id),
   change_id: uuid('change_id').notNull().references(() => changes.id),
   subtask_id: text('subtask_id').notNull(),
+  worker_session_id: uuid('worker_session_id').references(() => sessions.id),
   status: text('status').notNull().default('bound'),
   subtask_sha: text('subtask_sha'),
   integrated_sha: text('integrated_sha'),
