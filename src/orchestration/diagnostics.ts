@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { boundaryReady } from './isolation.js';
 import { existsSync, statSync } from 'node:fs';
 import { release, platform } from 'node:os';
 import { resolve } from 'node:path';
@@ -243,6 +244,9 @@ export async function runOfflineDiagnostics(opts: {
     }
 
     const binary = provider.binary ?? (provider.kind === 'antigravity_acp' ? 'agy' : 'codex');
+    checks.push({ id: 'isolation_'+providerId, label: '本地候选隔离：'+providerId,
+      ...(boundaryReady(provider.isolated_stdio_module) ? { status:'ok' as const, summary:'可用：离线标准流、独立网络/PID 和文件副本；未核实模型' }
+        : { status:'warn' as const, summary:'不支持受限写入：需要 bubblewrap、用户命名空间和离线 stdio 模块，普通 CLI 不可替代' }) });
     const binaryPath = await findExecutable(binary);
     if (!binaryPath) {
       const winBinaryPath = isWsl ? await findExecutable(`${binary}.exe`) : null;

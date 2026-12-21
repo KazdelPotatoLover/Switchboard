@@ -150,7 +150,7 @@ export class AntigravityACPAdapter implements AgentAdapter {
 
     const child = spawnInProcessGroup(this.binary, this.args, {
       stdio: 'pipe',
-      env: buildSanitizedChildEnv(envStripKeys, this.extraEnv),
+      env: this.binary==='/usr/bin/bwrap' ? {} : buildSanitizedChildEnv(envStripKeys, this.extraEnv),
     }) as ChildProcessWithoutNullStreams;
     this.proc = child;
     child.stderr.on('data', () => {

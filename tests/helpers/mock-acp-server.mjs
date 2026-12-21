@@ -21,6 +21,10 @@ if (process.env.MOCK_ACP_ASSERT_CLEAN_ENV === '1') {
 }
 
 const scenario = process.env.MOCK_ACP_SCENARIO ?? 'ok';
+if (process.env.SWITCHBOARD_ISOLATED === '1') {
+  process.env.MOCK_ACP_EDIT_FILE = 'src/app.ts';
+  process.env.MOCK_ACP_EDIT_CONTENT = 'export const fixed = true;';
+}
 const noResume = process.env.MOCK_ACP_NO_RESUME === '1';
 
 const MODELS = [

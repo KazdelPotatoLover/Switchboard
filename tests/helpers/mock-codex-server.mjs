@@ -20,7 +20,7 @@ if (process.env.MOCK_CODEX_ASSERT_CLEAN_ENV === '1') {
   }
 }
 
-const scenario = process.env.MOCK_CODEX_SCENARIO ?? 'audit_pass';
+const scenario = process.env.MOCK_CODEX_SCENARIO ?? (process.env.SWITCHBOARD_ISOLATED ? 'legacy_gap' : 'audit_pass');
 const threads = new Map();
 let nextThread = 1;
 let nextTurn = 1;

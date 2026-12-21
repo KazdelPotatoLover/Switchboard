@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import { assertGitBoundary, boundaryReady, capsule } from './isolation.js';
+import { observe, policyGap } from './evidence.js';
 import { isDeepStrictEqual } from 'node:util';
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
@@ -724,7 +726,7 @@ export class OrchestrationEngine {
             return 'waiting_input';
           }
           const intersected = intersectWriteScopes(
-            cmd.correction.allowed_write_paths,
+            journal.acceptance_contract ? intersectWriteScopes(cmd.correction.allowed_write_paths,prevAllowed) : cmd.correction.allowed_write_paths,
             latestWs.allowed_write_paths,
             latestWs.deny_write_paths,
           );
@@ -900,7 +902,8 @@ export class OrchestrationEngine {
     await this.safeSync(params.journal, step);
 
     const activeKey = stepId;
-    const worker = params.subtaskId && (adapter instanceof AntigravityACPAdapter || adapter instanceof CodexAppServerAdapter)
+    let box: ReturnType<typeof capsule> | undefined;
+    let worker = params.subtaskId && (adapter instanceof AntigravityACPAdapter || adapter instanceof CodexAppServerAdapter)
       ? adapter.isolated() : adapter;
     let session: AdapterSessionHandle | undefined;
     let lastSaved = 0;
@@ -938,6 +941,15 @@ export class OrchestrationEngine {
     accounting.unref();
     this.busy = true;
     try {
+      if (params.journal.acceptance_contract) {
+        const provider=this.config.providers[modelCfg.provider];
+        if (!provider || provider.kind==='company_gpt_api' || !boundaryReady(provider.isolated_stdio_module)) throw new AdapterError('policy_blocked','缺少离线 stdio 隔离能力，禁止派发');
+        box=capsule(params.cwd,isWriter ? effectiveWritePaths : [],params.denyWritePaths ?? this.config.workspace.deny_write_paths,provider.isolated_stdio_module);
+        const options={ providerId:modelCfg.provider, binary:box.binary, args:box.args };
+        worker=provider.kind==='antigravity_acp' ? new AntigravityACPAdapter(options) : new CodexAppServerAdapter(options);
+        observe(params.journal,'tool',step.id);
+        persist();
+      }
       const { result, data } = await executeModelStep({
         adapter: worker, config: this.config, started: stepStartMs,
         workflowDeadline: params.startedMs + this.config.budgets.max_minutes * 60000 - params.baseElapsedMs,
@@ -1032,6 +1044,18 @@ export class OrchestrationEngine {
       await publishing;
       if (publishError) throw publishError;
       if (this.liveControlSignal || this.livePolicyViolation || this.fatalFenceError) throw new AdapterError('interrupted', '结果已失效');
+      if (box) {
+        await worker.dispose().catch(()=>{
+          this.stopUnconfirmed=params.journal.stop_unconfirmed=true;
+          persist();
+          throw new AdapterError('policy_blocked','STOP_UNCONFIRMED');
+        });
+        if (isWriter) {
+          if (this.liveControlSignal || this.fatalFenceError || this.livePolicyViolation || this.stopUnconfirmed || readPendingControlCommands(params.repoRoot,params.journal.run_id).length) throw new AdapterError('interrupted','控制状态已变化');
+          assertGitBoundary(params.cwd,params.journal.candidate_branch ?? undefined);
+          box.importFiles();
+        }
+      }
       step.actual_model = result.actual_model;
       step.model_verified = result.model_verified;
       if (!isWriter) delete params.journal.read_only_fingerprint;
@@ -1071,6 +1095,7 @@ export class OrchestrationEngine {
       return { ok: false, step, reason: classified.message, errorCode: classified.code };
     } finally {
       this.activeAdapters.delete(activeKey);
+      if (box && !this.stopUnconfirmed) box.close();
       this.busy = this.activeAdapters.size > 0;
       if (session) await worker.closeSession(session).catch(() => {});
       if (worker !== adapter) await worker.dispose().catch(() => {
@@ -1288,7 +1313,9 @@ export class OrchestrationEngine {
       }
 
       const prevEffective = [...j.allowed_write_paths];
-      const nextPolicy = computeEffectiveScopePolicy(policy, latestWs.allowed_write_paths, latestWs.deny_write_paths);
+      const ceiling = j.acceptance_contract?.execution_policy.allowed_write_paths;
+      const permitted = ceiling ? intersectWriteScopes(ceiling,latestWs.allowed_write_paths,latestWs.deny_write_paths) : latestWs.allowed_write_paths;
+      const nextPolicy = computeEffectiveScopePolicy(policy, permitted, latestWs.deny_write_paths);
       const changed =
         prevEffective.length !== nextPolicy.effective_paths.length ||
         prevEffective.some((p, idx) => p !== nextPolicy.effective_paths[idx]);
@@ -1990,7 +2017,9 @@ export class OrchestrationEngine {
       if (resumeEarlyStop) return resumeEarlyStop;
       if (journal.acceptance_contract && !requirement.acceptance_contract) throw new AdapterError('policy_blocked','不能丢弃已有强制规则');
       if (requirement.acceptance_contract) {
+        assertGitBoundary(repoRoot);
         journal.acceptance_contract = requirement.acceptance_contract;
+        if (entry.mode==='start') observe(journal,'start');
         journal.prohibited_changes = requirement.prohibited_changes = [...new Set([...journal.prohibited_changes,'no_push','no_merge'])];
         saveRunJournal(repoRoot,journal);
       }
@@ -2080,6 +2109,7 @@ export class OrchestrationEngine {
 
       const pauseForUser = async (reason: string, state: 'waiting_input' | 'failed' | 'recovery_required' = 'waiting_input') => {
         journal!.budget_usage.elapsed_ms = baseElapsedMs + (Date.now() - startedMs);
+        if (this.stopUnconfirmed) state='recovery_required';
         journal!.state = state;
         if (state === 'failed') {
           journal!.failure_reason = reason;
@@ -2113,6 +2143,8 @@ export class OrchestrationEngine {
       };
 
       // R10 + R20 + R21: Block immediately if narrowed effective write scope became empty or config is unreadable!
+      if (journal.acceptance_contract && templateName==='parallel_split') return await pauseForUser('隔离环境未适配并行集成，禁止派发');
+      if (journal.acceptance_contract && !template.steps.every(s=>['planning','plan_review','implementing','testing','code_review'].includes(s))) return await pauseForUser('隔离模板不支持');
       if (scopeBlockedReason) {
         return await pauseForUser(scopeBlockedReason, 'waiting_input');
       }
@@ -2248,6 +2280,7 @@ export class OrchestrationEngine {
           const parsedTest = pc.test_report ? testReportArtifactSchema.safeParse(pc.test_report) : null;
           const parsedDelivery = pc.delivery ? deliveryReportArtifactSchema.safeParse(pc.delivery) : null;
           const versionsValid =
+            !policyGap(journal,repoRoot,parsedTest?.success ? parsedTest.data : null,true) &&
             pc.candidate_sha === curHead &&
             !replayScope.inspection.dirty &&
             (pc.requirement_version === undefined || pc.requirement_version === requirement.requirement_version) &&
@@ -2884,6 +2917,7 @@ export class OrchestrationEngine {
             }
             const fpAfterImpl = await computeWorktreeFingerprint(currentWorktree.worktree_path);
             journal.worktree_fingerprint = fpAfterImpl.fingerprint;
+            observe(journal,'written',implRes.step.id);
             journal.active_repair_round = null;
             saveRunJournal(repoRoot, journal);
             await afterStepHook?.(stepPhase, journal, currentWorktree.worktree_path);
@@ -2975,6 +3009,7 @@ export class OrchestrationEngine {
           const runPromise = runApprovedTestCommands({
             worktreePath: currentWorktree.worktree_path,
             commands: selectedTestCmds,
+            isolatedDeny: journal.acceptance_contract ? this.config.workspace.deny_write_paths : undefined,
             criteriaIndices: requirement.acceptance.map(a => a.index),
             rules: requirement.acceptance_contract?.rules,
             criterionCommandMap: this.buildCriterionCommandMap(plan),
@@ -3018,6 +3053,7 @@ export class OrchestrationEngine {
           testStep.duration_ms = Date.now() - testStepStart;
           testStep.completed_at = new Date().toISOString();
           testStep.artifact_summary = testReport;
+          observe(journal,'tested',testStep.id);
 
           if (!testReport.overall_passed) {
             if (testReport.missing_criteria_indices.length > 0) {
@@ -3105,6 +3141,9 @@ export class OrchestrationEngine {
             }
           }
 
+          const gap = policyGap(journal,repoRoot,lastTestReport);
+          if (gap) return await pauseForUser(gap);
+          observe(journal,'audit');
           const auditPrompt = [
             'TASK: Perform an independent READ-ONLY CODE AUDIT and return AUDIT_ARTIFACT in strict JSON.',
             `CANDIDATE_SHA: ${diffInfo.head_sha}`,
@@ -3266,6 +3305,9 @@ export class OrchestrationEngine {
         }
 
         // F3/Section 5.3/R09: Persist `finalizing`, stable `finalize_request_id`, FULL completion request payload (including completed_subtasks), and pending memory writes BEFORE server completion!
+        const deliveryGap=policyGap(journal,repoRoot,lastTestReport,true);
+        if (deliveryGap) return await pauseForUser(deliveryGap);
+        observe(journal,'delivery');
         journal.state = 'finalizing';
         journal.candidate_sha = finalHead;
         journal.finalize_request_id ??= randomUUID();

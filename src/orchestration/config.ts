@@ -15,6 +15,7 @@ const safeRelativeScopeSchema = z.string().min(1).max(300).refine(p => {
 }, 'Write scope must be a safe repository-relative path without "..", absolute prefixes, or sensitive files');
 
 const baseProviderSchema = z.object({
+  isolated_stdio_module: z.string().startsWith('/').endsWith('.mjs').max(400).optional(),
   kind: z.enum(PROVIDER_KINDS),
   enabled: z.boolean().default(true),
   binary: z.string().min(1).max(300).optional(),

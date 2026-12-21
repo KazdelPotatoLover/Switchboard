@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
+import { defineAcceptance } from '../src/domain/acceptance.js';
 import { AntigravityACPAdapter } from '../src/adapter/antigravity.js';
 import { CodexAppServerAdapter } from '../src/adapter/codex-orchestration.js';
 import { CompanyGPTAPIAdapter } from '../src/adapter/company-gpt.js';
@@ -125,6 +126,18 @@ function makeTestConfig() {
 }
 
 describe('真实协议故障回归（仅模拟子进程）', () => {
+  it('A03：缺少强制隔离能力，派发次数为零', async () => {
+    const repo = makeTempRepo();
+    const requirement = makeRequirement();
+    requirement.acceptance_contract = defineAcceptance(['功能'],'本地候选',undefined,['src'])!;
+    const mock = new ScriptedAdapter('antigravity','antigravity_acp',()=>{ throw new Error('不应派发'); });
+    const engine = new OrchestrationEngine(makeTestConfig(),{ antigravity:mock });
+    try {
+      const { journal } = await engine.run({repoRoot:repo,requirement});
+      expect(journal.waiting_reason).toContain('隔离');
+      expect(mock.calls).toBe(0);
+    } finally { await engine.dispose(); rmSync(repo,{recursive:true,force:true}); }
+  });
   it('T01：旧版三项共用 unit，恢复会为同一缺口重复支付审计预算', async () => {
     const repo = makeTempRepo();
     const cfg = makeTestConfig();

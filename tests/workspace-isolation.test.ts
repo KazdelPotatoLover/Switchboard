@@ -3,6 +3,7 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { capsule, boundaryReady } from '../src/orchestration/isolation.js';
 import {
   cleanupRunWorktree,
   createCheckpointCommit,
@@ -26,6 +27,23 @@ function createTempGitRepo(): string {
 }
 
 describe('Git worktree & test execution isolation (B3)', () => {
+  it('A03/A04：未配置拒绝写入；隔离副本不共享 Git、凭据、网络或越界路径', () => {
+    expect(boundaryReady(undefined)).toBe(false);
+    if (process.platform!=='linux' || !boundaryReady('/usr/bin/node')) return;
+    const repo = createTempGitRepo();
+    try {
+      const box = capsule(repo,['src'],[]);
+      try {
+        const script = 'const fs=require("fs"); if(fs.existsSync(".git") || process.env.TEST_TOKEN)process.exit(2);' +
+          'require("child_process").execFileSync("/usr/bin/node",["-e", "if(Object.keys(require(\'os\').networkInterfaces()).some(i=>i!==\'lo\')) process.exit(3)"]);' +
+          'try{fs.writeFileSync("README.md","bad");process.exit(4)}catch{} fs.writeFileSync("src/index.ts","good");';
+        execFileSync(box.binary,[...box.args,'/usr/bin/node','-e',script], { env: { TEST_TOKEN:'fixture' } });
+        expect(readFileSync(join(repo,'src/index.ts'),'utf8')).not.toBe('good');
+        box.importFiles();
+        expect(readFileSync(join(repo,'src/index.ts'),'utf8')).toBe('good');
+      } finally { box.close(); }
+    } finally { rmSync(repo,{recursive:true,force:true}); }
+  });
   it('A02：规则筛选优先于显式覆盖、全覆盖、计划和单项回退', async () => {
     const repo = createTempGitRepo();
     try {

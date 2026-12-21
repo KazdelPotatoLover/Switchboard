@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { defineAcceptance } from '../src/domain/acceptance.js';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
@@ -396,6 +397,7 @@ try {
   } finally { await Promise.all([firstProbe.dispose(), slowProbe.dispose()]); }
 
   const intake = {
+    acceptance_contract: defineAcceptance(['新增 clamp','补充测试','不合并、不推送'],'本地候选',undefined,['src'])!,
     request_id: randomUUID(), project_id: projectId, conversation_key: randomUUID(), intent_key: randomUUID(),
     title: '本地候选', objective: '新增 clamp 并补充测试，只交付本地候选', acceptance: ['新增 clamp','补充测试','不合并、不推送'],
     likely_scope: ['src/app.ts'],
@@ -406,6 +408,8 @@ try {
   await assert.rejects(mcpCall(entryClient,'switchboard_update_intent', { request_id: randomUUID(), goal_id: gap.goal.id,
     expected_version: gap.goal.version, conversation_key: randomUUID(), correction_reason: '模拟纠正', objective: '改写' }), /FORBIDDEN/);
   cfg.test_commands[0]!.covers_all_criteria = true;
+  cfg.providers.antigravity!.isolated_stdio_module = MOCK_ACP;
+  cfg.providers.codex!.isolated_stdio_module = MOCK_CODEX;
   const replay = new OrchestrationEngine(cfg, {
     antigravity: new AntigravityACPAdapter({ binary: process.execPath, args: [MOCK_ACP], env: {
       MOCK_ACP_EDIT_FILE: 'src/app.ts', MOCK_ACP_EDIT_CONTENT: 'export const fixed = true;',
@@ -415,6 +419,7 @@ try {
   try {
     const { journal: first } = await replay.run({ repoRoot: repo, projectId, changeId: gap.change.id });
     assert.equal(first.state, 'waiting_input', first.waiting_reason ?? '');
+    assert.equal(first.evidence?.length,4,first.waiting_reason ?? '');
     const { journal: next } = await replay.resume({ repoRoot: repo, runId: first.run_id });
     const inspected = await reporter.inspectRun({ runId: next.run_id, changeId: gap.change.id });
     assert.deepEqual([inspected.run?.state, inspected.change.status], ['waiting_input','verifying']);

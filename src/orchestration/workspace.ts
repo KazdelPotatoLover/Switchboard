@@ -6,6 +6,7 @@ import { promisify } from 'node:util';
 import { buildSanitizedTestEnv, isPathWithinAllowedScopes, normalizeRepoRelativePath } from '../adapter/env.js';
 import type { TestCommandSpec } from './config.js';
 import { runProcessInGroup } from './process-tree.js';
+import { capsule } from './isolation.js';
 import type { TestReportArtifact } from './types.js';
 
 const execFileAsync = promisify(execFile);
@@ -304,6 +305,7 @@ export async function runApprovedTestCommands(params: {
   worktreePath: string;
   commands: TestCommandSpec[];
   criteriaIndices: number[];
+  isolatedDeny?: string[];
   rules?: import('../domain/acceptance.js').AcceptanceRule[];
   criterionCommandMap?: Map<number, string[]>;
   signal?: AbortSignal;
@@ -322,15 +324,17 @@ export async function runApprovedTestCommands(params: {
     }
     const started = Date.now();
     const env = buildSanitizedTestEnv(spec.env_allowlist);
+    if (params.isolatedDeny && !['node','/usr/bin/node',process.execPath].includes(spec.command)) throw new Error('隔离环境仅支持已批准的 Node 测试');
+    const box = params.isolatedDeny ? capsule(params.worktreePath,[],params.isolatedDeny) : undefined;
     const procRes = await runProcessInGroup({
-      command: spec.command,
-      args: spec.args,
+      command: box?.binary ?? spec.command,
+      args: box ? [...box.args,'/usr/bin/node',...spec.args] : spec.args,
       cwd: params.worktreePath,
-      env,
+      env: box ? {} : env,
       timeoutMs: spec.timeout_seconds * 1000,
       maxBuffer: 2 * 1024 * 1024,
       signal: params.signal,
-    });
+    }).finally(()=>box?.close());
 
     if (procRes.aborted || params.signal?.aborted) {
       if (!procRes.confirmedStopped) {
@@ -354,12 +358,12 @@ export async function runApprovedTestCommands(params: {
     const passed = !spawnError && !timedOut && exitCode === 0;
     outcomes.push({
       command_id: spec.id,
-      command_display: `${spec.command} ${spec.args.join(' ')}`.trim(),
+      command_display: box ? spec.id : `${spec.command} ${spec.args.join(' ')}`.trim(),
       exit_code: exitCode,
       timed_out: timedOut,
       passed,
       duration_ms: Date.now() - started,
-      output_excerpt: excerpt,
+      output_excerpt: box ? '' : excerpt,
       truncated,
       failure_category: spawnError ? 'spawn_error' : classifyTestFailure(exitCode, timedOut, combined),
     });

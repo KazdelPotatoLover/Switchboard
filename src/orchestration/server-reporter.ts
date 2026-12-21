@@ -21,6 +21,36 @@ export type ServerLeaseHandle = {
   goal_version: number;
 };
 
+function publicEvent<T extends CurrentEventItem>(j: OrchestrationRunJournal, event:T) {
+  if (!j.acceptance_contract) return event;
+  const { step_id, phase, attempt, duration_ms, candidate_sha, policy_version, round, result, control_version }=event.payload;
+  return { ...event, payload:{ step_id, phase, attempt, duration_ms, candidate_sha, policy_version, round, result, control_version } };
+}
+
+export function publicStep(step:RunStepRecord) {
+  const { verdict, reviewed_sha, candidate_sha, worktree_fingerprint, worktree_dirty, overall_passed, missing_criteria_indices,
+    rule_results, reconnecting, activity, evidence_ids }=step.artifact_summary;
+  const commands=step.phase==='testing' ? (step.artifact_summary as Partial<TestReportArtifact>).commands?.map(
+    ({ command_id, passed, exit_code, timed_out, duration_ms })=>({ command_id, passed, exit_code, timed_out, duration_ms })) : undefined;
+  return { ...step, failure_message:null, artifact_summary:{ verdict,reviewed_sha,candidate_sha,worktree_fingerprint,worktree_dirty,
+    overall_passed,missing_criteria_indices,rule_results,commands,reconnecting,activity,evidence_ids } };
+}
+
+function publicDelivery(d:Record<string,unknown>|null) {
+  if (!d) return null;
+  const {status, candidate_sha, tests_passed, audit_verdict, repair_rounds}=d;
+  return {status,candidate_sha,tests_passed,audit_verdict,repair_rounds};
+}
+
+function waitLabel(reason:string|null) {
+  if (!reason) return null;
+  if (reason.includes('隔离')) return '缺少隔离能力';
+  if (reason.includes('缺少历史')) return '缺少历史证据';
+  if (reason.includes('user decision')) return '需要业务决定';
+  if (reason.includes('补证')) return '补证未解决';
+  return '等待本地核查';
+}
+
 export type ServerRunInspection = {
   run: {
     id: string;
@@ -930,10 +960,10 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
       requirement_version: params.requirementVersion ?? params.journal.requirement_version,
       task_definition_version: params.taskDefinitionVersion ?? params.journal.task_definition_version,
       state: params.state ?? params.journal.state,
-      waiting_reason: params.waitingReason !== undefined ? params.waitingReason : params.journal.waiting_reason,
-      ...(priorPayload.length ? { prior_events: priorPayload.slice(0, 100) } : {}),
+      waiting_reason: params.journal.acceptance_contract ? waitLabel(params.waitingReason ?? null) : params.waitingReason !== undefined ? params.waitingReason : params.journal.waiting_reason,
+      ...(priorPayload.length ? { prior_events: priorPayload.slice(0, 100).map(e=>publicEvent(params.journal,e)) } : {}),
       ...(params.newEpochEvents?.length ? {
-        events: params.newEpochEvents.slice(0, 50),
+        events: params.newEpochEvents.slice(0, 50).map(e=>publicEvent(params.journal,e)),
       } : {}),
     };
 
@@ -1146,13 +1176,13 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
         requirement_version: journal.requirement_version,
         task_definition_version: journal.task_definition_version,
         state: journal.state,
-        waiting_reason: journal.waiting_reason,
-        failure_reason: journal.failure_reason,
+        waiting_reason: journal.acceptance_contract ? waitLabel(journal.waiting_reason) : journal.waiting_reason,
+        failure_reason: journal.acceptance_contract ? waitLabel(journal.failure_reason) : journal.failure_reason,
         budget: journal.budget,
         budget_usage: journal.budget_usage,
-        delivery_summary: journal.delivery_report,
+        delivery_summary: journal.acceptance_contract ? publicDelivery(journal.delivery_report) : journal.delivery_report,
         // Section 6.4: Preserve the step's TRUE original run_epoch (NEVER strip it and overwrite into current epoch!)
-        ...(isLast && step ? { step: { ...step } } : {}),
+        ...(isLast && step ? { step: journal.acceptance_contract ? publicStep(step) : { ...step } } : {}),
         ...(isLast && confirmedModel && step?.run_epoch === journal.run_epoch ? { model_name: confirmedModel } : {}),
         ...(priorBatch.length ? {
           prior_events: priorBatch.map(e => ({
@@ -1160,7 +1190,7 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
             seq: e.seq,
             event_type: e.event_type,
             source: e.source,
-            payload: e.payload,
+            payload: publicEvent(journal,e).payload,
           })),
         } : {}),
         ...(batch.length ? {
@@ -1168,7 +1198,7 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
             seq: e.seq,
             event_type: e.event_type,
             source: e.source,
-            payload: e.payload,
+            payload: publicEvent(journal,e).payload,
           })),
         } : {}),
       });
@@ -1544,9 +1574,9 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
       task_definition_version: params.journal.task_definition_version,
       state: 'completed',
       budget_usage: params.journal.budget_usage,
-      delivery_summary: params.delivery,
+      delivery_summary: params.journal.acceptance_contract ? publicDelivery(params.delivery) : params.delivery,
       expected_change_version: params.lease.change_version,
-      completion_summary: params.summary,
+      completion_summary: params.journal.acceptance_contract ? '已验证本地候选' : params.summary,
       verification: {
         head_sha: params.testReport.candidate_sha,
         command: params.testReport.commands.map(c => c.command_display).join(' && ').slice(0, 200),
@@ -1565,7 +1595,7 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
           seq: e.seq,
           event_type: e.event_type,
           source: e.source,
-          payload: e.payload,
+          payload: publicEvent(params.journal,e).payload,
         })),
       } : {}),
     }, params.requestId);

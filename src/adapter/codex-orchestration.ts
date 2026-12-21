@@ -121,7 +121,7 @@ export class CodexAppServerAdapter implements AgentAdapter {
     options?.onPhase?.('startup');
     const client = new CodexClient(this.binary, {
       args: this.args,
-      env: buildSanitizedChildEnv(envStripKeys, this.extraEnv),
+      env: this.binary==='/usr/bin/bwrap' ? {} : buildSanitizedChildEnv(envStripKeys, this.extraEnv),
     });
     this.client = client;
     client.onNotification = (method, params) => {
