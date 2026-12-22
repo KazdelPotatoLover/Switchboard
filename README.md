@@ -151,7 +151,7 @@ npm run verify
 | `npm run import:legacy -- --dry-run ...` | 旧版单仓库数据库显式映射导入与对账 |
 | `npm run orch -- --help` | 本机多模型协同 CLI（`init` / `doctor` / `models` / `list` / `status` / `pause` / `cancel` / `correct` / `export`） |
 | `npm run test:orchestration-db && npm run test:orchestration-ui` | 验证多模型编排数据库隔离、运行代次/序号围栏、记忆回写与 Chromium 协同画板 |
-| `npm run test:solo-board` | 在独立测试库回放多模型阶段，验证历史分页、切换、窄屏、键盘及本机只读预览；不调用模型 |
+| `npm run test:solo-board` | 在独立测试库回放多模型阶段，验证历史分页、切换、窄屏、键盘及本机目录预览、旧项目重开和撤权；不调用模型 |
 | `npm run test:accounts && npm run test:isolation-full` | 验证多用户认证、项目权限、同仓库严格隔离与可靠投递 |
 | `npm run test:accounts-ui` | Chromium 多用户登录/注册/项目/成员/凭据与切换隔离测试 |
 | `npm run test:import-drill && npm run test:security-load` | 旧库导入演练、反向代理安全边界与 10 账号并发基准 |
@@ -164,7 +164,7 @@ npm run verify
 
 ## 更多文档
 
-- [单人工作台开发计划 · 打开文件夹与多模型画板](docs/plans/solo-workspace-and-board.md) · [进度与只读接口边界](docs/solo-workspace-progress.md)
+- [单人工作台开发计划 · 打开文件夹与多模型画板](docs/plans/solo-workspace-and-board.md) · [本机启动、已有项目授权与验收记录](docs/solo-workspace-progress.md)
 - [单人多模型协同与官方接入指南](docs/orchestration-guide.md) · [配置示例](templates/orchestration/config.example.json)
 - [多模型协同验收、执行约束与自动补证开发计划](docs/plans/orchestration-acceptance-and-evidence.md)
 - [官方联网模型与本地隔离执行开发计划](docs/plans/online-model-isolated-execution.md)
