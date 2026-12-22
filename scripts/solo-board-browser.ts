@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -7,6 +8,8 @@ import { serve } from '@hono/node-server';
 import { eq } from 'drizzle-orm';
 import { chromium, type Browser } from 'playwright';
 import { createApp } from '../src/app.js';
+import { writeConnection } from '../src/client/connection.js';
+import type { Credential } from '../src/config.js';
 import { connectDatabase } from '../src/db/client.js';
 import { migrate } from '../src/db/migrate.js';
 import * as t from '../src/db/schema.js';
@@ -21,10 +24,17 @@ const token = randomBytes(32).toString('hex');
 const actor = { member: 'fixture', role: 'agent' as const, repo };
 const service = new CollaborationService(connection.db);
 const soloRoot = await mkdtemp(join(tmpdir(), 'solo-board-'));
-const app = createApp({ service, soloRoot, credentials: () => [{
+const soloState = await mkdtemp(join(tmpdir(), 'solo-state-'));
+const admin: Credential = {
   member: 'viewer', role: 'human', local_admin: true, repo, token_hash: createHash('sha256').update(token).digest('hex'),
   expires_at: new Date(Date.now() + 600000).toISOString(),
-}] });
+};
+const agentToken = randomBytes(32).toString('hex');
+const otherRepo = 'example.invalid/team/other';
+const agent: Credential = { role: 'agent', member: 'fixture', repo: otherRepo,
+  token_hash: createHash('sha256').update(agentToken).digest('hex'), expires_at: admin.expires_at };
+const app = createApp({ service, soloRoot, soloState, credentials: () => [admin, agent],
+  localToken: key => key === 'SWITCHBOARD_TEST_TOKEN' ? agentToken : undefined });
 const server = serve({ fetch: app.fetch, port: 0, hostname: '127.0.0.1' });
 let browser: Browser | undefined;
 const neon = 'gemini-4-neon', gpt = 'gpt-6.2-sol', hydrogen = 'gemini-4-hydrogen';
@@ -299,10 +309,85 @@ try {
   assert.doesNotMatch(await page.locator('#drawer-body').innerText(), /ui-model/);
   assert.deepEqual(errors, []);
   console.log('✓ 单人画板：1 项工作、3 个模型、5 个阶段、10 次尝试');
+
+  const folder = join(soloRoot, 'example', 'other');
+  await mkdir(folder);
+  execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: folder });
+  execFileSync('git', ['remote', 'add', 'origin', 'git@example.invalid:team/other.git'], { cwd: folder });
+  const id = randomUUID();
+  await connection.db.insert(t.projects).values({ id, title: '另外一个项目', repo: otherRepo });
+  admin.local_workspace = { instance_id: randomUUID(), projects: [{ project_id: id, remote: otherRepo,
+    repo: otherRepo, agent_member: agent.member, token_env_var: 'SWITCHBOARD_TEST_TOKEN' }] };
+  writeConnection(folder, { version: 1, repo: otherRepo, member: agent.member, token_env_var: 'SWITCHBOARD_TEST_TOKEN',
+    project_id: id, server_url: 'http://127.0.0.1:' + address.port + '/mcp' });
+  await page.reload();
+  const picker = page.locator('#folder-dialog');
+  const open = page.getByRole('button', { name: '打开文件夹', exact: true }).first();
+  await open.click();
+  await picker.getByRole('button', { name: '进入 example' }).click();
+  await picker.getByRole('button', { name: '预览 other' }).click();
+  await picker.getByRole('button', { name: '确认关联并打开' }).waitFor();
+  assert.match(await picker.innerText(), /另外一个项目/);
+  assert.ok((await picker.locator('#folder-preview').innerText()).includes('example/other'));
+  assert.match(await picker.innerText(), /首次提交/);
+  assert(!(await picker.innerText()).includes('SWITCHBOARD_TEST_TOKEN'));
+  for (const width of [1440, 1024, 390]) {
+    await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
+    assert.ok(await page.evaluate(() => {
+      const bar = document.querySelector('.topbar')!.getBoundingClientRect();
+      const stage = document.querySelector('.stage-layout')!.getBoundingClientRect();
+      const status = document.querySelector('#connection')!.getBoundingClientRect();
+      return bar.bottom <= stage.top + 1 && status.height < 28 &&
+        [...document.querySelectorAll('.topbar button:not([hidden]), .conn-indicator')].every(node => {
+          const rect = node.getBoundingClientRect();
+          return rect.bottom <= bar.bottom + 1 && rect.right <= innerWidth;
+        });
+    }), width + 'px：顶栏不能盖住画板或把服务状态挤成多行');
+    assert(await picker.evaluate(el => el.scrollWidth <= el.clientWidth && el.getBoundingClientRect().right <= innerWidth));
+    await page.screenshot({ path: '.switchboard/screenshots/folders-' + width + '.png' });
+  }
+  await page.keyboard.press('Escape');
+  await picker.waitFor({ state: 'hidden' });
+  assert.deepEqual(await readdir(soloState), []);
+  await open.click();
+  await picker.getByLabel('WSL 路径').fill(folder);
+  await picker.getByRole('button', { name: '检查路径' }).click();
+  await picker.getByRole('button', { name: '确认关联并打开' }).click();
+  await page.locator('#project-select option[value="' + id + '"]').waitFor({ state: 'attached' });
+  assert.equal(await page.inputValue('#project-select'), id);
+  assert.equal(await page.locator('#project-select option').count(), 2);
+  assert.match(await page.locator('#empty-canvas').innerText(), /客户端.*未核验/);
+  await page.reload();
+  await open.click();
+  await picker.getByRole('button', { name: '查看最近项目 example/other' }).click();
+  await picker.getByRole('button', { name: '打开已有项目' }).click();
+  await page.locator('#project-select option[value="' + id + '"]').waitFor({ state: 'attached' });
+  await open.click();
+  await picker.getByRole('button', { name: '从最近列表移除 example/other' }).click();
+  await picker.getByText('暂无最近项目').waitFor();
+  await page.keyboard.press('Escape');
+  assert.equal(await page.inputValue('#project-select'), id);
+  await page.selectOption('#project-select', '');
+  await page.locator('#project-select option[value="' + goal.project_id + '"]').waitFor({ state: 'attached' });
+  await open.click();
+  await picker.getByLabel('WSL 路径').fill(folder);
+  await picker.getByRole('button', { name: '检查路径' }).click();
+  await picker.getByRole('button', { name: '打开已有项目' }).click();
+  await page.locator('#project-select option[value="' + id + '"]').waitFor({ state: 'attached' });
+  admin.local_workspace.projects = [];
+  await page.click('#refresh');
+  await page.locator('#project-select option[value="' + goal.project_id + '"]').waitFor({ state: 'attached' });
+  assert.equal(await page.locator('#project-select option[value="' + id + '"]').count(), 0);
+  await open.click();
+  await picker.getByText('暂无最近项目').waitFor();
+  await page.keyboard.press('Escape');
+  assert.deepEqual(errors, []);
+  console.log('✓ 浏览、预览、取消、手动路径、打开旧项目、移除最近项和撤权后刷新均在 Chromium 验证');
 } finally {
   await browser?.close();
   server.close();
   await rm(soloRoot, { recursive: true, force: true });
+  await rm(soloState, { recursive: true, force: true });
   await connection.client.unsafe('DROP SCHEMA IF EXISTS ' + schema + ' CASCADE');
   await connection.client.end();
 }

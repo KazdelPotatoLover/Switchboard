@@ -11,6 +11,7 @@ import {
   orchestrationNotice,
 } from "/graph.js";
 import { hitTestNode, renderCanvasFrame } from "/canvas-renderer.js";
+import { createFolderPicker } from "/folders.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -171,6 +172,10 @@ const outcomeLabels = {
 
 // App state
 let authMode = "local";
+let foldersEnabled = false;
+let folderSession = null;
+let folderProject = "";
+const folderPicker = createFolderPicker({ api, el, newRequestId, onOpen: id => selectProject(id, true) });
 let currentUser = null;
 let csrfToken = "";
 let myProjects = { owned: [], joined: [], projects: [] };
@@ -320,6 +325,9 @@ function applyAuthModeUi() {
 
 function clearSession() {
   abortInflight();
+  folderPicker.close();
+  folderSession = null;
+  folderProject = "";
   sessionGeneration++;
   refreshRequest++;
   findingRequest++;
@@ -389,10 +397,27 @@ function clearSession() {
   $("login-screen").hidden = false;
 }
 
+async function loadFolderSession() {
+  if (!foldersEnabled || authMode !== "local") return;
+  const generation = sessionGeneration;
+  try {
+    const session = await api('/api/v1/local/session');
+    if (generation === sessionGeneration) folderSession = session;
+  } catch (error) {
+    if (generation !== sessionGeneration) return;
+    folderSession = null;
+    if (![401, 403, 404].includes(error.status)) message('本机目录暂不可用', true);
+  }
+}
+
 async function api(path, body, methodOverride, cache) {
   const generation = sessionGeneration;
   const method = methodOverride ?? (body !== undefined ? "POST" : "GET");
   const headers = {};
+  if (folderProject && method === 'GET' && path.startsWith('/api/v1/projects/' + folderProject + '/')) {
+    path = path.replace('/api/v1/projects/', '/api/v1/local/projects/');
+  }
+  if (folderSession && path.startsWith('/api/v1/local/')) headers['X-CSRF-Token'] = folderSession.csrf_token;
   if (cache?.etag) headers["If-None-Match"] = cache.etag;
   if (body !== undefined) headers["Content-Type"] = "application/json";
   if (authMode === "accounts" && csrfToken && !["GET", "HEAD", "OPTIONS"].includes(method)) {
@@ -727,7 +752,18 @@ function renderCanvas(force = false) {
     emptyBox.hidden = false;
     emptyBox.replaceChildren();
     const card = el("div", "empty-card");
-    if (!hasProjects) {
+    if (folderProject) {
+      card.append(el('h2', '', '已打开项目，等待第一项工作'),
+        el('p', '', '客户端连接尚未核验。请在这个文件夹打开 Codex，检查接入后提出第一条需求。'));
+      const guide = el('button', 'secondary compact-btn', '检查接入');
+      guide.addEventListener('click', () => openDrawer({ mode: 'onboarding' }));
+      card.append(guide);
+    } else if (folderSession && !hasProjects) {
+      card.append(el('h2', '', '从本机文件夹开始'), el('p', '', '选择已接入的 WSL 项目，查看原有任务和执行历史。'));
+      const choose = el('button', 'primary', '选择项目目录');
+      choose.addEventListener('click', () => folderPicker.show(folderSession));
+      card.append(choose);
+    } else if (!hasProjects) {
       if (authMode === "accounts") {
         card.append(el("h2", "", "欢迎使用 Switchboard"));
         card.append(el("p", "", "项目默认私有。创建你的第一个项目并绑定仓库，或接受同伴的项目邀请即可开始在编程对话中协作。"));
@@ -883,6 +919,9 @@ function renderStatusBar() {
 
 function renderTopbar() {
   const select = $("project-select");
+  $('open-folder').hidden = !folderSession;
+  $('new-project').hidden = !!folderSession;
+  $('edit-project').hidden = !!folderSession && (!!folderProject || !selectedProject);
   select.replaceChildren();
   if (authMode === "accounts") {
     if (!myProjects.projects.length) {
@@ -919,7 +958,7 @@ function renderTopbar() {
     invBadge.hidden = myInvitations.length === 0;
   } else {
     for (const [value, label] of [
-      ["", "全部项目"],
+      ["", folderProject ? "返回登录项目列表" : "全部项目"],
       ...(project?.projects ?? []).map((p) => [p.id, `${p.title}${p.state === "archived" ? " · 已归档" : ""}`]),
     ]) {
       const opt = document.createElement("option");
@@ -2270,7 +2309,11 @@ function renderDrawer() {
     copyUrl.addEventListener("click", () => copyText(mcpUrl, "已复制 MCP 地址"));
     urlBox.append(copyUrl);
     sec.append(urlBox);
-    sec.append(el("p", "small muted", `当前凭据绑定仓库：${project.repo}`));
+    if (folderSession) {
+      const info = el('details', 'small muted');
+      info.append(el('summary', '', '连接诊断'), el('p', '', '服务端授权范围（不是 Git 地址）：' + project.repo));
+      sec.append(el('p', '', '客户端连接尚未核验。请在本机检查现有配置和工具列表。'), info);
+    } else sec.append(el('p', 'small muted', '当前凭据绑定仓库：' + project.repo));
 
     const activeProj =
       project.projects.find((p) => p.id === selectedProject) ?? project.projects.find((p) => p.state === "active");
@@ -2690,7 +2733,8 @@ function renderAll() {
 
 async function fetchFindingsData(params) {
   try {
-    const data = await api(`/api/v1/findings?${new URLSearchParams(params)}`);
+    const prefix = folderProject ? '/api/v1/local/projects/' + folderProject : '/api/v1';
+    const data = await api(prefix + '/findings?' + new URLSearchParams(params));
     if (!Array.isArray(data?.findings)) throw new Error("服务返回的发现数据无效");
     return data;
   } catch (error) {
@@ -2710,8 +2754,16 @@ async function refreshFindings() {
   if (drawerState?.mode === "findings") renderDrawer();
 }
 
-async function selectProject(id) {
+async function selectProject(id, fromFolder = false) {
   abortInflight();
+  if (folderProject || fromFolder) {
+    if (drawerState) closeDrawer();
+    folderProject = fromFolder ? id : '';
+    project = null;
+    findingData = null;
+    $('stage-board').replaceChildren();
+    lastGraphSignature = '';
+  }
   expandedWork = null;
   if (drawerState?.mode === 'stage') closeDrawer();
   selectedProject = id;
@@ -2745,6 +2797,7 @@ async function selectProject(id) {
 async function fetchAtlasConditional(url, ifNoneMatch) {
   const generation = sessionGeneration;
   const headers = ifNoneMatch ? { "If-None-Match": ifNoneMatch } : {};
+  if (folderSession && url.startsWith('/api/v1/local/')) headers['X-CSRF-Token'] = folderSession.csrf_token;
   const response = await fetch(url, { credentials: "same-origin", headers, signal: activeAbortController?.signal });
   if (response.status === 304) {
     if (generation !== sessionGeneration) throw new Error("登录状态已更新");
@@ -2901,12 +2954,13 @@ async function refreshAccounts(silent = false) {
 
 async function refresh(silent = false) {
   if (authMode === "accounts") return refreshAccounts(silent);
-  if (silent && (loading || document.activeElement?.closest("form") || $("manage-dialog").open)) return;
+  if (silent && (loading || document.activeElement?.closest("form") || $("manage-dialog").open || $('folder-dialog').open)) return;
   const request = ++refreshRequest;
   const filter = findingRequest;
   loading = true;
   try {
-    const atlasUrl = "/api/v1/atlas" + (selectedProject ? `?project_id=${encodeURIComponent(selectedProject)}` : "");
+    const atlasUrl = folderProject ? '/api/v1/local/projects/' + folderProject + '/atlas'
+      : '/api/v1/atlas' + (selectedProject ? '?project_id=' + encodeURIComponent(selectedProject) : '');
     const scope = selectedProject ? { scope: "project", project_id: selectedProject } : { scope: "repo" };
     const useEtag = silent && lastAtlasEtag && project && !findingData?.error ? lastAtlasEtag : "";
     let atlasResult;
@@ -2917,7 +2971,7 @@ async function refresh(silent = false) {
       if (request !== refreshRequest) return;
       if (atlasResult.notModified) {
         lastAtlasEtag = atlasResult.etag;
-        $("connection").textContent = "已连接";
+        $("connection").textContent = folderSession ? "服务在线" : "已连接";
         $("connection-dot").className = "dot online";
         return;
       }
@@ -2945,11 +2999,15 @@ async function refresh(silent = false) {
     $("workspace").hidden = false;
     $("login-screen").hidden = true;
     document.querySelector(".stage-layout").hidden = false;
-    $("connection").textContent = findings.error ? "知识读取失败" : "已连接";
+    $("connection").textContent = findings.error ? "知识读取失败" : folderSession ? "服务在线" : "已连接";
     $("connection-dot").className = findings.error ? "dot offline" : "dot online";
     renderAll();
   } catch (error) {
     if (request !== refreshRequest) return;
+    if (folderProject && (!project || [403, 404, 409].includes(error.status))) {
+      message(error.message, true);
+      return selectProject('');
+    }
     if (project) {
       selectedProject = project.selected_project_id ?? "";
       document.querySelector(".stage-layout").hidden = false;
@@ -3000,7 +3058,7 @@ function openProjectDialog(item) {
         <option value="active">启用</option>
         <option value="archived">归档</option>
       </select>
-      <p class="small muted">当前凭据绑定仓库：${escape(project.repo)}。</p>
+      ${folderSession ? '' : '<p class="small muted">当前凭据绑定仓库：' + escape(project.repo) + '。</p>'}
     `;
     if (item?.state) $("manage-state").value = item.state;
   }
@@ -3163,6 +3221,7 @@ $("zoom-full").addEventListener("click", () => toggleFull());
 $("drawer-close").addEventListener("click", () => closeDrawer());
 $("refresh").addEventListener("click", () => refresh());
 $("project-select").addEventListener("change", (e) => selectProject(e.target.value));
+$('open-folder').addEventListener('click', () => { if (folderSession) folderPicker.show(folderSession); });
 $("new-project").addEventListener("click", () => openProjectDialog());
 $("edit-project").addEventListener("click", () => {
   const target = authMode === "accounts"
@@ -3231,6 +3290,7 @@ $("login-form").addEventListener("submit", async (event) => {
   try {
     await api("/auth/login", { token: $("token").value });
     sessionGeneration++;
+    await loadFolderSession();
     $("token").value = "";
     $("message").hidden = true;
     fittedOnce = false;
@@ -3412,9 +3472,11 @@ async function boot() {
     if (res.ok) {
       const payload = await res.json();
       if (payload?.data?.auth_mode === "accounts") authMode = "accounts";
+      foldersEnabled = payload?.data?.solo_workspace === true;
     }
   } catch { /* fall back to local */ }
   applyAuthModeUi();
+  await loadFolderSession();
   await refresh(true);
 }
 
