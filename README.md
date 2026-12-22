@@ -90,6 +90,8 @@ npm run dev
 2. 新建项目，或选用已有项目。初始化脚本默认创建 `alice` 和 `bob` 两个 Agent 身份，分别向成员提供各自的令牌。
 3. 成员在开发机上接入同一个服务和项目。本机 MCP 地址为 `http://127.0.0.1:3000/mcp`。
 
+WSL 单人模式可选用[打开文件夹](docs/solo-workspace-progress.md#本机启动与操作)。显式开启本机目录和私有索引后，管理员可以预览并打开旧项目，或确认接入已授权来源的新 Git 目录。首次接入只生成本机连接与 HTTP 配置片段，不自动安装 Codex 桥接，不修改 `AGENTS.md`。
+
 初始化只需执行一次，已有配置会保留。请勿提交 `.env`、`.env.prod`、`.switchboard/` 或分发整个令牌文件。
 
 ## 接入编程客户端
@@ -151,7 +153,7 @@ npm run verify
 | `npm run import:legacy -- --dry-run ...` | 旧版单仓库数据库显式映射导入与对账 |
 | `npm run orch -- --help` | 本机多模型协同 CLI（`init` / `doctor` / `models` / `list` / `status` / `pause` / `cancel` / `correct` / `export`） |
 | `npm run test:orchestration-db && npm run test:orchestration-ui` | 验证多模型编排数据库隔离、运行代次/序号围栏、记忆回写与 Chromium 协同画板 |
-| `npm run test:solo-board` | 在独立测试库回放多模型阶段，验证历史分页、切换、窄屏、键盘及本机目录预览、旧项目重开和撤权；不调用模型 |
+| `npm run test:solo-board` | 在独立测试库回放多模型阶段，验证历史分页、切换、窄屏、键盘、本机目录预览、新接入与中断恢复、旧项目重开和撤权；不调用模型 |
 | `npm run test:accounts && npm run test:isolation-full` | 验证多用户认证、项目权限、同仓库严格隔离与可靠投递 |
 | `npm run test:accounts-ui` | Chromium 多用户登录/注册/项目/成员/凭据与切换隔离测试 |
 | `npm run test:import-drill && npm run test:security-load` | 旧库导入演练、反向代理安全边界与 10 账号并发基准 |
@@ -164,7 +166,7 @@ npm run verify
 
 ## 更多文档
 
-- [单人工作台开发计划 · 打开文件夹与多模型画板](docs/plans/solo-workspace-and-board.md) · [本机启动、已有项目授权与验收记录](docs/solo-workspace-progress.md)
+- [单人工作台开发计划 · 打开文件夹与多模型画板](docs/plans/solo-workspace-and-board.md) · [本机启动、项目授权、首次接入与验收记录](docs/solo-workspace-progress.md)
 - [单人多模型协同与官方接入指南](docs/orchestration-guide.md) · [配置示例](templates/orchestration/config.example.json)
 - [多模型协同验收、执行约束与自动补证开发计划](docs/plans/orchestration-acceptance-and-evidence.md)
 - [官方联网模型与本地隔离执行开发计划](docs/plans/online-model-isolated-execution.md)

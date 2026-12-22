@@ -1,6 +1,6 @@
 # 单人工作台开发记录
 
-对应[开发计划](plans/solo-workspace-and-board.md)，设计基线 `e814fd0`。当前可回放多模型阶段，并在本机工作台中选择 WSL 文件夹，**重新打开已接入且由本机管理员明确授权的项目**。普通模式不新增目录权限。新项目仍使用[客户端接入流程](implementation/client-onboarding.md)，网页不会自动创建项目、安装工具或证明客户端已经连接。
+对应[开发计划](plans/solo-workspace-and-board.md)，设计基线 `e814fd0`。当前可回放多模型阶段，选择 WSL 文件夹重新打开已授权项目，也可以**确认接入授权来源的新 Git 目录**。普通模式不新增目录权限。网页只检查本机服务端的对话工具，不代表 Codex 已加载工具。客户端注册仍需参照[接入说明](implementation/client-onboarding.md)，不要用强制覆盖来重复安装。
 
 ## 实现与复现
 
@@ -19,10 +19,13 @@
 | W08、W11、W13、W15（已有连接） | `1a6be5b` | 旧项目首次关联须明确确认。重新校验目录身份、连接、Git 和服务端授权；相同请求可重试，不创建项目，不写入仓库。 |
 | W10–W12（范围检查） | `8f4f999` | 不同远程可在同一登录会话中分别确认。项目画板只读，逐次核验授权。最近记录也核对授权指纹；移除不解除绑定。 |
 | W12（已有项目） | `d2139fd` | 单层浏览、手动路径、预览、取消、打开和最近项目。确认前展示相对目录、分支、远程、项目 ID 和写入范围；服务在线与客户端连接分开显示。 |
+| W11、W13 | `727cacb` | 先复现新来源规则不被接受、缺少预留接口，再增加显式规则、私有创建请求与恢复点，兼容旧索引。 |
+| W11、W13 | `6e79e1a` | 先复现新目录只能返回 `unavailable`。确认后沿用项目创建事务，按目录固定身份安装文件，核验本机 MCP 工具；覆盖目标被占用、事务提交后响应丢失及工具检查中断。 |
+| W12、W13 | `9c76743` | Chromium 先复现找不到项目名称输入框。现可预览文件、改名、确认并处理安装中断。模拟工具检查失败后重新预览，继续进入原项目。 |
 
 ## 本机启动与操作
 
-1. 准备可信的 WSL Linux 开发环境、独立测试数据库和已接入该服务的测试项目。使用 `local` 模式、`127.0.0.1` 监听、本机 Host、无反向代理。只为指定的 `human` 凭据设置 `local_admin: true`，不要在仓库连接文件中分配权限。
+1. 准备可信的 WSL Linux 开发环境、独立测试数据库和临时 Git 仓库。使用 `local` 模式、`127.0.0.1` 监听、允许 `127.0.0.1` Host、无反向代理。只为指定的 `human` 凭据设置 `local_admin: true`，不要在仓库连接文件中分配权限。
 2. 只浏览时运行 `npm run dev -- --solo-workspace --folder-root=/绝对路径/授权目录`。授权根不能是文件系统根、用户主目录或某个工作树的子目录。仅浏览不会读取旧连接、创建索引或提供确认接口。
 3. 如需打开已有项目，在服务端 `SWITCHBOARD_AUTH_FILE` 对应管理员条目增加下列字段（仅示例，保留原身份、散列与过期时间）。为本机实例生成稳定的专用 UUID；`project_id`、`repo`、`agent_member`、`token_env_var` 取自这个项目已核对过的身份。`remote` 使用含主机名的规范化 Git 来源，无远程时明确填 `null`。多个项目分别列出，不从网页接收授权范围。
 
@@ -51,14 +54,33 @@ npm run dev -- --solo-workspace --folder-root="$HOME/project/personal" --solo-st
 
 5. 登录后选择“打开文件夹”，逐层进入或粘贴 WSL 路径。预览后核对目录与项目，首次点“确认关联并打开”，之后可从最近项目点“打开已有项目”。选择“返回登录项目列表”退出该视图。取消预览不写入；移除只隐藏最近项。重启时省略全部三个参数即可关闭，不删除历史和索引。
 
+### 首次接入与恢复
+
+在上述可信管理员的 `local_workspace` 内增加可选的 `new_projects`。没有已有项目时保留 `projects: []`。以下两个示例分别授权**无远程**和**指定主机与路径**；仅保留需要的条目，并在服务端提供相符的、有效的独立 Agent 身份与环境变量。省略或清空 `new_projects` 即不授予新接入能力。
+
+```json
+{
+  "new_projects": [
+    { "remote": null, "repo": "local/demo", "agent_member": "codex", "token_env_var": "SWITCHBOARD_LOCAL_TOKEN" },
+    { "remote": "example.invalid/team/demo", "repo": "example.invalid/team/demo", "agent_member": "codex", "token_env_var": "SWITCHBOARD_TEAM_TOKEN" }
+  ]
+}
+```
+
+- 每个来源只允许一条规则。`null` 不匹配来源不明、多远程或带重写的仓库。规则适用于**授权根内所有匹配目录**；仅授予拟接入项目需要的根和范围。相同来源的克隆各自建项目，不自动合并。`local` 令牌仍是仓库级权限，并非新的项目级令牌；不同安全边界应配置独立仓库范围和凭据。规则不授权导入其他已有项目，私有索引还必须有本次接入记录。移除规则会同时停用依赖它的本机重开和画板读取，不撤销原有令牌本身。
+- 选择 Git 根目录，预览时核对 Git 来源、目录、项目名及文件列表。点击“接入此文件夹”后才会创建项目。首次写入 `.switchboard/.gitignore`、`.switchboard/codex-mcp.toml`（仅 HTTP 片段）、`.switchboard/connection.json`，不含令牌值；不改 `.codex` 或 `AGENTS.md`，不安装客户端、修改信任、初始化 Git 或启动模型。已有 `.switchboard` 必须为当前用户私有目录（`0700`）。遇到同名文件、链接、损坏或不安全权限时停止，不强制覆盖。
+- 确认后先保存创建请求，再执行事务；响应丢失时复用服务端生成的幂等键。项目创建成功后保存原项目 ID，安装时只接受本次恢复点对应的确切内容，按预览补缺失文件。验证本机 `/mcp` 的工具、身份和项目状态后才保存最近记录并打开画板。`client_unverified` 表示未核实普通客户端，不能据此声称 stdio 编排可用。
+- 中断时先按提示检查本机授权、服务、私有目录和冲突文件；保留原实例、启动端口、目录与私有索引，选择“重新预览 → 继续接入”。刷新后也可重新选择原目录。若授权或目录身份已变化，不能自动改绑。不要删除索引、原文件或数据库项目来重试。异常退出留下索引锁时先停止该实例并核查锁的归属，程序不会自动抢锁。
+
 ## 接口和权限
 
 - `GET /api/v1/projects/:id/runs` 每页最多 50 次运行；下一页传 `before=<next_cursor>`，可按 `change_id` 限制范围。游标必须属于同一查询范围。`GET /api/v1/projects/:id/runs/:runId` 支持 ETag；账号模式下非发起人读取详情返回 403，不影响获准查看的公开摘要。
 - 画板按每项工作的最新运行投影，不依赖历史第一页。步骤按执行代次、开始时间、ID 排列。已核实模型按供应商和模型 ID 去重；未核实和本地测试不计入模型。没有可信用例数时只显示“命令通过”，不由命令列表推算用例数。
 - 使用同源浏览器登录后，`GET /api/v1/local/session` 返回 `data.csrf_token`。后续目录请求都须带 `X-CSRF-Token`。不接受 Bearer、代理转发、普通成员或 Agent。`accounts` 模式不能启用。关闭时路由不存在。
 - `GET /api/v1/local/folders` 从授权根开始。可选 `parent_id` 或 `cursor`，不混用。返回 `breadcrumbs`、`folders` 和 `next_cursor`；每页最多 50 个目录。目录标识与会话、路径各层的身份绑定，有效期两分钟，重启后失效。只浏览当前层，不返回文件内容或绝对路径。
-- `POST /api/v1/local/projects/inspect` 传 `{folder_id}` 或 `{path}`（授权根内的 WSL 绝对路径或 `~/`），开启索引后也可传 `{recent_id}`，三选一。返回目录类型、分支、分离头、首个提交、嵌套及远程诊断。`remote_status` 的 `local`、`identified`、`unverified` 分别表示未配置远程、识别到单一来源、无法可信识别。只对匹配当前本机 MCP 地址、有效 Agent 和已授权活动项目的旧连接签发短期 `confirmation_id`。预览不连接 Git 远程、不执行仓库代码。
-- `POST /api/v1/local/projects/open` 只接受 `{confirmation_id, request_id}`，两者均为 UUID。两分钟内在原会话重新检查路径各层、Git、连接与授权；重复请求沿用同一请求 ID。首次关联和再次打开分别为 `associate_existing` 和 `open_existing`，成功返回 `project_id`、`title` 和 `connection_status: client_unverified`。仅更新私有索引（`0600`，加锁、原子替换），不改写项目文件。
+- `POST /api/v1/local/projects/inspect` 传 `{folder_id}` 或 `{path}`（授权根内的 WSL 绝对路径或 `~/`），开启索引后也可传 `{recent_id}`，三选一。返回目录类型、分支、分离头、首个提交、嵌套及远程诊断。`remote_status` 的 `local`、`identified`、`unverified` 分别表示未配置远程、识别到单一来源、无法可信识别。匹配已有授权或明确的新来源规则才签发短期 `confirmation_id`。新接入和断点恢复分别返回 `create_project`、`resume_project` 与 `files`（剩余待写入文件）。预览不连接 Git 远程、不执行仓库代码。
+- `POST /api/v1/local/projects/open` 接受 `{confirmation_id, request_id}`，两者均为 UUID。仅 `create_project` 可选 `title`（1–200 字符，不能含路径分隔符或控制字符）。两分钟内在原会话重新检查路径各层、Git、连接与授权；重复请求沿用同一请求 ID。成功返回 `project_id`、`title`、`connection_status: client_unverified`，新接入与恢复另有 `tools_checked: true`。已有项目首次关联和再次打开分别为 `associate_existing` 和 `open_existing`，仅更新私有索引（`0600`，加锁、原子替换），不改写项目文件。
+- 首次安装文件冲突、并发占用、预留后中断分别返回 `409 LOCAL_SETUP_CONFLICT`、`LOCAL_SETUP_BUSY`、`LOCAL_SETUP_INCOMPLETE`。不返回内部异常、令牌、环境变量名或绝对路径。
 - `GET /api/v1/local/projects/recent` 从私有索引读取授权根内、授权仍匹配的历史，只显示相对路径。`DELETE /api/v1/local/projects/recent/:id` 隐藏记录，不解绑、不删除任务。仅显式打开过的项目可通过 `GET /api/v1/local/projects/:id/` 下的 `atlas`、`findings`、`runs`、`runs/:runId` 和 `orchestration/stats` 读取。撤权即拒绝新的读取，原登录身份和非本机接口的权限不扩大。
 - 授权不足返回 `403 LOCAL_PROJECT_DENIED`；连接不合法、绑定冲突、索引异常或项目归档分别返回 `409 LOCAL_CONNECTION_INVALID`、`LOCAL_BINDING_CONFLICT`、`LOCAL_INDEX_UNAVAILABLE`、`PROJECT_ARCHIVED`。目录移动或复制后不自动改绑，连接地址指向别处时不尝试访问该地址。
 - 输入不合法返回 400，目录不可用或工作树不支持返回 403，目录标识失效、目录身份改变或 Git 元数据不支持返回 409。仅支持同一文件系统、当前用户拥有且有读写进入权限的可见目录；不跟随链接，不支持链接工作树。只读有界 Git 元数据，系统 Git 在仓库外从标准输入解析配置，禁用 include，不执行仓库脚本。预览不检查提交对象完整性，也不是后续写入许可。
@@ -77,10 +99,13 @@ npm run dev -- --solo-workspace --folder-root="$HOME/project/personal" --solo-st
 | U04–U06 | 画板、编排与画布规模回归检查手动刷新、标签页恢复、重试、陈旧证据、52 条运行分页、延迟响应、100 个任务、长名称、键盘与缩放。截图由 `test:solo-board` 生成到被忽略的 `.switchboard/screenshots/solo-{1440,1024,390}.png`，不提交。 |
 | U07、U10、U11、U16 | `npm test -- tests/local-folders.test.ts tests/config-mode.test.ts tests/permissions.test.ts`、`npm run test:solo-board`、`npm run test:accounts-ui`：受限目录、过期与目录调换、链接、特殊文件、只读开关、普通账号隔离；Chromium 逐层浏览、取消、手动输入、确认及撤权刷新。未在 Windows 原生浏览器上实测。 |
 | U08、U09、U12、U13（已有连接部分） | `npm test -- tests/client-onboarding.test.ts tests/local-index.test.ts`、`npm run test:onboarding`：同一登录打开两个不同远程和一个无远程项目、同名克隆冲突、确认重试、撤权、索引重启、移除与重新打开。旧 `connection.json` 和 `AGENTS.md` 原样保留。只用临时项目，未在真实 Pilot 上打开或迁移。 |
-| U12–U15（未验收） | 首次安装、配置写入中断恢复、目录移动后的重新关联、运行占用、真实客户端加载、普通对话演示和模型设置尚未完成。 |
+| U07–U12（首次接入） | `npm run test:onboarding`、`npm run test:solo-board`、索引与配置单测。无远程、同名克隆、错误主机、撤权、目录替换、同请求并发、写入冲突、创建响应丢失、工具未核验和继续接入。三种宽度截图保存在忽略目录 `.switchboard/screenshots/enroll-{1440,1024,390}.png`。 |
+| U12–U15（未验收） | stdio 受管配置合并、目录移动后的重新关联、运行占用、真实客户端加载、普通对话演示和模型设置尚未完成。 |
 
 2026-12-22 在 `d2139fd` 上使用一次性 PostgreSQL 16 运行 `npm run verify` 全部通过：Vitest 27 个文件、179/179 个测试通过，类型检查、Lint、构建、数据库、接入、隔离、编排、故障注入和 Chromium 回归均通过。此次接入验收仅覆盖已有项目的授权打开，不代表完成新目录首次安装或真实客户端验证。
 
 本批回归先复现授权目标改变后仍展示旧目录、桌面状态折行。修复后发现管理抽屉边缘错位，恢复顶栏宽度并缩小按钮间距，`npm run test:management-ui`、`npm run test:accounts-ui` 与 `npm run test:solo-board` 均通过。预览截图位于被忽略的 `.switchboard/screenshots/folders-{1440,1024,390}.png`。
 
-下一步是 W11–W13 的新目录路径：由可信本机服务确认首次授权，展示待写入文件并设计幂等创建、断点恢复，再做 W14 的项目级 stdio 桥接和 W15 的重新定位。W16–W21 属于第二版。未完成普通对话演示前不宣布单人首版可发布。
+2026-12-22 在 `9c76743` 上使用一次性 PostgreSQL 16 运行 `npm run verify` 全部通过。Vitest 报告 27 个文件、181/181 个测试通过。接入集成测试覆盖同一请求并发确认、写入冲突、创建响应丢失和服务端工具核验中断；Chromium 验证取消不写入、改名、继续接入和刷新重开。此次验证不涉及真实模型或 Codex 对话。
+
+下一步是 W14 的项目级 stdio 桥接、受管配置合并及客户端工具核验，然后是 W15 的重新定位。W16–W21 属于第二版。未完成普通对话演示前不宣布单人首版可发布。
