@@ -4,10 +4,25 @@ import { dirname, join, resolve } from 'node:path';
 import { isPathWithinAllowedScopes, normalizeRepoRelativePath } from '../adapter/env.js';
 
 const binary = '/usr/bin/bwrap';
-const base = ['--unshare-all','--die-with-parent','--new-session','--clearenv','--cap-drop','ALL',
-  '--ro-bind','/usr','/usr','--symlink','usr/lib','lib','--symlink','usr/lib64','lib64','--symlink','usr/bin','bin',
+const confined = ['--unshare-all','--die-with-parent','--new-session','--clearenv','--cap-drop','ALL'];
+const runtime = ['--symlink','usr/lib','lib','--symlink','usr/lib64','lib64','--symlink','usr/bin','bin',
   '--proc','/proc','--dev','/dev','--tmpfs','/tmp','--setenv','PATH','/usr/bin','--setenv','HOME','/tmp',
   '--setenv','SWITCHBOARD_ORCHESTRATION_SUBAGENT','1','--setenv','SWITCHBOARD_ISOLATED','1'];
+const base = [...confined,'--ro-bind','/usr','/usr',...runtime];
+
+/** Diagnostics only. No repository, inherited login, network route or persistent HOME. */
+export function offlineProbe(client: string, argv: string[]) {
+  if (!client.startsWith('/') || !lstatSync(client).isFile()) throw new Error('Expected a regular probe binary');
+  const paths = ['/usr/lib','/usr/lib64'];
+  if (argv[0] === '/usr/bin/node') {
+    paths.push('/usr/bin/node');
+    if (existsSync('/usr/share/nodejs')) paths.push('/usr/share/nodejs');
+  }
+  const libs = paths.flatMap(p => ['--ro-bind',p,p]);
+  return { binary, args:[...confined,...libs,...runtime,'--tmpfs','/profile','--setenv','HOME','/profile',
+    '--ro-bind',client,'/client','--chdir','/tmp','--',...argv] };
+}
+
 export function boundaryReady(module?: string) {
   try {
     if (!module?.startsWith('/') || !lstatSync(module).isFile()) return false;

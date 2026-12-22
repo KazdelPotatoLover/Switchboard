@@ -200,6 +200,20 @@ describe('真实协议故障回归（仅模拟子进程）', () => {
       if(template==='parallel_split') expect(j.waiting_reason).toContain('并行');
     } finally { await engine.dispose(); rmSync(repo,{recursive:true,force:true}); }
   });
+  it('B01: checks all required providers before planning or creating a worktree', async () => {
+    const repo = makeTempRepo(), cfg = makeTestConfig(), requirement = makeRequirement();
+    requirement.acceptance_contract = defineAcceptance(['功能'],'本地候选',undefined,['src'])!;
+    cfg.providers.antigravity!.isolated_stdio_module = MOCK_ACP;
+    requirement.objective = 'manifest_probe';
+    const engine = new OrchestrationEngine(cfg);
+    try {
+      const { journal } = await engine.run({ repoRoot: repo, requirement });
+      expect(journal.budget_usage.model_tasks).toBe(0);
+      expect(journal.waiting_reason).toContain('auditor');
+      expect(journal.worktree_path).toBeFalsy();
+      expect(execFileSync('git',['branch','--list','codex/run-*'],{cwd:repo,encoding:'utf8'})).toBe('');
+    } finally { await engine.dispose(); rmSync(repo,{recursive:true,force:true}); }
+  });
   it('A03：缺少强制隔离能力，派发次数为零', async () => {
     const repo = makeTempRepo();
     const requirement = makeRequirement();

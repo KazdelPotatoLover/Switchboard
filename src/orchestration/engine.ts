@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { assertGitBoundary, boundaryReady, capsule } from './isolation.js';
+import { restrictedPreflight } from './online-capability.js';
 import { observe, policyGap, queueAuditObservation } from './evidence.js';
 import { collect, currentRecords } from './collect.js';
 import { previousAudit } from './state-reconstruct.js';
@@ -2111,29 +2112,6 @@ export class OrchestrationEngine {
 
       // Section 5.4: On resume, preserve existing run worktree (including integrated parallel worktree!) without overwriting
       let currentWorktree: ManagedWorktree;
-      if (entry.mode === 'resume' && journal.worktree_path && journal.candidate_branch && existsSync(journal.worktree_path)) {
-        const curHead = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: journal.worktree_path, timeout: 5000 })).stdout.trim();
-        currentWorktree = {
-          run_id: runId,
-          repo_root: baseline.repo_root,
-          worktree_path: journal.worktree_path,
-          branch_name: journal.candidate_branch,
-          base_sha: curHead,
-          created_at: journal.started_at,
-        };
-      } else {
-        currentWorktree = await createRunWorktree({
-          repoRoot: baseline.repo_root,
-          worktreesDir: this.config.workspace.worktrees_dir,
-          branchPrefix: this.config.workspace.branch_prefix,
-          runId,
-          baseSha: journal.base_sha,
-        });
-      }
-      journal.worktree_path = currentWorktree.worktree_path;
-      journal.candidate_branch = currentWorktree.branch_name;
-      journal.candidate_sha = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: currentWorktree.worktree_path, timeout: 5000 })).stdout.trim();
-      saveRunJournal(repoRoot, journal);
 
       // Reconstruct completed artifacts & explicit repair state safely via state-reconstruct (Section 5.4 + R11 + R23)
       let plan: PlanArtifact | null = entry.mode === 'start' ? (entry.startParams.initialPlan ?? null) : null;
@@ -2213,6 +2191,47 @@ export class OrchestrationEngine {
       if (scopeBlockedReason) {
         return await pauseForUser(scopeBlockedReason, 'waiting_input');
       }
+
+      const implementerRole = (entry.mode === 'start' ? entry.startParams.implementerRole : entry.resumeParams.implementerRole)
+        ?? template.default_implementer_role;
+      if (journal.acceptance_contract) {
+        const scope = refreshEffectiveScope(journal, requirement, 'restricted-preflight');
+        if (!scope.ok) return await pauseForUser(scope.reason, 'waiting_input');
+        const preflight = restrictedPreflight(this.config, {
+          template: templateName, implementer: implementerRole, overrides: journal.role_overrides,
+          environmentReady: true, connectionReady: !this.reporter || !!lease?.lease_id ||
+            (templateName === 'audit_only' && !!lease?.session_id),
+          authorized: templateName === 'audit_only' || journal.allowed_write_paths.length > 0,
+        });
+        if (!preflight.can_dispatch) {
+          appendRunEvent(journal, 'run.preflight_blocked', 'local_executor', { blockers:preflight.blockers });
+          return await pauseForUser('隔离预检未通过：' + preflight.blockers.join(', '));
+        }
+      }
+
+      if (entry.mode === 'resume' && journal.worktree_path && journal.candidate_branch && existsSync(journal.worktree_path)) {
+        const curHead = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: journal.worktree_path, timeout: 5000 })).stdout.trim();
+        currentWorktree = {
+          run_id: runId,
+          repo_root: baseline.repo_root,
+          worktree_path: journal.worktree_path,
+          branch_name: journal.candidate_branch,
+          base_sha: curHead,
+          created_at: journal.started_at,
+        };
+      } else {
+        currentWorktree = await createRunWorktree({
+          repoRoot: baseline.repo_root,
+          worktreesDir: this.config.workspace.worktrees_dir,
+          branchPrefix: this.config.workspace.branch_prefix,
+          runId,
+          baseSha: journal.base_sha,
+        });
+      }
+      journal.worktree_path = currentWorktree.worktree_path;
+      journal.candidate_branch = currentWorktree.branch_name;
+      journal.candidate_sha = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: currentWorktree.worktree_path, timeout: 5000 })).stdout.trim();
+      saveRunJournal(repoRoot, journal);
 
       // R06 + R10 + R20 + R21: Immediately verify latest workspace policy & candidate worktree scope on resume BEFORE any test, audit, or pending completion replay!
       if (entry.mode === 'resume') {
@@ -2398,8 +2417,6 @@ export class OrchestrationEngine {
         }
       }
 
-      const implementerRole = (entry.mode === 'start' ? entry.startParams.implementerRole : entry.resumeParams.implementerRole)
-        ?? template.default_implementer_role;
       let needsPlanning = template.steps.includes('planning') && (!plan || resumeForcedReplan);
       let needsPlanReview = template.steps.includes('plan_review') && (!planReviewApproved || resumeForcedReplan);
       let needsImplementation = (template.steps.includes('implementing') || template.steps.includes('parallel_implementing')) && (!hasImplementedCurrentVersion || resumeForcedReplan);

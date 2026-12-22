@@ -10,7 +10,8 @@ import { runOfflineDiagnostics } from '../orchestration/diagnostics.js';
 import { createAdaptersFromConfig, OrchestrationEngine } from '../orchestration/engine.js';
 import { assertRunIdentity, loadRunJournal, matchesRunConnection } from '../orchestration/journal.js';
 import { McpOrchestrationReporter } from '../orchestration/server-reporter.js';
-import type { WorkflowTemplateName } from '../orchestration/types.js';
+import { WORKFLOW_TEMPLATES, type WorkflowTemplateName } from '../orchestration/types.js';
+import { restrictedTransportSchema } from '../orchestration/config.js';
 
 function parseFlags(args: string[]): { subcommand: string; flags: Record<string, string | boolean> } {
   const subcommand = args[0] && !args[0].startsWith('--') ? args[0] : 'help';
@@ -71,6 +72,7 @@ async function main() {
       'Commands:',
       '  init     [--cwd <repo>] [--enable]                      Create .switchboard/orchestration.json from safe defaults',
       '  doctor   [--cwd <repo>] [--online]                      Run offline diagnostics (or explicit --online capability probe)',
+      '  doctor   --restricted [--transport offline_module|online_proposal] [--template <name>] [--implementer <role>] (offline only)',
       '  models   [--cwd <repo>]                                 Show sanitized configured providers, models, and role bindings',
       '  list     [--cwd <repo>]                                 List local orchestration runs',
       '  status   --run-id <uuid> [--cwd <repo>]                 Inspect run status, steps, controls, and timeline events',
@@ -102,11 +104,16 @@ async function main() {
   }
 
   if (subcommand === 'doctor') {
+    const restricted = flags.restricted || flags.transport || flags.template || flags.implementer;
+    if (restricted && flags.online) throw new Error('Restricted preflight is offline only');
+    const template = flags.template as WorkflowTemplateName | undefined;
+    if (template !== undefined && !WORKFLOW_TEMPLATES.includes(template)) throw new Error('Unknown template');
+    const transport = restrictedTransportSchema.optional().parse(flags.transport);
     const report = flags.online
       ? await runOnlineProbe(cwd, configPath)
-      : await runOfflineDiagnostics({ cwd, configPath });
+      : await runOfflineDiagnostics({ cwd, configPath, template, transport, implementer:strFlag(flags,'implementer') || undefined });
     console.log(JSON.stringify(report, null, 2));
-    if (!report.overall_ready_offline) process.exit(1);
+    if (!report.overall_ready_offline || (restricted && !report.restricted_dispatch?.can_dispatch)) process.exit(1);
     return;
   }
 

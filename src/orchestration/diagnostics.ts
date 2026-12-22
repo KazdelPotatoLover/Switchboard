@@ -6,7 +6,9 @@ import { resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { readConnection, CONNECTION_RELATIVE_PATH } from '../client/connection.js';
 import { loadOrchestrationConfig, ORCHESTRATION_CONFIG_RELATIVE_PATH, type OrchestrationConfig } from './config.js';
-import type { DiscoveredModel } from './types.js';
+import type { DiscoveredModel, WorkflowTemplateName } from './types.js';
+import type { RestrictedTransport } from './config.js';
+import { restrictedPreflight } from './online-capability.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -55,6 +57,7 @@ export type DiagnosticReport = {
     reason?: string;
   }[];
   overall_ready_offline: boolean;
+  restricted_dispatch?: ReturnType<typeof restrictedPreflight>;
 };
 
 async function findExecutable(binary: string): Promise<string | null> {
@@ -70,16 +73,10 @@ async function findExecutable(binary: string): Promise<string | null> {
   }
 }
 
-async function readVersion(binaryPath: string): Promise<string | null> {
-  try {
-    const { stdout, stderr } = await execFileAsync(binaryPath, ['--version'], { timeout: 5000 });
-    return (stdout.trim() || stderr.trim()).split('\n')[0]?.trim() || null;
-  } catch {
-    return null;
-  }
-}
-
 export async function runOfflineDiagnostics(opts: {
+  template?: WorkflowTemplateName;
+  implementer?: string;
+  transport?: RestrictedTransport;
   cwd: string;
   configPath?: string;
   configOverride?: OrchestrationConfig;
@@ -102,7 +99,7 @@ export async function runOfflineDiagnostics(opts: {
   if (gitVersion) {
     try {
       repoRoot = (await execFileAsync('git', ['rev-parse', '--show-toplevel'], { cwd, timeout: 3000 })).stdout.trim();
-      const statusOut = (await execFileAsync('git', ['status', '--porcelain'], { cwd: repoRoot, timeout: 5000 })).stdout.trim();
+      const statusOut = (await execFileAsync('git', ['--no-optional-locks', '-c', 'core.fsmonitor=false', 'status', '--porcelain'], { cwd: repoRoot, timeout: 5000 })).stdout.trim();
       checks.push({
         id: 'repo',
         label: 'Git Repository',
@@ -268,13 +265,12 @@ export async function runOfflineDiagnostics(opts: {
       continue;
     }
 
-    const version = await readVersion(binaryPath);
+    // A repository-configured executable may open a session even for --version.
     providers.push({
       provider_id: providerId,
       kind: provider.kind,
       enabled: true,
       installed: true,
-      version: version ?? undefined,
       online_probed: false,
       discovered_models: [],
       limitations: [
@@ -316,5 +312,12 @@ export async function runOfflineDiagnostics(opts: {
     providers,
     role_matrix: roleMatrix,
     overall_ready_offline: overallReadyOffline,
+    restricted_dispatch: restrictedPreflight(config, {
+      template:opts.template, implementer:opts.implementer, transport:opts.transport,
+      installed:new Set(providers.filter(p => p.installed).map(p => p.provider_id)),
+      environmentReady:overallReadyOffline, connectionReady:checks.some(c => c.id === 'connection' && c.status === 'ok'),
+      // A standalone doctor has no work-specific grant or acceptance contract.
+      authorized:false,
+    }),
   };
 }

@@ -94,6 +94,9 @@ export const resilienceSchema = z.object({
 }).strict();
 export type Resilience = z.infer<typeof resilienceSchema>;
 
+export const restrictedTransportSchema = z.enum(['offline_module', 'online_proposal']);
+export type RestrictedTransport = z.infer<typeof restrictedTransportSchema>;
+
 export const orchestrationConfigSchema = z.object({
   evidence_limits: z.object({max_rounds:z.number().int().min(0).max(2),max_seconds:z.number().int().min(0).max(30)}).strict().optional(),
   version: z.literal(1),

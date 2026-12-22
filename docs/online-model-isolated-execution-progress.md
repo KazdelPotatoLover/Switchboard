@@ -1,0 +1,36 @@
+# 官方客户端与隔离执行：实施与验证记录
+
+## P0 / R01–R04　2026-12-22
+
+**决定：当前组合不支持联网受限派发。** 两个正式二进制均可在无账号、完全断网的独立环境初始化。这不是登录或推理证据。尚无能持续证明官方最小出站、同服务外部动作限制以及工具与账号隔离的执行器。不是断定产品的所有版本均不支持。真实连接 0，推理请求 0，未读写日常登录目录，未接入代理、API 或替代计费渠道。
+
+共同环境：Ubuntu 26.04 / WSL2 Linux 6.18.33.2-microsoft-standard-WSL2，bubblewrap 0.11.1，Node 22.22.1。基线 23ea801，计划 34c5038。仅在临时仓库和一次性 PostgreSQL 16 库做回归。原 pilot 只读核对干净，5c01b4f 仍在；不追认旧证据。三条验收项重放：两项功能、no_merge 和 no_push，原离线隔离探针、A01–03、A05（桥接→后台 CLI→离线 clamp→服务端原子完成）通过。
+
+### 报告一：Codex App Server，plan_reviewer / auditor
+
+2026-12-22 02:18:52 UTC，codex-cli 0.179.0，app-server --listen stdio://，initialize 仅返回 userAgent、codexHome、platformFamily、platformOs 字段，关闭输入后 exit 0。断网生成安装版 JSON schema：thread/start 有 sandbox、approvalPolicy、ephemeral，thread/resume 有 sandbox、approvalPolicy，turn/start 有 sandboxPolicy、approvalPolicy、disabledPluginIds、outputSchema。未从这些字段获得强制禁用一切工具的证明。没有创建、恢复线程或提交回合；实际模型、审查返回及登录恢复未验证。
+
+### 报告二：Antigravity ACP，planner / implementer_backend
+
+2026-12-22 02:18:53 UTC，agy 1.6.1，acp --stdio --process-per-session --disable-telemetry --sandbox --include-default-customizations=false；initialize 声明不提供读写文件和终端，返回 loadSession、promptCapabilities、sessionCapabilities、mcpCapabilities、auth 能力键，exit 0。安装版帮助的终端沙箱、独立配置和会话选项不能证明所有内置动作均经 ACP 审批。未创建会话；Neon 计划、Hydrogen 单条替换、实际模型、登录及刷新未验证。
+
+复现（传入用户已确认的两个本机官方可执行文件的绝对路径，不从仓库运行供应商命令）：
+
+    node --import tsx scripts/official-client-offline-probe.ts /absolute/path/to/codex /absolute/path/to/agy
+    node --import tsx src/cli/orchestrate.ts doctor --restricted --transport online_proposal --template standard
+    node_modules/.bin/vitest run tests/online-*.test.ts tests/orchestration-engine.test.ts
+
+诊断命令未携带具体任务及材料授权，不能授予执行权；本次基础就绪但 can_dispatch=false，退出 1。断网探针只发送 initialize，丢弃 stderr 和响应原文，不存账户信息。客户端、内核、隔离器、配置、角色、模型或策略变化须重新验证。
+
+### 支持矩阵（两家同判，限上述构建）
+
+|项目|当前结论|证据或缺口|
+|---|---|---|
+|宿主仓库、项目指令、Git 钩子、个人插件目录、宿主 HOME、终端、外部网络、后代访问同一宿主资源|已强制限制（仅断网探针）|独立挂载、PID 和网络命名空间、空环境、临时 HOME、无控制终端；宿主标记与子进程反例见 B03|
+|协议权限请求、扩展开关、终端沙箱选项|仅可观察|握手未见工具请求；不据此认定无工具|
+|内建扩展、内置工具、浏览器、远端连接器、内置指令与钩子、内置终端及后代能否访问同一客户端资料|未验证|专用真实登录、重启/刷新、联网动作和会话清理均未实测|
+|仅允许必要官方服务且禁止同服务发布、工具取用身份|不支持|本次系统策略只能证明完全断网，不能以无限联网替代|
+
+B01：只给规划方离线模块，修复前仍派发 1 次模拟规划。改为计算整个模板、角色覆盖与实际授权交集后，缺少审计/审查模块时 0 派发、无候选工作树。B02：过期、版本及绑定漂移、自报成功均拒绝。B03：review/plan/replace 三次全新替身环境内固定回显成功，宿主监听命中 0，宿主标记、工具、假账号和环境变量对子进程同样不可达。B04：模拟宿主登录依赖被拒绝；真实登录所需范围未验证。上述不等于真实模型正例。
+
+后续选择：保留离线 v2；或等待/核验官方提供的专用订阅身份、纯文本无工具会话和系统层必要服务白名单，在隔离器可观测其完整生命周期后分别授权真实连接与推理。若需额外账号、付费 API 或改变用户工作流，先单独决策，禁止自动代换。
