@@ -1017,6 +1017,7 @@ function openDrawer(next) {
 }
 
 function closeDrawer() {
+  $('drawer-body').querySelector('.local-clients')?.remove();
   const trigger = drawerState?.trigger;
   const wasNode = drawerState?.mode === "node";
   drawerState = null;
@@ -2259,6 +2260,64 @@ function renderOrchestrationDrawer(body) {
   body.append(statSec);
 }
 
+function renderLocalClients(sec, id) {
+  const path = '/api/v1/local/projects/' + id + '/clients';
+  const box = el('div', 'local-clients');
+  sec.append(box);
+  const current = () => box.isConnected && folderProject === id && drawerState?.mode === 'onboarding';
+  async function load(change) {
+    if (!current() || box.hasAttribute('inert')) return;
+    box.setAttribute('inert', '');
+    try {
+      const data = await api(path, change);
+      if (!current()) return;
+      box.replaceChildren(el('h3', '', '客户端管理'));
+      if (data.token) {
+        const dialog = el('dialog', 'local-issued');
+        const value = 'Bearer ' + data.token;
+        const code = el('code', '', value);
+        const copy = el('button', 'primary compact-btn', '复制完整凭证值');
+        const close = el('button', 'secondary compact-btn', '已保存，关闭');
+        copy.onclick = async () => {
+          try { await navigator.clipboard.writeText(value); copy.textContent = '已复制'; }
+          catch { copy.textContent = '请手动选中上方内容复制'; }
+        };
+        close.onclick = () => dialog.close();
+        dialog.onclose = () => dialog.remove();
+        dialog.append(el('h3', '', change.name + ' · 仅显示一次'), el('p', '', '远程 HTTP · ' + location.origin + '/mcp'),
+          el('p', '', '请求头名称：Authorization。复制下方完整值，不要发到聊天中。'), code, copy, close);
+        document.body.append(dialog);
+        dialog.showModal();
+      }
+      box.append(el('p', 'small muted', data.available ? '仅列出本机签发的 HTTP 客户端。有效期 30 天，需保持项目授权。' : '此仓库不再只有一个项目，客户端访问已暂停。'));
+      for (const client of data.clients) {
+        const row = el('div', 'list-card');
+        const revoke = el('button', 'danger-btn compact-btn', '撤销');
+        revoke.onclick = () => { if (confirm('撤销 ' + client.name + '？原凭据将失效。')) void load({ remove: client.id }); };
+        row.append(el('strong', '', client.name), el('p', 'small muted', client.member + ' · 到期 ' + new Date(client.expires_at).toLocaleDateString()), revoke);
+        box.append(row);
+      }
+      if (!data.available) return;
+      const form = el('form', 'local-client-form');
+      const name = el('input');
+      name.placeholder = '名称，如 baizhi';
+      name.setAttribute('aria-label', '客户端名称');
+      name.required = true;
+      name.maxLength = 31;
+      name.pattern = '[a-z][a-z0-9_\\-]{0,30}';
+      name.title = '小写字母开头，可含数字、下划线和短横线';
+      const add = el('button', 'primary compact-btn', '添加客户端');
+      add.type = 'submit';
+      form.append(name, add);
+      form.onsubmit = e => { e.preventDefault(); void load({ name: name.value }); };
+      box.append(form);
+    } catch (error) {
+      if (current()) message(error.message, true);
+    } finally { box.removeAttribute('inert'); }
+  }
+  void load();
+}
+
 async function renderDrawer() {
   const drawer = $("drawer");
   const layout = document.querySelector(".stage-layout");
@@ -2312,7 +2371,9 @@ async function renderDrawer() {
     if (folderSession) {
       const info = el('details', 'small muted');
       info.append(el('summary', '', '连接诊断'), el('p', '', '服务端授权范围（不是 Git 地址）：' + project.repo));
+      const opening = drawerState, target = folderProject;
       const bridgeStatus = folderProject ? await api('/api/v1/local/projects/' + folderProject + '/bridge').catch(() => null) : null;
+      if (opening !== drawerState || target !== folderProject || !project) return;
       const statusText = bridgeStatus?.client_loaded ? '客户端已加载桥接工具。' : bridgeStatus?.configured
         ? '桥接已配置，等待客户端加载工具。' : '客户端连接尚未核验。请在本机检查现有配置和工具列表。';
       sec.append(el('p', '', statusText), info);
@@ -2334,11 +2395,15 @@ async function renderDrawer() {
         "p",
         "small muted",
         folderProject
-          ? "本机桥接由受信服务端按项目启动；客户端只读取受管 stdio 配置，不继承令牌。请检查是否已加载 switchboard_begin_work。"
+          ? "已有的 stdio 桥接无需重复配置。HTTP 客户端使用独立的 Authorization 请求头。"
           : "在编程客户端配置 MCP 地址和各自的 Agent 令牌。客户端通过 model_name 上报模型名，未上报时画板会注明。",
       ),
     );
     body.append(sec);
+    if (folderSession?.manage_clients) {
+      if (folderProject) renderLocalClients(sec, folderProject);
+      else sec.append(el('p', 'small muted', '管理客户端：请先通过「打开文件夹」进入已授权的项目。'));
+    }
     return;
   }
 

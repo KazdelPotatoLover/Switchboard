@@ -1,4 +1,6 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
+import { eq } from 'drizzle-orm';
+import { projects } from '../db/schema.js';
 import { basename, relative } from 'node:path';
 import { z } from 'zod';
 import { parseConnection } from '../client/connection.js';
@@ -12,7 +14,7 @@ import type { SoloBridgeHost } from './bridge-host.js';
 import { stale } from './directories.js';
 import type { LocalFolders } from './folders.js';
 import { connectionText, localConnection, setupFiles } from './install.js';
-import { ProjectIndex, type Binding, type IndexOwner, type SetupJob } from './project-index.js';
+import { clientMember, ProjectIndex, type Binding, type IndexOwner, type SetupJob } from './project-index.js';
 
 type Candidate = NonNullable<Awaited<ReturnType<LocalFolders['inspect']>>['candidate']>;
 type Grant = NonNullable<Credential['local_workspace']>['projects'][number];
@@ -397,6 +399,58 @@ export class LocalProjects {
     const grant = scope?.grantFor(projectId);
     if (!scope || !grant || access.opened.get(projectId) !== digest([scope.owner, grant])) throw unauthorized();
     return (await this.project(scope.owner, grant)).actor;
+  }
+
+  // Local actors are repository-scoped. Do not issue or accept a client for
+  // ambiguous repositories, including repositories with archived projects.
+  private async singleProject(repo: string, id: string) {
+    const rows = await this.service.db.select({ id: projects.id, state: projects.state })
+      .from(projects).where(eq(projects.repo, repo)).limit(2);
+    return rows.length === 1 && rows[0]?.id === id && rows[0].state === 'active';
+  }
+
+  private clientScope(admin: Credential, credentials: Credential[], id: string) {
+    const workspace = admin.local_workspace;
+    const grant = workspace?.projects.find(p => p.project_id === id);
+    if (!admin.local_admin || admin.role !== 'human' || !workspace?.manage_clients || !grant ||
+        Date.parse(admin.expires_at) <= Date.now()) return;
+    const agent = authenticate(this.token(grant.token_env_var) ?? '', credentials);
+    if (agent?.role !== 'agent' || agent.member !== grant.agent_member || agent.repo !== grant.repo) return;
+    const owner = { instance_id: workspace.instance_id, member: admin.member, repo: admin.repo };
+    return { owner, fingerprint: digest(grant), repo: grant.repo };
+  }
+
+  async clients(access: LocalAccess, id: string, input?: unknown) {
+    const change = input === undefined ? undefined : z.union([
+      z.object({ name: z.string().regex(/^[a-z][a-z0-9_-]{0,30}$/) }).strict(),
+      z.object({ remove: z.uuid() }).strict(),
+    ]).parse(input);
+    const actor = await this.boardActor(access, id);
+    const available = await this.singleProject(actor.repo, id);
+    const { admin, credentials } = access.current();
+    const scope = this.clientScope(admin, credentials, id);
+    if (!scope || scope.repo !== actor.repo) throw unauthorized();
+    if (!available && change && 'name' in change) throw unauthorized();
+    return { available, ...this.index.updateClients(scope.owner, id, scope.fingerprint, this.clock(), change) };
+  }
+
+  async clientActor(token: string, current: () => Credential[]): Promise<Actor | undefined> {
+    const id = /^sbl_([0-9a-f-]{36})_[a-f0-9]{64}$/.exec(token)?.[1];
+    if (!id || !z.uuid().safeParse(id).success) return;
+    const repo = current().find(c => c.local_workspace?.manage_clients && c.local_workspace.projects
+      .some(p => p.project_id === id))?.local_workspace?.projects.find(p => p.project_id === id)?.repo;
+    if (!repo || !await this.singleProject(repo, id)) return;
+    const credentials = current();
+    const hash = createHash('sha256').update(token).digest();
+    for (const admin of credentials) {
+      const scope = this.clientScope(admin, credentials, id);
+      if (!scope || scope.repo !== repo) continue;
+      const row = this.index.list(scope.owner, true).find(e => e.project_id === id && e.grant_fingerprint === scope.fingerprint);
+      const client = row?.clients?.find(c => Date.parse(c.expires_at) > this.clock().getTime() && timingSafeEqual(hash, Buffer.from(c.hash, 'hex')));
+      if (client && !credentials.some(c => c.repo === repo && c.member === clientMember(client))) {
+        return { role: 'agent', member: clientMember(client), repo, localClientProject: id };
+      }
+    }
   }
 
   recent(access: LocalAccess) {

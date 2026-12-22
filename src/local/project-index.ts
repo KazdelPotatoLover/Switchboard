@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { z } from 'zod';
@@ -16,7 +16,11 @@ const location = bindingSchema.pick({ path: true, directory_id: true, git_id: tr
 const reservation = location.extend({ rule: bindingSchema.shape.grant_fingerprint, port: z.number().int().min(1).max(65535),
   title: z.string().min(1).max(200), request_id: z.uuid() });
 const jobSchema = reservation.extend({ creation_id: z.uuid(), project_id: z.uuid().optional() });
+const clientSchema = z.object({ id: z.uuid(), name: z.string().regex(/^[a-z][a-z0-9_-]{0,30}$/),
+  expires_at: z.iso.datetime(), hash: bindingSchema.shape.fingerprint }).strict();
+export const clientMember = (client: { name: string; id: string }) => client.name + '-' + client.id.slice(0, 12);
 const recordSchema = bindingSchema.extend({ last_opened: z.iso.datetime(), request_id: z.uuid(), hidden: z.boolean(),
+  clients: z.array(clientSchema).max(32).optional(),
   bridge: bindingSchema.shape.fingerprint.optional(),
   enrollment: reservation.pick({ rule: true, request_id: true }).optional() });
 const indexSchema = z.object({ version: z.literal(1), owner: ownerSchema.strict(), entries: z.array(recordSchema).max(512),
@@ -186,6 +190,30 @@ export class ProjectIndex {
       if (existing) Object.assign(existing, next);
       else entries.push(next);
       return next;
+    });
+  }
+
+  updateClients(owner: IndexOwner, projectId: string, fingerprint: string, now: Date,
+    change?: { name: string } | { remove: string }) {
+    return this.access(owner, !!change, entries => {
+      const entry = entries.find(e => e.project_id === projectId && inside(this.root, e.path));
+      if (!entry || entry.grant_fingerprint !== fingerprint) throw conflict();
+      const clients = (entry.clients ?? []).filter(c => Date.parse(c.expires_at) > now.getTime());
+      let token: string | undefined;
+      if (change && 'name' in change) {
+        if (clients.length >= 32 || clients.some(c => c.name === change.name)) {
+          throw new DomainError('LOCAL_BINDING_CONFLICT', '客户端名称重复或已达 32 个，请先撤销旧凭据。', 409);
+        }
+        token = 'sbl_' + projectId + '_' + randomBytes(32).toString('hex');
+        clients.push(clientSchema.parse({ id: randomUUID(), name: change.name,
+          expires_at: new Date(now.getTime() + 30 * 86400000).toISOString(),
+          hash: createHash('sha256').update(token).digest('hex') }));
+      } else if (change) {
+        const index = clients.findIndex(c => c.id === change.remove);
+        if (index >= 0) clients.splice(index, 1);
+      }
+      if (change) entry.clients = clients;
+      return { clients: clients.map(c => ({ id: c.id, name: c.name, member: clientMember(c), expires_at: c.expires_at })), token };
     });
   }
 

@@ -25,6 +25,7 @@ export type NewProjectRule = z.infer<typeof newProject>;
 export const credentialSchema = z.object({
   local_workspace: z.object({
     instance_id: z.uuid(),
+    manage_clients: z.boolean().optional(),
     projects: z.array(localProject).max(128).refine(rows => new Set(rows.map(row => row.project_id)).size === rows.length),
     new_projects: z.array(newProject).max(128).refine(rows => new Set(rows.map(row => row.remote)).size === rows.length).optional(),
   }).strict().optional(),

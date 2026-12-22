@@ -20,6 +20,22 @@ function fixture() {
   return { root, state, owner, binding, index: new ProjectIndex(state, root) };
 }
 
+it('客户端凭据仅保存哈希，重开保留，过期或撤销后不可复用', () => {
+  const { root, state, owner, binding, index } = fixture();
+  const args = [owner, binding.project_id, binding.grant_fingerprint] as const;
+  index.remember(owner, binding, randomUUID(), new Date());
+  const issued = index.updateClients(...args, new Date(), { name: 'baizhi' });
+  expect(issued.token).toBeTruthy();
+  expect(readFileSync(join(state, readdirSync(state)[0]!), 'utf8').includes(issued.token!)).toBe(false);
+  expect(() => index.updateClients(...args, new Date(), { name: 'baizhi' })).toThrow(/重复/);
+  const next = new ProjectIndex(state, root);
+  next.remember(owner, binding, randomUUID(), new Date());
+  expect(next.updateClients(...args, new Date())).toEqual({ clients: issued.clients });
+  expect(next.updateClients(...args, new Date(issued.clients[0]!.expires_at)).clients).toHaveLength(0);
+  next.updateClients(...args, new Date(), { remove: issued.clients[0]!.id });
+  expect(index.updateClients(...args, new Date()).clients).toHaveLength(0);
+});
+
 it('不在预览时写文件，按本机实例、用户及原授权隔离，隐藏记录不会解绑', () => {
   const { root, state, owner, binding, index } = fixture();
   expect(index.list(owner)).toEqual([]);

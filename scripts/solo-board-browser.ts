@@ -7,6 +7,8 @@ import { join } from 'node:path';
 import { serve } from '@hono/node-server';
 import { eq } from 'drizzle-orm';
 import { chromium, type Browser } from 'playwright';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { createApp } from '../src/app.js';
 import { writeConnection } from '../src/client/connection.js';
 import type { Credential } from '../src/config.js';
@@ -316,7 +318,7 @@ try {
   execFileSync('git', ['remote', 'add', 'origin', 'git@example.invalid:team/other.git'], { cwd: folder });
   const id = randomUUID();
   await connection.db.insert(t.projects).values({ id, title: '另外一个项目', repo: otherRepo });
-  admin.local_workspace = { instance_id: randomUUID(), projects: [{ project_id: id, remote: otherRepo,
+  admin.local_workspace = { instance_id: randomUUID(), manage_clients: true, projects: [{ project_id: id, remote: otherRepo,
     repo: otherRepo, agent_member: agent.member, token_env_var: 'SWITCHBOARD_TEST_TOKEN' }] };
   writeConnection(folder, { version: 1, repo: otherRepo, member: agent.member, token_env_var: 'SWITCHBOARD_TEST_TOKEN',
     project_id: id, server_url: 'http://127.0.0.1:' + address.port + '/mcp' });
@@ -362,6 +364,32 @@ try {
   await picker.getByRole('button', { name: '查看最近项目 example/other' }).click();
   await picker.getByRole('button', { name: '打开已有项目' }).click();
   await page.locator('#project-select option[value="' + id + '"]').waitFor({ state: 'attached' });
+  await page.click('#btn-onboarding');
+  await page.getByLabel('客户端名称').fill('baizhi');
+  await page.getByRole('button', { name: '添加客户端' }).click();
+  const authorization = await page.locator('.local-issued code').innerText();
+  assert(authorization.startsWith('Bearer sbl_'));
+  await page.getByRole('button', { name: '已保存，关闭' }).click();
+  const endpoint = new URL('/mcp', page.url());
+  const headers = { Authorization: authorization };
+  const client = new Client({ name: 'test-local', version: '1' });
+  await client.connect(new StreamableHTTPClientTransport(endpoint, { requestInit: { headers } }));
+  try {
+    const tools = (await client.listTools()).tools.map(t => t.name);
+    assert(tools.includes('switchboard_begin_work') && !tools.includes('switchboard_manage_project'));
+    const result = await client.callTool({ name: 'switchboard_get_project', arguments: {} });
+    assert(!result.isError && JSON.stringify(result.structuredContent).includes(id));
+    assert((await client.callTool({ name: 'switchboard_get_project', arguments: { project_id: goal.project_id } })).isError);
+    assert.equal((await fetch(new URL('/api/v1/atlas', endpoint), { headers })).status, 401);
+    const route = new URL('/api/v1/local/projects/' + id + '/clients', endpoint);
+    assert.equal((await page.request.post(route.href, { data: { name: 'other' }, headers: { Origin: endpoint.origin } })).status(), 403);
+    page.once('dialog', d => void d.accept());
+    await page.locator('.local-clients').getByRole('button', { name: '撤销' }).click();
+    await page.locator('.local-clients .list-card').waitFor({ state: 'detached' });
+    await assert.rejects(client.listTools());
+  } finally { await client.close(); }
+  await page.click('#drawer-close');
+  console.log('✓ 客户端签发、HTTP 工具、项目约束、网页拒绝与撤销');
   await open.click();
   await picker.getByRole('button', { name: '从最近列表移除 example/other' }).click();
   await picker.getByText('暂无最近项目').waitFor();

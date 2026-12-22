@@ -285,6 +285,7 @@ export type ActorAuthContext = {
   session_id?: string;
 };
 export type Actor = {
+  localClientProject?: string;
   member: string;
   role: 'human' | 'agent';
   repo: string;

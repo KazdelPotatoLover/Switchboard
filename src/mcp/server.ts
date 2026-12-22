@@ -33,6 +33,9 @@ export const descriptions = {
 
 export function allowedMcpToolsForActor(actor: Actor): (keyof typeof descriptions)[] {
   const all = Object.keys(descriptions) as (keyof typeof descriptions)[];
+  if (actor.localClientProject) return all.filter(name => ['switchboard_get_project', 'switchboard_begin_work',
+    'switchboard_update_intent', 'switchboard_manage_claim', 'switchboard_report_progress', 'switchboard_get_context',
+    'switchboard_search_findings', 'switchboard_manage_session', 'switchboard_get_updates', 'switchboard_ack_updates'].includes(name));
   if (!actor.account) return all;
   return all.filter(name => {
     const policy = ACTION_POLICIES[name as Action];
@@ -62,6 +65,12 @@ export async function handleMcp(request: Request, actor: Actor, service: Collabo
       },
     }, async (args: Record<string, unknown>) => {
       try {
+        if (actor.localClientProject) {
+          if (args.project_id !== undefined && args.project_id !== actor.localClientProject) {
+            throw new DomainError('FORBIDDEN', '此客户端仅限已授权项目', 403);
+          }
+          if ('project_id' in schemas[action].shape) args.project_id = actor.localClientProject;
+        }
         const data = await service.execute(actor, action, args);
         const result = {
           data,

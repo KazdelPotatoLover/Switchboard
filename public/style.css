@@ -1201,6 +1201,12 @@ dialog select {
   background: #fee4e2;
 }
 
+.local-clients { margin-top: 20px; overflow-wrap: anywhere; }
+.local-client-form { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
+.local-client-form input { flex: 1; min-width: 120px; }
+.local-issued { width: min(440px, 94vw); }
+.local-issued code { display: block; overflow-wrap: anywhere; margin: 16px 0; user-select: all; }
+.local-issued button { margin: 4px; }
 .token-reveal {
   background: var(--warn-bg);
   border: 1px solid var(--warn);

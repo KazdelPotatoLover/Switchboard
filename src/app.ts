@@ -350,7 +350,8 @@ export function createApp(options: AppOptions) {
       const cookie = getCookie(c, cookieName);
       const session = cookie ? loginSessions.get(cookie) : undefined;
       const token = bearer ?? (session && session.expires > Date.now() ? session.token : '');
-      const actor = authenticate(token, options.credentials!());
+      const actor = bearer?.startsWith('sbl_') && local && (c.env as HttpBindings)?.incoming?.socket.remoteAddress === '127.0.0.1'
+        ? await local.clientActor(bearer, options.credentials!) : authenticate(token, options.credentials!());
       if (!actor) throw new DomainError('UNAUTHORIZED', 'Missing, expired or revoked credential', 401);
       c.set('actor', actor);
       await next();
@@ -411,7 +412,8 @@ export function createApp(options: AppOptions) {
       await next();
     });
     app.get('/api/v1/local/session', c => c.json({
-      data: { csrf_token: c.get('localAccess').session, recent: !!local }, meta: { request_id: c.get('requestId') },
+      data: { csrf_token: c.get('localAccess').session, recent: !!local,
+        manage_clients: local && c.get('localAccess').current().admin.local_workspace?.manage_clients }, meta: { request_id: c.get('requestId') },
     }));
     app.get('/api/v1/local/folders', async c => {
       if (Object.values(c.req.queries()).some(values => values.length !== 1)) {
@@ -427,6 +429,11 @@ export function createApp(options: AppOptions) {
       return c.json({ data, meta: { request_id: c.get('requestId') } });
     });
     if (local) {
+      app.on(['GET', 'POST'], '/api/v1/local/projects/:id/clients', async c => {
+        const data = await local.clients(c.get('localAccess'), uuidSchema.parse(c.req.param('id')),
+          c.req.method === 'POST' ? await c.req.json() : undefined);
+        return c.json({ data, meta: { request_id: c.get('requestId') } });
+      });
       if (options.soloBridge) app.get('/api/v1/local/projects/:id/bridge', async c => {
         const data = await local.bridgeStatus(c.get('localAccess'), uuidSchema.parse(c.req.param('id')));
         c.header('Cache-Control', 'no-store');
