@@ -105,7 +105,12 @@ try {
   assert.equal(detectGitRemoteRepo(folders[1]!), repo);
   assert.equal(detectGitRemoteRepo(folders[2]!), repo);
   await assert.rejects(runClientSetup({ cwd: folders[3]!, serverUrl, token: codexToken }), /Repository mismatch/);
+  await assert.rejects(runClientSetup({ cwd: folders[3]!, serverUrl, token: codexToken, repo, force: true }), /Repository mismatch/);
+  await assert.rejects(runClientSetup({ cwd: folders[1]!, serverUrl, token: codexToken, repo: 'wrong.invalid/' + repo }), /Repository mismatch/);
   const legacy = await runClientSetup({ cwd: local, serverUrl, token: codexToken });
+  execFileSync('git', ['remote', 'add', 'origin', 'git@example.invalid:other/app.git'], { cwd: local });
+  await assert.rejects(runClientCheck(local, { SWITCHBOARD_AGENT_TOKEN: codexToken }), /Repository mismatch/);
+  execFileSync('git', ['remote', 'remove', 'origin'], { cwd: local });
   assert.equal(legacy.connection.project_id, p1.id);
   const moved = join(workdir, 'relocated');
   renameSync(local, moved);

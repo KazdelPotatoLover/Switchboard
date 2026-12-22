@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { z } from 'zod';
+import { normalizeRepository } from '../auth/repo-normalize.js';
 
 export const CONNECTION_RELATIVE_PATH = '.switchboard/connection.json';
 export const SESSIONS_RELATIVE_DIR = '.switchboard/client-sessions';
@@ -120,6 +121,28 @@ export function detectGitRemoteRepo(cwd: string): string | null {
   } catch {
     return null;
   }
+}
+
+// Unlike the display slug, the authorization check must retain the Git host.
+// A missing repository is supported by the existing CLI, an unreadable origin is not.
+export function gitOriginIdentity(cwd: string): string | undefined {
+  const git = (...args: string[]) => execFileSync('git', args, {
+    cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 3000, maxBuffer: 32768,
+  }).trim();
+  try {
+    const remotes = git('remote');
+    if (!remotes) return undefined;
+    const url = git('remote', 'get-url', '--all', 'origin');
+    if (/^(?:https?:\/\/|ssh:\/\/|git:\/\/|[a-zA-Z0-9._-]+@[a-zA-Z0-9.-]+:)/.test(url)) return normalizeRepository(url);
+  } catch {
+    // Setup may target a fresh directory. Fail closed for a broken Git tree.
+    let parent = resolve(cwd);
+    while (!existsSync(resolve(parent, '.git'))) {
+      if (dirname(parent) === parent) return undefined;
+      parent = dirname(parent);
+    }
+  }
+  throw new Error('Repository mismatch: cannot verify Git origin');
 }
 
 export function isSwitchboardIgnored(cwd: string): boolean {

@@ -7,7 +7,7 @@ import { repositoriesMatch } from '../auth/repo-normalize.js';
 import {
   atomicWritePrivateFile,
   connectionPath,
-  detectGitRemoteRepo,
+  gitOriginIdentity,
   isSwitchboardIgnored,
   readConnection,
   removeConnection,
@@ -275,13 +275,19 @@ export async function probeSwitchboardServer(params: {
 
 export async function runClientSetup(options: SetupOptions): Promise<SetupResult> {
   const tokenEnvVar = options.tokenEnvVar ?? 'SWITCHBOARD_AGENT_TOKEN';
-  const detectedRepo = options.repo ?? detectGitRemoteRepo(options.cwd) ?? undefined;
+  const detectedRepo = gitOriginIdentity(options.cwd);
+  if (detectedRepo && options.repo && !repositoriesMatch(detectedRepo, options.repo)) {
+    throw new Error('Repository mismatch: --repo does not match Git origin');
+  }
   const probe = await probeSwitchboardServer({
     serverUrl: options.serverUrl,
     token: options.token,
-    expectedRepo: detectedRepo,
+    expectedRepo: detectedRepo ?? options.repo,
     expectedMember: options.member,
   });
+  if (options.repo && probe.repo !== options.repo && !repositoriesMatch(probe.repo, options.repo)) {
+    throw new Error('Repository mismatch: --repo does not match credential');
+  }
 
   const activeProjects = probe.projects.filter((p) => p.state === 'active');
   let selectedProjectId = options.projectId;
@@ -353,6 +359,10 @@ export async function runClientCheck(cwd: string, env: NodeJS.ProcessEnv = proce
   gitIgnored: boolean;
 }> {
   const connection = readConnection(cwd);
+  const origin = gitOriginIdentity(cwd);
+  if (origin && !repositoriesMatch(connection.repo, origin)) {
+    throw new Error('Repository mismatch: saved connection does not match Git origin');
+  }
   const token = env[connection.token_env_var] ?? '';
   if (!token) {
     throw new Error(`Environment variable ${connection.token_env_var} is not set`);
