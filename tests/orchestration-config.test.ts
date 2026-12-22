@@ -24,6 +24,14 @@ import { runOfflineDiagnostics } from '../src/orchestration/diagnostics.js';
 import { resolve } from 'node:path';
 
 describe('orchestration config & structured contracts (A3)', () => {
+  it('B02: transport drift invalidates cached write permission',()=>{
+    const dir=mkdtempSync(join(tmpdir(),'transport-drift-'));
+    try {
+      const file=join(dir,'local.json');
+      writeFileSync(file,JSON.stringify({...createDefaultOrchestrationConfig(),restricted_transport:'online_proposal'}));
+      expect(loadLatestWorkspaceScopePolicy(dir,file,'offline_module').ok).toBe(false);
+    } finally { rmSync(dir,{recursive:true,force:true}); }
+  });
   it('creates a valid decoupled default config with company API strictly disabled', () => {
     const cfg = createDefaultOrchestrationConfig();
     expect(cfg.enabled).toBe(false);

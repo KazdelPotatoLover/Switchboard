@@ -6,6 +6,7 @@ import {
   isNegativeFinding,
   layoutCollaborationGraph,
   modelLabel,
+  orchestrationNotice,
 } from "/graph.js";
 import { hitTestNode, renderCanvasFrame } from "/canvas-renderer.js";
 
@@ -734,7 +735,7 @@ function renderStatusBar() {
   );
   if (waitingRuns.length) {
     const first = waitingRuns[0];
-    const phase = orchStateLabels[first.current_step?.phase];
+    const phase = orchestrationNotice(first) ?? orchStateLabels[first.current_step?.phase];
     const label = waitingRuns.length === 1 && phase ? `${phase} · 等待人工处理` : `${waitingRuns.length} 条协同运行等待人工处理`;
     const chip = el("button", "status-chip warn", label);
     chip.type = "button";
@@ -1799,6 +1800,8 @@ function renderOrchestrationDrawer(body) {
       card.append(head);
 
       const cur = run.current_step;
+      const notice = orchestrationNotice(run);
+      if (notice) card.append(el('p', 'small', notice));
       const curModel = cur ? (cur.status==='running' && !cur.reconnecting ? '当前 · ' : '最近 · ')+stepModelLabel(cur, cur.reconnecting) : '等待步骤';
       card.append(el("p", "small muted", `当前阶段：${cur ? (orchStateLabels[cur.phase] ?? cur.phase) : "-"} · 模型：${curModel} · 返修：${run.repair_count} 次`));
       if (run.latest_audit_verdict) {
@@ -1855,6 +1858,13 @@ function renderOrchestrationDrawer(body) {
     const entries=detail.events ?? [];
     const steps=detail.steps ?? [];
     const rounds=entries.filter(e=>e.event_type==='evidence.collecting').length;
+    if (r.state==='waiting_input' && r.waiting_reason==='缺少隔离能力') {
+      detailSec.append(el('p','isolation-note','能力不支持 · 请从原对话查询各角色的隔离预检结果'));
+    }
+    const tested=steps.filter(s=>s.phase==='testing' && s.candidate_sha===r.candidate_sha && s.run_epoch===r.run_epoch).at(-1);
+    if (r.candidate_sha && tested?.status==='completed' && tested.artifact_summary?.overall_passed===true) {
+      detailSec.append(el('p','small','本地执行 · 本地测试通过 · '+r.candidate_sha.slice(0,12)));
+    }
     detailSec.append(el('p','small muted','补证 '+rounds+' 次 · '+(r.state==='finalizing'?'等待同步':orchStateLabels[r.state] ?? r.state)));
     const eventIndex=new Map(entries.flatMap((e,i)=>e.event_type==='step.started' ? [[e.payload.step_id,i]] : []));
     const timeline=steps.map(step=>({step,at:Date.parse(step.started_at),order:eventIndex.get(step.id)}));

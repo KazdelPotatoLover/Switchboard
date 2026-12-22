@@ -134,6 +134,23 @@ function shortFileName(file) {
   return parts.length > 2 ? parts.slice(-2).join('/') : file;
 }
 
+// Render only recognized facts. Never infer a proposal from a generic implementing step.
+export function orchestrationNotice(run) {
+  if (!run) return null;
+  if (run.state === 'finalizing') return '等待同步';
+  if (run.state === 'waiting_input' && [run.notice,run.waiting_reason].includes('缺少隔离能力')) return '能力不支持';
+  if (run.state === 'code_review' && run.notice === '正在补证') return '正在补证';
+  if (run.state === 'waiting_input' && run.latest_audit_verdict === 'missing_evidence') return '审计待补证';
+  if (run.current_step?.phase === 'testing' && run.current_step.status === 'completed' &&
+      run.current_step.overall_passed === true && run.candidate_sha && run.current_step.candidate_sha === run.candidate_sha) return '本地测试通过';
+  if (run.state === 'implementing') {
+    if (run.proposal_stage === 'awaiting_proposal') return '等待模型返回提案';
+    if (run.proposal_stage === 'proposal_validated') return '提案已校验';
+    if (run.proposal_stage === 'applying_offline') return '离线应用中';
+  }
+  return null;
+}
+
 export function modelLabel(record) {
   if (record?.orchestration?.model_source === 'unconfirmed') return '模型待确认';
   return record?.model_name?.trim() || '模型未上报';
@@ -332,7 +349,7 @@ export function buildCollaborationGraph(atlas, findings = [], options = {}) {
       hasOverlap: hasUncoordOverlap,
       hasCoordinatedOverlap: hasAnyOverlap && !hasUncoordOverlap,
       headerLeft: claimHint,
-      headerRight: c.orchestration?.reconnecting ? 'reconnecting' : c.orchestration?.notice ?? c.orchestration?.state ?? (waiting ? 'waiting' : blocked ? 'blocked' : c.status),
+      headerRight: c.orchestration?.reconnecting ? 'reconnecting' : orchestrationNotice(c.orchestration) ?? c.orchestration?.notice ?? c.orchestration?.state ?? (waiting ? 'waiting' : blocked ? 'blocked' : c.status),
       label: c.title,
       footer: shortScope(c.likely_scope, uncoordOverlapFiles, coordOverlapFiles),
       lines: wrapLines(c.title),

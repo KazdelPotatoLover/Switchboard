@@ -1,5 +1,15 @@
 # Switchboard 单人多模型协同开发与官方客户端接入指南
 
+### 联网提案的当前边界
+
+默认 restricted_transport 为 offline_module，不更改原非受限工作流。online_proposal 是**拒绝派发的预检入口**，不是已上线的推理功能。先在目标仓库使用下列离线检查，不要使用 --online：
+
+    npm run orch -- doctor --restricted --transport online_proposal --template standard
+
+检查结果分别列出环境、连接、模板、角色、隔离及授权；单独 doctor 不持有工作授权，返回非零不是授权邀请。仓库配置不能自行放行；本机 SWITCHBOARD_RESTRICTED_TRANSPORT 与项目配置冲突时拒绝。即使都选 online_proposal，也只生成本地阻塞状态，不能使用普通会话、旧服务端或模拟模块绕过。原对话用同一个 run_id 查看或取消，不得追认旧候选。旧离线 v2 和非受限任务请保持原配置；不要切换已登记运行的模式。
+
+Codex 0.179.0 和 agy 1.6.1 只通过断网初始化。真实上线前必须逐项目、逐供应商与角色核实官方登录、子进程与工具边界、最小出站、模型身份、材料授权及新证据版本。升级或策略变化后重新验证。当前允许组合为空。见[能力矩阵、回归和限制](online-model-isolated-execution-progress.md)。
+
 **受限候选 v2**：仅支持 Linux 的 /usr/bin/bwrap、用户命名空间和 /usr/bin/node。每个参与 provider 需由本机用户配置受信任的绝对路径 isolated_stdio_module，模块必须在无网络、无宿主账号、只读运行时中以 stdio 工作；默认示例不启用。联网官方 CLI 不满足此限制。每个测试使用本机批准的 Node 命令。写范围取交集。自动补证 evidence_limits.max_rounds 为 0–2，max_seconds 为 0–30，零禁用；不重置既有消耗。不要用扩大授权、关闭隔离或重建单据来绕过历史证据缺失。
 
 > 适用定位：个人开发者多模型 AI 编程协同平台（保留已有多用户账号、项目隔离与团队协作能力）。

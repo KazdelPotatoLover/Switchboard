@@ -201,6 +201,15 @@ try {
   assert.ok(runsText.includes('最近有效活动'), '缺少真实活动时间');
   assert.ok(runsText.includes('结论来源：执行器') && runsText.includes('补证 0 次'), '时间线须区分模型判断和执行器事实');
   assert.ok(!runsText.includes(repo), 'UI must never display local absolute worktree path');
+  // Synthetic projection cases only: no model traffic or provider claim.
+  const labels=await page.evaluate(async path=>{
+    const {orchestrationNotice:label}=await import(path);
+    return [label({state:'implementing'}), label({state:'implementing',proposal_stage:'awaiting_proposal'}),
+      label({state:'implementing',proposal_stage:'proposal_validated'}),label({state:'implementing',proposal_stage:'applying_offline'}),
+      label({state:'waiting_input',waiting_reason:'缺少隔离能力'}),label({state:'waiting_input',latest_audit_verdict:'missing_evidence'}),
+      label({state:'finalizing'})];
+  },'/graph.js');
+  assert.deepEqual(labels,[null,'等待模型返回提案','提案已校验','离线应用中','能力不支持','审计待补证','等待同步']);
 
   // Switch to Config subtab
   await page.click('[data-orch-tab="config"]');

@@ -26,6 +26,38 @@ function makeBridgeWorkspace(enabled: boolean): string {
 }
 
 describe('Bridge local orchestration tools (D1/D2/T06/T07/T10)', () => {
+  it('B14/B15: an unsupported transport returns local facts once and never spawns a legacy worker',async()=>{
+    const dir=makeBridgeWorkspace(true), config=createDefaultOrchestrationConfig();
+    config.enabled=true;
+    config.restricted_transport='online_proposal';
+    writeFileSync(join(dir,ORCHESTRATION_CONFIG_RELATIVE_PATH),JSON.stringify(config));
+    const bridge=new SwitchboardStdioBridge({cwd:dir,token:'test-tok'});
+    const previous=process.env.SWITCHBOARD_ORCH_NO_SPAWN;
+    process.env.SWITCHBOARD_ORCH_NO_SPAWN='1';
+    try {
+      const args={change_id:randomUUID(),request_id:randomUUID(),allowed_write_paths:['src/math.ts']};
+      const start=async (input:Record<string,unknown>)=>bridge.handleCallTool('switchboard_run_start',input);
+      const data=(await start(args)).structuredContent?.data as {run_id:string};
+      expect(data).toMatchObject({status:'waiting_input',preflight:{model_requests:0,wrote:false,can_dispatch:false}});
+      expect(JSON.stringify(data)).toContain('egress_policy_unavailable');
+      expect(JSON.stringify(data)).not.toContain('src/math.ts');
+      expect((await start(args)).structuredContent?.data).toMatchObject({run_id:data.run_id,already_active:true});
+      expect((await start({...args,allowed_write_paths:['src']})).isError).toBe(true);
+      for (const allowed_write_paths of [[],['../file'],['other'],['.env']]) {
+        expect((await start({change_id:randomUUID(),allowed_write_paths})).isError).toBe(true);
+      }
+      const result=await bridge.handleCallTool('switchboard_run_status',{run_id:data.run_id});
+      expect(result.structuredContent?.data).toMatchObject({sync_pending:false,change_id:args.change_id,
+        restricted_transport:'online_proposal',preflight:{can_dispatch:false,model_requests:0,wrote:false}});
+      const control={run_id:data.run_id,expected_control_version:1};
+      expect((await bridge.handleCallTool('switchboard_run_control',{...control,action:'resume'})).isError).toBe(true);
+      expect((await bridge.handleCallTool('switchboard_run_control',{...control,action:'cancel'})).structuredContent?.data).toMatchObject({state:'cancelled'});
+    } finally {
+      if (previous===undefined) delete process.env.SWITCHBOARD_ORCH_NO_SPAWN;
+      else process.env.SWITCHBOARD_ORCH_NO_SPAWN=previous;
+      await bridge.shutdown(); rmSync(dir,{recursive:true,force:true});
+    }
+  });
   it('hides local orchestration tools when orchestration is disabled (T10 regression guard)', async () => {
     const dir = makeBridgeWorkspace(false);
     const bridge = new SwitchboardStdioBridge({ cwd: dir, token: 'test-tok', clientId: randomUUID(), log: () => {} });

@@ -24,7 +24,7 @@ export const capabilityAttestationSchema = z.object({
 export type OnlineCapabilityAttestation = z.infer<typeof capabilityAttestationSchema>;
 
 export function assessOnlineProposalCapability(input: {
-  transport: RestrictedTransport; installed: boolean; module?: string; client_version?: string;
+  transport: RestrictedTransport; installed?: boolean; module?: string; client_version?: string;
   attestation?: unknown; now?: string; binding?: string; model_verified?: boolean;
 }) {
   const blockers: string[] = [];
@@ -35,7 +35,8 @@ export function assessOnlineProposalCapability(input: {
   }
   // No verified official-only egress controller or independent tool confinement yet.
   blockers.push('online_boundary_unverified', 'egress_policy_unavailable', 'tool_isolation_unverified');
-  if (!input.installed) blockers.push('missing_cli');
+  if (input.installed === false) blockers.push('missing_cli');
+  if (input.installed === undefined) blockers.push('cli_unverified');
   if (!input.model_verified) blockers.push('model_identity_unverified');
   const receipt = capabilityAttestationSchema.safeParse(input.attestation);
   if (!receipt.success) {
@@ -84,7 +85,7 @@ export function restrictedPreflight(config: OrchestrationConfig, opts: {
     const provider = model ? config.providers[model.provider] : undefined;
     const binding = createHash('sha256').update(JSON.stringify([platform(),release(),transport,name,role,profile,config])).digest('hex');
     const capability = assessOnlineProposalCapability({transport, binding, module:provider?.isolated_stdio_module,
-      installed:!!model && !!opts.installed?.has(model.provider) });
+      installed:model ? opts.installed?.has(model.provider) : false });
     const reasons = [...capability.blockers];
     if (!provider?.enabled || provider.kind === 'company_gpt_api' || (online && provider.billing_mode !== 'subscription')) reasons.push('provider_unavailable');
     if (!policy || !model || (writer ? policy.access_mode !== 'workspace_write' || !model.supports_write :

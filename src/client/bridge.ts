@@ -24,7 +24,7 @@ import {
   type BridgeJournal,
 } from './journal.js';
 import { BRIDGE_CAPABILITIES, BridgeLifecycle } from './lifecycle.js';
-import { loadOrchestrationConfig } from '../orchestration/config.js';
+import { loadOrchestrationConfig, startWritePathsSchema } from '../orchestration/config.js';
 import { loadRunJournal, matchesRunConnection } from '../orchestration/journal.js';
 import {
   applyLocalRunControl,
@@ -43,6 +43,8 @@ const LOCAL_ORCHESTRATION_TOOLS: Tool[] = [
       type: 'object',
       properties: {
         change_id: { type: 'string', description: 'UUID of the change registered via switchboard_begin_work' },
+        allowed_write_paths: { type:'array', minItems:1, maxItems:100, items:{type:'string'},
+          description:'Explicit user-approved write ceiling only. Never infer from likely_scope or a model proposal.' },
         template: { type: 'string', enum: [...WORKFLOW_TEMPLATES], description: 'Workflow template (standard, quick_fix, audit_only, parallel_split)' },
         implementer_role: { type: 'string', description: 'Optional implementer role override (e.g., implementer_backend or implementer_frontend)' },
         role_overrides: { type: 'object', additionalProperties: { type: 'string' }, description: 'Optional role -> model_profile overrides' },
@@ -492,6 +494,7 @@ export class SwitchboardStdioBridge {
         const data = launchLocalOrchestrationRun({
           cwd: this.options.cwd,
           change_id: changeId,
+          allowed_write_paths: startWritePathsSchema.optional().parse(rawArgs.allowed_write_paths),
           template: typeof rawArgs.template === 'string' ? rawArgs.template as WorkflowTemplateName : undefined,
           implementer_role: typeof rawArgs.implementer_role === 'string' ? rawArgs.implementer_role : undefined,
           role_overrides: rawArgs.role_overrides && typeof rawArgs.role_overrides === 'object'

@@ -524,7 +524,14 @@ export function isPidAlive(pid: number): boolean {
  * Returns true if this run was registered with (or bound to) a Switchboard server,
  * independent of whether `.switchboard/connection.json` is currently readable (R18).
  */
+export function localPreflightOnly(j:OrchestrationRunJournal) {
+  return j.restricted_transport==='online_proposal' && !j.server_registered && !j.executor_session_id &&
+    !j.lease_id && !j.worktree_path && !j.candidate_sha && !j.steps.length && j.budget_usage.model_tasks===0 &&
+    j.events.length===1 && j.events[0]?.event_type==='run.preflight_blocked';
+}
+
 export function isRunServerRegistered(journal: OrchestrationRunJournal): boolean {
+  if (localPreflightOnly(journal)) return false;
   if (journal.server_registered) return true;
   if (journal.executor_session_id) return true;
   if (journal.server_url) {

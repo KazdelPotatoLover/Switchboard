@@ -40,7 +40,7 @@
 
 | 本地桥接工具 | 用途 |
 | --- | --- |
-| `switchboard_run_start` | 为已通过 `switchboard_begin_work` 登记的 `change_id` 启动本地多模型协同运行，立即返回 `run_id`（拒绝入口仍持有主租约时启动） |
+| `switchboard_run_start` | 为已通过 `switchboard_begin_work` 登记的 `change_id` 启动本地多模型协同运行，立即返回 `run_id`（拒绝入口仍持有主租约时启动）。可传用户显式授权的非空 allowed_write_paths，只能缩小范围；likely_scope 不是授权。联网预检未通过返回 waiting_input 和 preflight，不启动工作进程。 |
 | `switchboard_run_status` | 查询本地协同运行阶段、各步骤实际模型、预算使用、候选分支与增量事件 |
 | `switchboard_run_control` | 提交 `pause` / `resume` / `cancel` / `correct` / `switch_role_model` 控制指令（要求 `expected_control_version`） |
 
@@ -79,3 +79,5 @@
 - `extra_user_actions` 记录用户为协调工作额外执行的操作次数。明确观察到没有额外操作时填 0，未知时省略。
 - `avoided_work` 列出实际省去的重复调查（`investigation`）或实现（`implementation`），每项附脱敏证据。仅命中候选或声明复用关系时不要填入。
 - 从 Switchboard 根目录运行 `npm run metrics:report -- owner/repo <project-uuid>`，按目标查看上报的次数、证据、复用来源和反馈采用情况。无次数记录时返回 `null`。总计只包含有记录的观察，覆盖范围见 `requirements_with_action_counts`。
+
+联网隔离尚未通过时，switchboard_run_status 的 preflight 记录角色阻塞原因、model_requests、wrote 和 recovery。入口一次性告知，不轮询等待模型。未向服务端注册的运行不在共享画板伪造进度，可用原运行及控制版本本地取消，不能以其他模式恢复。无真实模型或外发授权时不要执行联网诊断。

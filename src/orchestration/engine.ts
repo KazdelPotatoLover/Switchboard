@@ -947,7 +947,8 @@ export class OrchestrationEngine {
     const isWriter = roleCfg.access_mode === 'workspace_write';
     const checkWriteScope = () => {
       if (!isWriter || !(this.defaultConfigPath || params.journal.config_path || existsSync(resolveOrchestrationConfigPath(params.repoRoot)))) return;
-      const latest = loadLatestWorkspaceScopePolicy(params.repoRoot, params.journal.config_path ?? this.defaultConfigPath);
+      const latest = loadLatestWorkspaceScopePolicy(params.repoRoot, params.journal.config_path ?? this.defaultConfigPath,
+        params.journal.restricted_transport ?? 'offline_module');
       if (!latest.ok || effectiveWritePaths.some(path => !intersectWriteScopes(effectiveWritePaths,
         latest.policy.allowed_write_paths, latest.policy.deny_write_paths).includes(path)) ||
         latest.policy.deny_write_paths.some(p => !(params.denyWritePaths ?? this.config.workspace.deny_write_paths).includes(p))) {
@@ -1331,7 +1332,7 @@ export class OrchestrationEngine {
           deny_write_paths: [...this.config.workspace.deny_write_paths],
         };
       }
-      const res = loadLatestWorkspaceScopePolicy(repoRoot, effectiveConfigPath);
+      const res = loadLatestWorkspaceScopePolicy(repoRoot, effectiveConfigPath,transport);
       if (!res.ok) return { ok: false, reason: res.reason };
       return {
         ok: true,
@@ -2014,6 +2015,7 @@ export class OrchestrationEngine {
             environmentReady:true, connectionReady:false, authorized:false,
           });
           journal.state = 'waiting_input';
+          journal.candidate_sha = null;
           journal.waiting_reason = '联网隔离能力不支持，未派发、未写入：' + report.blockers.join(', ');
           journal.owner_pid = 0;
           appendRunEvent(journal,'run.preflight_blocked','local_executor',{ blockers:report.blockers });
@@ -2226,6 +2228,7 @@ export class OrchestrationEngine {
           authorized: templateName === 'audit_only' || journal.allowed_write_paths.length > 0,
         });
         if (!preflight.can_dispatch) {
+          if (!journal.worktree_path && !journal.candidate_branch) journal.candidate_sha = null;
           appendRunEvent(journal, 'run.preflight_blocked', 'local_executor', { blockers:preflight.blockers });
           return await pauseForUser('隔离预检未通过：' + preflight.blockers.join(', '));
         }

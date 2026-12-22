@@ -16,6 +16,7 @@
   5. 遇到重要踩坑、测试失败或用户明确否定方向时，调用 `switchboard_record_feedback`（若不存在则降级用 `switchboard_publish_findings` 并注明来源）写清适用条件与原因（用户未给原因时传 `null`），不要将单次意见当成全项目永久禁令。
   6. 普通工程实现分歧通过 `switchboard_propose_decision` / `switchboard_review_decision` 协商；若涉及改变用户明确需求边界，回到当前对话向用户澄清。
 - 多模型协同模式（仅用户明确要求“用协同模式 / 让多模型协同”且本地桥接启用时使用）：
+  - 仅按用户明确授权传 allowed_write_paths，likely_scope、模型建议与外发清单均不是写授权。预检阻塞时一次性报告原 change_id / run_id、角色及缺失条件、已派发次数、是否已写入和恢复条件。未注册的联网预检只可本地查询或取消；不要切换到旧模式、扩大权限或改用另一计费渠道。
   - 补证、重审、等待同步均跟踪原 run_id，不算交付。浏览器仅观察与追溯；纠正通过原对话的 switchboard_run_control，附 expected_control_version、理由和新规则，勿重复建单。仅独立需求另建工作。
   1. 先调用 `switchboard_begin_work` 登记目标与未认领工作（**不要**提前认领主租约），再调用本地工具 `switchboard_run_start` 传入 `change_id` 与模板（默认 `standard`，可选 `quick_fix` / `audit_only` / `parallel_split`）。
   2. 委派后停止直接改代码。保留 `run_id`；在客户端支持等待时，间隔查询 `switchboard_run_status`，直至交付、停止或需要用户决定。等待响应和退避由执行器自行推进，不要为此重复启动或要求用户说“继续”。只汇报 `progress` 中观测到的活动、实际模型、重试原因和剩余预算。交付时附候选分支、SHA、测试与审计结果。

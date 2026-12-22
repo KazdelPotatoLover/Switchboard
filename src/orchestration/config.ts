@@ -14,6 +14,8 @@ const safeRelativeScopeSchema = z.string().min(1).max(300).refine(p => {
   return !SENSITIVE_PATH_FRAGMENTS.some(frag => lower === frag || lower.startsWith(`${frag}/`) || lower.endsWith(`/${frag}`) || lower.includes(`/${frag}/`));
 }, 'Write scope must be a safe repository-relative path without "..", absolute prefixes, or sensitive files');
 
+export const startWritePathsSchema = z.array(safeRelativeScopeSchema).min(1).max(100);
+
 const baseProviderSchema = z.object({
   isolated_stdio_module: z.string().startsWith('/').endsWith('.mjs').max(400).optional(),
   kind: z.enum(PROVIDER_KINDS),
@@ -449,6 +451,7 @@ export type WorkspaceWriteScopePolicy = {
 export function loadLatestWorkspaceScopePolicy(
   cwd: string,
   explicitPath?: string,
+  expectedTransport?: RestrictedTransport,
 ): { ok: true; policy: WorkspaceWriteScopePolicy; path: string } | { ok: false; reason: string; path: string } {
   const path = resolveOrchestrationConfigPath(cwd, explicitPath);
   if (!existsSync(path)) {
@@ -457,6 +460,9 @@ export function loadLatestWorkspaceScopePolicy(
   try {
     const raw = JSON.parse(readFileSync(path, 'utf8')) as unknown;
     const parsed = orchestrationConfigSchema.parse(raw);
+    if (expectedTransport && (parsed.restricted_transport ?? 'offline_module') !== expectedTransport) {
+      return {ok:false,path,reason:'restricted_transport changed; revalidate the original boundary before continuing'};
+    }
     return {
       ok: true,
       path,

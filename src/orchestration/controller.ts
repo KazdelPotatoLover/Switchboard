@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { readConnection } from '../client/connection.js';
 import { canonical } from '../domain/contracts.js';
 import { recoveryAdvice } from './model-step.js';
+import { restrictedPreflight } from './online-capability.js';
 import { buildInitialScopePolicy, loadOrchestrationConfig, sanitizeConfigForWeb, type OrchestrationConfig } from './config.js';
 import {
   appendRunEvent,
@@ -14,6 +15,7 @@ import {
   hasUnconfirmedStop,
   findActiveLocalRunForChange,
   isPidAlive,
+  localPreflightOnly,
   isRunServerRegistered,
   listLocalRunJournals,
   loadControlQueue,
@@ -27,6 +29,7 @@ import {
 import { WORKFLOW_TEMPLATES, type WorkflowTemplateName } from './types.js';
 
 export type LocalRunStartInput = {
+  allowed_write_paths?: string[];
   cwd: string;
   change_id: string;
   template?: WorkflowTemplateName;
@@ -93,13 +96,23 @@ function spawnDetachedCli(cwd: string, runId: string, args: string[], token?: st
 export function launchLocalOrchestrationRun(
   input: LocalRunStartInput,
   opts: { spawnWorker?: boolean; token?: string; configOverride?: OrchestrationConfig } = {},
-): { run_id: string; status: string; template: WorkflowTemplateName; already_active?: boolean } {
+): { run_id: string; status: string; template: WorkflowTemplateName; already_active?: boolean; preflight?: ReturnType<typeof preflightFacts> } {
   if (isOrchestrationSubagentProcess()) {
     throw new Error('POLICY_BLOCKED: Subagents are forbidden from starting recursive orchestration runs');
   }
   // Serialize the entire deduplication + seed operation across independent bridge processes.
   const unlock = lockRunJournal(input.cwd, 'start');
   try { return seedLocalRun(input, opts); } finally { unlock(); }
+}
+
+function preflightFacts(j:OrchestrationRunJournal) {
+  const blocked=j.events.filter(e=>e.run_epoch===j.run_epoch && e.event_type==='run.preflight_blocked').at(-1);
+  if (!blocked) return;
+  return {can_dispatch:false, blockers:blocked.payload.blockers, model_requests:j.budget_usage.model_tasks,
+    wrote:j.steps.some(s=>s.phase==='implementing'||s.phase==='repairing') ? 'unknown' : false,
+    recovery:j.restricted_transport==='online_proposal'
+      ? '等待官方出站、工具与身份隔离及服务端证据版本核验；当前仅可查询或取消，不得改用其他通道'
+      : '按角色核对离线模块与写入授权，再恢复原运行'};
 }
 
 function seedLocalRun(input: LocalRunStartInput, opts: { spawnWorker?: boolean; token?: string; configOverride?: OrchestrationConfig }) {
@@ -115,6 +128,8 @@ function seedLocalRun(input: LocalRunStartInput, opts: { spawnWorker?: boolean; 
   }
 
   const paramsHash = createHash('sha256').update(canonical({
+    ...(input.allowed_write_paths ? {allowed_write_paths:input.allowed_write_paths} : {}),
+    ...(config.restricted_transport==='online_proposal' ? {restricted_transport:config.restricted_transport} : {}),
     change_id: input.change_id,
     template,
     expected_requirement_version: input.expected_requirement_version ?? null,
@@ -158,7 +173,11 @@ function seedLocalRun(input: LocalRunStartInput, opts: { spawnWorker?: boolean; 
   const runId = randomUUID();
   const nowIso = new Date().toISOString();
 
-  const initialScopePolicy = buildInitialScopePolicy(undefined, config.workspace.allowed_write_paths, config.workspace.deny_write_paths);
+  const initialScopePolicy = buildInitialScopePolicy(input.allowed_write_paths, config.workspace.allowed_write_paths, config.workspace.deny_write_paths);
+  if (input.allowed_write_paths && (!input.allowed_write_paths.length || initialScopePolicy.effective_empty)) {
+    throw new Error('POLICY_BLOCKED: empty write scope');
+  }
+  if (input.implementer_role && !Object.hasOwn(config.roles,input.implementer_role)) throw new Error('VALIDATION_ERROR: unknown implementer');
   const journal: OrchestrationRunJournal = {
     version: 1,
     run_id: runId,
@@ -220,6 +239,15 @@ function seedLocalRun(input: LocalRunStartInput, opts: { spawnWorker?: boolean; 
     updated_at: nowIso,
     completed_at: null,
   };
+  if (config.restricted_transport==='online_proposal') {
+    const report=restrictedPreflight(config,{template,implementer:input.implementer_role,overrides:journal.role_overrides,
+      environmentReady:!!conn,connectionReady:false,authorized:false});
+    journal.state='waiting_input';
+    journal.waiting_reason='联网隔离能力不支持，未派发、未写入';
+    appendRunEvent(journal,'run.preflight_blocked','local_executor',{blockers:report.blockers});
+    saveRunJournal(input.cwd,journal);
+    return {run_id:runId,status:journal.state,template,already_active:false,preflight:preflightFacts(journal)};
+  }
   saveRunJournal(input.cwd, journal);
 
   if (opts.spawnWorker !== false) {
@@ -299,8 +327,10 @@ export function getLocalRunStatus(cwd: string, runId?: string, sinceSeq = 0, con
     change_id: journal.change_id,
     template: journal.template,
     state: journal.state,
-    sync_pending:!!journal.pending_completion || journal.events.some(e=>!e.synced),
-    legacy_diagnosis:journal.acceptance_contract ? undefined : {
+    restricted_transport:journal.restricted_transport,
+    preflight:!terminal && journal.state==='waiting_input' ? preflightFacts(journal) : undefined,
+    sync_pending:!localPreflightOnly(journal) && (!!journal.pending_completion || journal.events.some(e=>!e.synced)),
+    legacy_diagnosis:journal.acceptance_contract || localPreflightOnly(journal) ? undefined : {
       acceptance_version:1,history_verified:false,requires_confirmation:!terminal,
       reusable:journal.steps.filter(s=>s.status==='completed').map(s=>s.phase),
       reusable_as:'仅供追溯；定义变化后不沿用批准', missing:['policy_interval','rule_bindings'],
@@ -384,6 +414,9 @@ export function applyLocalRunControl(input: LocalRunControlInput) {
     throw new Error('POLICY_BLOCKED: Subagents are forbidden from invoking orchestration control actions');
   }
 
+  if (input.action!=='cancel' && loadRunJournal(input.cwd,input.run_id)?.restricted_transport==='online_proposal') {
+    throw new Error('POLICY_BLOCKED: online_proposal 暂不支持恢复或改换模式');
+  }
   if (input.action==='correct' && input.correction?.acceptance_contract) {
     const prior=loadRunJournal(input.cwd,input.run_id);
     if (!prior?.acceptance_contract && (!input.correction.confirm_upgrade || !input.reason?.trim() || !input.correction.conversation_key)) {

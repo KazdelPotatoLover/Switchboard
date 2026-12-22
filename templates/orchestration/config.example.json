@@ -1,6 +1,7 @@
 {
   "version": 1,
   "enabled": false,
+  "restricted_transport": "offline_module",
   "evidence_limits": { "max_rounds": 2, "max_seconds": 30 },
   "default_template": "standard",
   "providers": {

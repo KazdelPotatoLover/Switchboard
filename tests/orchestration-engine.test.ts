@@ -211,6 +211,7 @@ describe('真实协议故障回归（仅模拟子进程）', () => {
       expect(journal.budget_usage.model_tasks).toBe(0);
       expect(journal.waiting_reason).toContain('egress_policy_unavailable');
       expect(journal.worktree_path).toBeFalsy();
+      expect(journal.candidate_sha).toBeNull();
       const other = new OrchestrationEngine(makeTestConfig());
       try {
         await expect(other.resume({repoRoot:repo,runId:journal.run_id})).rejects.toThrow(/transport/);

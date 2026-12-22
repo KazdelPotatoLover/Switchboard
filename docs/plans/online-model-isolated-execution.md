@@ -1,6 +1,6 @@
 # 官方联网模型与本地隔离执行开发计划
 
-**状态**　待实施，基线 `23ea801`。下文的接口、配置、状态字段和验收用例均为设计建议。已实现范围见[验收实施记录](../orchestration-implementation-progress.md)，已有约束见[上一阶段计划](orchestration-acceptance-and-evidence.md)。
+**状态**　基线 `23ea801`。已实施 P0–P4 的断网验证、拒绝派发及本地回放部分，联网出口未通过，P5 未启动。下文仍为目标和验收条件；分项结果与未验证项见[本次实施记录](../online-model-isolated-execution-progress.md)，前期范围见[验收实施记录](../orchestration-implementation-progress.md)，已有约束见[上一阶段计划](orchestration-acceptance-and-evidence.md)。
 
 **首版要回答的问题**　用户在 Codex 对话中说“让 Neon 规划、GPT 审查、Hydrogen 实现、GPT 审计。增加 clamp 和测试，只交付本地候选，不合并、不推送”。能否沿用两个官方客户端的登录方式，让真实模型做出修改，同时证明运行期间受控进程无法改动主分支或推送代码？
 

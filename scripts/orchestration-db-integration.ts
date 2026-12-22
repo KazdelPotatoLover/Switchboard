@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { defineAcceptance } from '../src/domain/acceptance.js';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -91,8 +91,24 @@ let server: ReturnType<typeof createServer> | null = null;
 
 try {
   await connection.client.unsafe(`CREATE SCHEMA "${schema}"`);
+  // B15: upgrade an actual pre-017 schema with an existing row, then replay migrations.
+  await connection.client.begin(async tx=>{
+    await tx.unsafe('CREATE TABLE schema_migrations (version INT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT now())');
+    for (const file of readdirSync('migrations').filter(f=>/^\d+_.+\.sql$/.test(f)).sort()) {
+      const version=Number(file.split('_')[0]);
+      if (version>=17) continue;
+      await tx.unsafe(readFileSync(join('migrations',file),'utf8'));
+      await tx.unsafe('INSERT INTO schema_migrations(version) VALUES ($1)',[version]);
+    }
+    await tx.unsafe("INSERT INTO projects(id,repo,title) VALUES (gen_random_uuid(),'legacy/probe','fixture')");
+    await tx.unsafe("INSERT INTO goals(id,project_id,repo,title,objective,acceptance,created_by) SELECT gen_random_uuid(),id,repo,'pre017','unchanged','[]','fixture' FROM projects WHERE repo='legacy/probe'");
+  });
   await migrate(url, schema);
   await migrate(url, schema);
+  const old=await connection.client.unsafe("SELECT objective,acceptance_contract FROM goals WHERE title='pre017'");
+  assert.equal(old[0]?.objective,'unchanged');
+  assert.equal(old[0]?.acceptance_contract,null);
+  assert.equal((await connection.client.unsafe('SELECT version FROM schema_migrations WHERE version=17')).length,1);
 
   const accounts = new AccountService(connection.db);
   await accounts.verifyInstanceMode('accounts', instanceId);
