@@ -10,13 +10,14 @@ import { z, ZodError } from 'zod';
 import { AccountService, RECENT_AUTH_WINDOW_MS, SESSION_IDLE_MS, recordAudit, type AuthenticatedWebSession } from './auth/accounts.js';
 import { ProjectAccessService } from './auth/projects.js';
 import { RateLimiter } from './auth/rate-limit.js';
-import { authenticate, type Credential } from './config.js';
+import { authenticate, authenticatedCredential, type Credential } from './config.js';
 import * as t from './db/schema.js';
 import { DomainError, schemas, type Actor, type Action } from './domain/contracts.js';
 import { ACTION_POLICIES } from './domain/permissions.js';
 import { computeOrchestrationStats, getProjectRunDetail, listProjectRuns } from './domain/orchestration.js';
 import type { CollaborationService } from './domain/service.js';
 import { LocalFolders } from './local/folders.js';
+import { LocalProjects, type LocalAccess } from './local/projects.js';
 import { handleMcp } from './mcp/server.js';
 
 export type AppOptions = {
@@ -24,6 +25,8 @@ export type AppOptions = {
   authMode?: 'local' | 'accounts';
   credentials?: () => Credential[];
   soloRoot?: string;
+  soloState?: string;
+  localToken?: (name: string) => string | undefined;
   publicOrigin?: string;
   instanceId?: string;
   allowedHosts?: string[];
@@ -39,7 +42,7 @@ export type AppOptions = {
 type AppEnvironment = {
   Variables: {
     actor?: Actor;
-    localCsrf: string;
+    localAccess: LocalAccess;
     webSession?: AuthenticatedWebSession;
     requestId: string;
   };
@@ -70,7 +73,7 @@ export function createApp(options: AppOptions) {
   const rateLimiter = options.rateLimiter ?? new RateLimiter(clock);
 
   const app = new Hono<AppEnvironment>();
-  const loginSessions = new Map<string, { token: string; expires: number; csrf: string }>();
+  const loginSessions = new Map<string, { token: string; expires: number; csrf: string; opened: Map<string, string> }>();
   const cookieName = 'switchboard_session';
   const allowedHosts = (options.allowedHosts ?? ['localhost', '127.0.0.1']).map(h => h.toLowerCase());
   if (options.soloRoot && (authMode !== 'local' || options.trustProxy || options.publicOrigin ||
@@ -222,7 +225,7 @@ export function createApp(options: AppOptions) {
       for (const [key, session] of loginSessions) if (session.expires <= Date.now()) loginSessions.delete(key);
       if (loginSessions.size >= 500) throw new DomainError('UPSTREAM_UNAVAILABLE', 'Too many board sessions', 503);
       const key = randomBytes(32).toString('hex');
-      loginSessions.set(key, { token, expires: Date.now() + 8 * 3600000, csrf: randomBytes(32).toString('hex') });
+      loginSessions.set(key, { token, expires: Date.now() + 8 * 3600000, csrf: randomBytes(32).toString('hex'), opened: new Map() });
       setSessionCookie(c, key);
       return c.json({ data: actor });
     }
@@ -366,8 +369,11 @@ export function createApp(options: AppOptions) {
   app.use('/api/*', authenticateApiRequest);
   app.use('/mcp', authenticateMcpRequest);
 
+  if (options.soloState && !options.soloRoot) throw new Error('私有索引需要单人工作台授权目录');
   if (options.soloRoot) {
     const folders = new LocalFolders(options.soloRoot, clock);
+    const local = options.soloState && new LocalProjects(options.soloRoot, options.soloState, folders,
+      options.service, clock, options.localToken ?? (() => undefined));
     app.use('/api/v1/local/*', async (c, next) => {
       const socket = (c.env as HttpBindings | undefined)?.incoming?.socket;
       const host = c.req.header('host');
@@ -380,31 +386,63 @@ export function createApp(options: AppOptions) {
           !host || !['127.0.0.1', 'localhost'].some(h => host === h + (socket.localPort === 80 ? '' : ':' + socket.localPort)) ||
           (site && site !== 'same-origin') || (origin ? origin !== 'http://' + host : site !== 'same-origin' || c.req.method !== 'GET') ||
           Object.keys(c.req.header()).some(h => /^(forwarded$|x-forwarded-|x-real-ip$|authorization$)/i.test(h)) ||
-          !session || session.expires <= Date.now() || actor?.role !== 'human' ||
-          !authenticate(session.token, options.credentials!().filter(a => a.local_admin && a.role === 'human' &&
-            a.member === actor.member && a.repo === actor.repo))) {
+          !session || !cookie || session.expires <= Date.now() || actor?.role !== 'human') {
         throw new DomainError('FORBIDDEN', '仅允许本机管理员的同源浏览器会话', 403);
       }
+      const current = () => {
+        const credentials = options.credentials!();
+        const admin = authenticatedCredential(session.token, credentials);
+        if (!admin?.local_admin || admin.role !== 'human' || admin.member !== actor.member || admin.repo !== actor.repo ||
+            loginSessions.get(cookie) !== session || session.expires <= Date.now()) {
+          throw new DomainError('FORBIDDEN', '仅允许本机管理员的同源浏览器会话', 403);
+        }
+        return { admin, credentials };
+      };
+      current();
       if (c.req.path !== '/api/v1/local/session' && !safeCompare(c.req.header('x-csrf-token') ?? '', session.csrf)) {
         throw new DomainError('FORBIDDEN', '请重新获取本机会话', 403);
       }
-      c.set('localCsrf', session.csrf);
+      c.set('localAccess', { session: session.csrf, port: socket.localPort!, opened: session.opened, current });
       await next();
     });
     app.get('/api/v1/local/session', c => c.json({
-      data: { csrf_token: c.get('localCsrf') }, meta: { request_id: c.get('requestId') },
+      data: { csrf_token: c.get('localAccess').session }, meta: { request_id: c.get('requestId') },
     }));
     app.get('/api/v1/local/folders', async c => {
       if (Object.values(c.req.queries()).some(values => values.length !== 1)) {
         throw new DomainError('VALIDATION_ERROR', 'Query parameters must occur once');
       }
-      const data = await folders.list(c.get('localCsrf'), c.req.query());
+      const data = await folders.list(c.get('localAccess').session, c.req.query());
       return c.json({ data, meta: { request_id: c.get('requestId') } });
     });
     app.post('/api/v1/local/projects/inspect', async c => {
-      const data = await folders.inspect(c.get('localCsrf'), await c.req.json());
+      const access = c.get('localAccess');
+      const body = await c.req.json();
+      const data = local ? await local.inspect(access, body) : (await folders.inspect(access.session, body)).preview;
       return c.json({ data, meta: { request_id: c.get('requestId') } });
     });
+    if (local) {
+      app.post('/api/v1/local/projects/open', async c => {
+        const data = await local.open(c.get('localAccess'), await c.req.json());
+        return c.json({ data, meta: { request_id: c.get('requestId') } });
+      });
+      app.get('/api/v1/local/projects/recent', c => c.json({
+        data: local.recent(c.get('localAccess')), meta: { request_id: c.get('requestId') },
+      }));
+      app.delete('/api/v1/local/projects/recent/:id', c => c.json({
+        data: local.hide(c.get('localAccess'), uuidSchema.parse(c.req.param('id'))), meta: { request_id: c.get('requestId') },
+      }));
+      app.get('/api/v1/local/projects/:id/atlas', async c => {
+        const projectId = uuidSchema.parse(c.req.param('id'));
+        const actor = await local.boardActor(c.get('localAccess'), projectId);
+        const tag = await options.service.atlasFingerprint(actor, projectId);
+        c.header('ETag', tag);
+        if (c.req.header('if-none-match') === tag) return c.body(null, 304);
+        const data = await options.service.project(actor, projectId);
+        return c.json({ data: { ...data, projects: data.projects.filter(p => p.id === projectId) },
+          meta: { request_id: c.get('requestId') } });
+      });
+    }
   }
 
   // ---- Accounts-mode Account & Project Management Routes ----

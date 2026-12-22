@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
-import { resolveServerConfig, resolveSoloRoot } from '../src/config.js';
+import { credentialSchema, resolveServerConfig, resolveSoloRoot, resolveSoloState } from '../src/config.js';
 
 const dbUrl = 'postgres://switchboard:secret@127.0.0.1:55432/switchboard';
 
@@ -11,6 +11,10 @@ describe('A3 server configuration mode separation', () => {
     const args = ['--solo-workspace', '--folder-root=/tmp/projects'];
     expect(resolveSoloRoot(local, [])).toBeUndefined();
     expect(resolveSoloRoot(local, args)).toBe('/tmp/projects');
+    expect(resolveSoloState('/tmp/projects', args)).toBeUndefined();
+    expect(resolveSoloState('/tmp/projects', [...args, '--solo-state=/tmp/state'])).toBe('/tmp/state');
+    expect(() => resolveSoloState(undefined, ['--solo-state=/tmp/state'])).toThrow();
+    expect(() => resolveSoloState('/tmp/projects', ['--solo-state=relative'])).toThrow();
     for (const bad of [args.slice(0, 1), args.slice(1), [...args, args[1]!], ['--solo-workspace', '--folder-root=/'],
       ['--solo-workspace', '--folder-root=relative']]) expect(() => resolveSoloRoot(local, bad)).toThrow();
     for (const override of [{ SWITCHBOARD_HOST: '0.0.0.0' }, { SWITCHBOARD_TRUST_PROXY: 'true' },
@@ -20,6 +24,19 @@ describe('A3 server configuration mode separation', () => {
     const accounts = resolveServerConfig({ DATABASE_URL: dbUrl, SWITCHBOARD_AUTH_MODE: 'accounts',
       SWITCHBOARD_INSTANCE_ID: randomUUID(), SWITCHBOARD_PUBLIC_URL: 'http://127.0.0.1:3000' });
     expect(() => resolveSoloRoot(accounts, args)).toThrow();
+  });
+
+  it('只接受管理员明确授权的项目、真实主机及凭据引用', () => {
+    const project = { project_id: randomUUID(), agent_member: 'codex', repo: 'org/app', remote: 'example.invalid/org/app', token_env_var: 'SWITCHBOARD_AGENT_TOKEN' };
+    const admin = { member: 'owner', role: 'human', repo: 'org/home', token_hash: '1'.repeat(64), expires_at: new Date().toISOString(),
+      local_admin: true, local_workspace: { instance_id: randomUUID(), projects: [project] } };
+    expect(credentialSchema.parse(admin)).toEqual(admin);
+    for (const projects of [[project, project], [{ ...project, remote: 'org/app' }], [{ ...project, remote: 'host.invalid/org/other' }],
+      [{ ...project, token_env_var: 'PATH' }], [{ ...project, token: 'not-stored' }]]) {
+      expect(credentialSchema.safeParse({ ...admin, local_workspace: { ...admin.local_workspace, projects } }).success).toBe(false);
+    }
+    expect(credentialSchema.safeParse({ ...admin, role: 'agent' }).success).toBe(false);
+    expect(credentialSchema.safeParse({ ...admin, local_admin: false }).success).toBe(false);
   });
 
   it('resolves legacy local mode when SWITCHBOARD_AUTH_FILE is provided', () => {

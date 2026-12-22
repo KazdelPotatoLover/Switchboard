@@ -1,12 +1,13 @@
 import { serve } from '@hono/node-server';
 import { createApp } from './app.js';
 import { AccountService } from './auth/accounts.js';
-import { loadCredentials, resolveServerConfig, resolveSoloRoot } from './config.js';
+import { loadCredentials, resolveServerConfig, resolveSoloRoot, resolveSoloState } from './config.js';
 import { connectDatabase } from './db/client.js';
 import { CollaborationService } from './domain/service.js';
 
 const config = resolveServerConfig(process.env);
 const soloRoot = resolveSoloRoot(config, process.argv.slice(2));
+const soloState = resolveSoloState(soloRoot, process.argv.slice(2));
 if (config.authMode === 'local') {
   loadCredentials(config.authFile);
 }
@@ -29,6 +30,8 @@ const app = createApp(
     ? {
       authMode: 'local',
       soloRoot,
+      soloState,
+      localToken: name => process.env[name],
       service,
       credentials: () => loadCredentials(config.authFile),
       allowedHosts: config.allowedHosts,

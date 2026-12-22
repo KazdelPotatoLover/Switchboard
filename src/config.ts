@@ -2,25 +2,45 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
 import { z } from 'zod';
+import { normalizeRepository, repositoriesMatch } from './auth/repo-normalize.js';
 import type { Actor } from './domain/contracts.js';
 
 export type AuthMode = 'local' | 'accounts';
 
+const localProject = z.object({
+  project_id: z.uuid(), repo: z.string().min(1).max(200), agent_member: z.string().min(1).max(100),
+  token_env_var: z.string().max(128).regex(/^SWITCHBOARD_[A-Z0-9_]+_TOKEN$/),
+  remote: z.string().max(300).nullable(),
+}).strict().refine(({ remote, repo }) => {
+  if (remote === null) return true;
+  try {
+    return /^[a-z0-9.-]+\.[a-z0-9-]+\/[^/]+\//.test(remote) && normalizeRepository(remote) === remote && repositoriesMatch(repo, remote);
+  } catch { return false; }
+});
+
 export const credentialSchema = z.object({
+  local_workspace: z.object({
+    instance_id: z.uuid(),
+    projects: z.array(localProject).max(128).refine(rows => new Set(rows.map(row => row.project_id)).size === rows.length),
+  }).strict().optional(),
   local_admin: z.boolean().optional(),
   member: z.string().min(1).max(100), role: z.enum(['human', 'agent']), repo: z.string().min(1).max(200),
   token_hash: z.string().regex(/^[a-f0-9]{64}$/), expires_at: z.iso.datetime(),
-});
+}).refine(c => !c.local_workspace || (c.role === 'human' && c.local_admin === true));
 export type Credential = z.infer<typeof credentialSchema>;
 
 export function loadCredentials(path: string): Credential[] {
   return z.array(credentialSchema).min(1).parse(JSON.parse(readFileSync(path, 'utf8')));
 }
 
-export function authenticate(token: string, credentials: Credential[]): Actor | undefined {
+export function authenticatedCredential(token: string, credentials: Credential[]): Credential | undefined {
   if (!token || token.length > 1024) return undefined;
   const hash = createHash('sha256').update(token).digest();
-  const match = credentials.find(c => Date.parse(c.expires_at) > Date.now() && timingSafeEqual(hash, Buffer.from(c.token_hash, 'hex')));
+  return credentials.find(c => Date.parse(c.expires_at) > Date.now() && timingSafeEqual(hash, Buffer.from(c.token_hash, 'hex')));
+}
+
+export function authenticate(token: string, credentials: Credential[]): Actor | undefined {
+  const match = authenticatedCredential(token, credentials);
   return match ? { member: match.member, repo: match.repo, role: match.role } : undefined;
 }
 
@@ -65,6 +85,16 @@ export function resolveSoloRoot(config: ServerConfig, argv: string[]): string | 
     throw new Error('单人工作台仅允许 Linux 本机 local 登录、回环监听且不使用代理');
   }
   return resolve(root);
+}
+
+export function resolveSoloState(root: string | undefined, argv: string[]): string | undefined {
+  const args = argv.filter(arg => arg.startsWith('--solo-state='));
+  if (!args.length) return undefined;
+  const dir = args[0]!.slice('--solo-state='.length);
+  if (!root || args.length !== 1 || !isAbsolute(dir) || dir === '/' || resolve(dir) !== dir) {
+    throw new Error('私有索引需要启用单人工作台并指定一个 --solo-state=绝对目录');
+  }
+  return dir;
 }
 
 const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;

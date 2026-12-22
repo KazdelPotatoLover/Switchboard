@@ -5,8 +5,8 @@ import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { z } from 'zod';
 import { DomainError } from '../domain/contracts.js';
-import { denied, directoryId, stale, withDirectory, type Directory } from './directories.js';
-import { previewGit } from './git-preview.js';
+import { denied, directoryId, optionalStat, stale, withDirectory, type Directory } from './directories.js';
+import { metadata, previewGit } from './git-preview.js';
 
 const listing = z.object({ parent_id: z.uuid().optional(), cursor: z.uuid().optional() }).strict()
   .refine(q => !q.parent_id || !q.cursor);
@@ -114,20 +114,29 @@ export class LocalFolders {
     });
   }
 
-  async inspect(session: string, raw: unknown) {
+  async inspect(session: string, raw: unknown, checkConnection = false) {
     const input = selection.parse(raw);
     const location = 'path' in input ? this.manual(input.path) : this.lookup(session, input.folder_id);
     return this.visit(session, location, async (dir, _path, crumbs, ancestor) => {
       const folder = crumbs.at(-1)!;
-      if (!dir.git) return ancestor
+      if (!dir.git) return { preview: ancestor
         ? { ...folder, kind: 'subdirectory', git_root: ancestor, guidance: '这是仓库子目录，请选择 Git 根目录。' }
-        : { ...folder, kind: 'not_git', guidance: '此目录不是 Git 仓库，请选择已有仓库或自行初始化后重试。' };
-      const git = await previewGit(dir);
-      const notes = [git.remote_status === 'local' ? '本地 Git 仓库。' : '尚未授权此仓库。'];
+        : { ...folder, kind: 'not_git', guidance: '此目录不是 Git 仓库，请选择已有仓库或自行初始化后重试。' } };
+      const { preview: git, gitId, configDigest } = await previewGit(dir);
+      const notes: string[] = [];
+      if (git.remote_status === 'local') notes.push('本地 Git 仓库。');
+      else if (!checkConnection) notes.push('尚未授权此仓库。');
       if (git.remote_status === 'unverified') notes.push('无法确认唯一远程，请检查本地配置。');
       if (ancestor) notes.push('这是嵌套仓库，请明确选择目标仓库。');
       if (git.unborn) notes.push('当前分支首次提交前无法创建隔离工作树。');
-      return { ...folder, kind: 'git', nested: !!ancestor, parent_git_root: ancestor, ...git, guidance: notes.join('') };
+      const connection = checkConnection && await optionalStat(join(dir.fdPath, '.switchboard'))
+        ? await withDirectory(dir, '.switchboard', d => metadata(d, 'connection.json', 16384,
+          () => new DomainError('LOCAL_CONNECTION_INVALID', '现有连接过大，请在本机检查', 409))) : null;
+      return {
+        preview: { ...folder, kind: 'git', nested: !!ancestor, parent_git_root: ancestor, ...git, guidance: notes.join('') },
+        // Never serialize this part into a board, API response or shared storage.
+        candidate: { path: dir.path, directory_id: dir.id, git_id: gitId, configDigest, connection, git },
+      };
     });
   }
 }

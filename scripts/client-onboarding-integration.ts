@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import postgres from 'postgres';
@@ -10,7 +10,7 @@ import { createApp } from '../src/app.js';
 import { connectDatabase } from '../src/db/client.js';
 import { migrate } from '../src/db/migrate.js';
 import { CollaborationService } from '../src/domain/service.js';
-import type { Credential } from '../src/config.js';
+import { credentialSchema, type Credential } from '../src/config.js';
 import {
   hasManagedAgentsBlock,
   runClientCheck,
@@ -37,7 +37,12 @@ const credentials: Credential[] = [
 ];
 
 const workdir = mkdtempSync(join(tmpdir(), 'switchboard-setup-int-'));
-const server = serve({ fetch: createApp({ service, credentials: () => credentials, soloRoot: workdir }).fetch, hostname: '127.0.0.1', port: 0 });
+const state = mkdtempSync(join(tmpdir(), 'switchboard-private-'));
+const otherToken = randomBytes(32).toString('hex');
+const tokens = new Map([['SWITCHBOARD_AGENT_TOKEN', codexToken], ['SWITCHBOARD_SECOND_TOKEN', otherToken]]);
+let now = Date.now();
+const server = serve({ fetch: createApp({ service, credentials: () => credentials, soloRoot: workdir,
+  soloState: state, localToken: name => tokens.get(name), clock: () => new Date(now) }).fetch, hostname: '127.0.0.1', port: 0 });
 if (!server.listening) await new Promise<void>((r) => server.once('listening', r));
 const addr = server.address();
 assert(addr && typeof addr !== 'string');
@@ -108,6 +113,24 @@ try {
   await assert.rejects(runClientSetup({ cwd: folders[3]!, serverUrl, token: codexToken, repo, force: true }), /Repository mismatch/);
   await assert.rejects(runClientSetup({ cwd: folders[1]!, serverUrl, token: codexToken, repo: 'wrong.invalid/' + repo }), /Repository mismatch/);
   const legacy = await runClientSetup({ cwd: local, serverUrl, token: codexToken });
+  const remoteRepo = 'example.invalid/' + repo;
+  const secondRepo = 'example.invalid/other/app';
+  const remoteProject = await service.execute(humanActor, 'switchboard_manage_project', {
+    request_id: randomUUID(), operation: 'create', title: 'Remote App', planning_agents: [],
+  }) as { project: { id: string } };
+  const otherProject = await service.execute({ ...humanActor, repo: secondRepo }, 'switchboard_manage_project', {
+    request_id: randomUUID(), operation: 'create', title: 'Other App', planning_agents: [],
+  }) as { project: { id: string } };
+  credentials.push({ ...credentials[1]!, repo: secondRepo, token_hash: createHash('sha256').update(otherToken).digest('hex') });
+  const grant = { repo, project_id: p1.id, agent_member: 'codex', token_env_var: 'SWITCHBOARD_AGENT_TOKEN', remote: null };
+  credentials[0] = credentialSchema.parse({ ...credentials[0], local_workspace: { instance_id: randomUUID(), projects: [grant,
+    { ...grant, project_id: remoteProject.project.id, remote: remoteRepo },
+    { ...grant, project_id: otherProject.project.id, remote: secondRepo, repo: secondRepo, token_env_var: 'SWITCHBOARD_SECOND_TOKEN' },
+  ] } });
+  for (const cwd of folders.slice(1, 3)) {
+    await runClientSetup({ cwd, serverUrl, token: codexToken, projectId: remoteProject.project.id });
+  }
+  await runClientSetup({ cwd: folders[3]!, serverUrl, token: otherToken, tokenEnvVar: 'SWITCHBOARD_SECOND_TOKEN' });
   execFileSync('git', ['remote', 'add', 'origin', 'git@example.invalid:other/app.git'], { cwd: local });
   await assert.rejects(runClientCheck(local, { SWITCHBOARD_AGENT_TOKEN: codexToken }), /Repository mismatch/);
   execFileSync('git', ['remote', 'remove', 'origin'], { cwd: local });
@@ -128,13 +151,23 @@ try {
     const session = await fetch(origin + '/api/v1/local/session', { headers });
     assert.equal(session.status, 200);
     const csrf = (await session.json()).data.csrf_token;
+    const read = async (path: string, method = 'GET', status = 200) => {
+      const response = await fetch(origin + '/api/v1/local/projects/' + path, { method, headers: { ...headers, 'X-CSRF-Token': csrf } });
+      assert.equal(response.status, status, path);
+      const text = await response.text();
+      for (const privateValue of [state, workdir, otherToken, codexToken, 'SWITCHBOARD_SECOND_TOKEN']) assert(!text.includes(privateValue));
+      return JSON.parse(text).data;
+    };
     const post = async (action: string, body: object, status = 200) => {
       const response = await fetch(origin + '/api/v1/local/projects/' + action, {
         method: 'POST', headers: { ...headers, 'Content-Type': 'application/json', 'X-CSRF-Token': csrf }, body: JSON.stringify(body),
       });
       assert.equal(response.status, status, action + ' 应符合接入契约');
-      return (await response.json()).data;
+      const text = await response.text();
+      for (const secret of [state, workdir, otherToken, codexToken, 'SWITCHBOARD_SECOND_TOKEN', 'SWITCHBOARD_AGENT_TOKEN']) assert(!text.includes(secret));
+      return JSON.parse(text).data;
     };
+    assert.deepEqual((await read('recent')).projects, []);
     const remote = await post('inspect', { path: folders[1] });
     const clone = await post('inspect', { path: folders[2] });
     assert.equal(remote.remote, 'example.invalid/' + repo);
@@ -143,18 +176,82 @@ try {
     assert.equal((await post('inspect', { path: folders[3] })).remote, 'example.invalid/other/app');
     await post('inspect', { path: folders[3], repo }, 400);
     await post('inspect', { path: folders[4] }, 403);
+    assert.deepEqual(readdirSync(state), []);
+    assert.equal(remote.action, 'associate_existing');
+    await read(otherProject.project.id + '/atlas', 'GET', 403);
+    const request = { confirmation_id: remote.confirmation_id, request_id: randomUUID() };
+    const another = await fetch(origin + '/auth/login', {
+      method: 'POST', headers: { Origin: origin, 'Content-Type': 'application/json' }, body: JSON.stringify({ token: humanToken }),
+    });
+    const separate = { ...headers, Cookie: another.headers.get('set-cookie')!.split(';')[0]! };
+    const otherSession = await fetch(origin + '/api/v1/local/session', { headers: separate });
+    const separateHeaders = { ...separate, 'X-CSRF-Token': (await otherSession.json()).data.csrf_token };
+    assert.equal((await fetch(origin + '/api/v1/local/projects/open', {
+      method: 'POST', headers: { ...separateHeaders, 'Content-Type': 'application/json' }, body: JSON.stringify(request),
+    })).status, 409);
+    await post('open', { ...request, repo }, 400);
+    await post('open', { ...request, project_id: p1.id }, 400);
+    const openedRemote = await post('open', request);
+    assert.equal(openedRemote.project_id, remoteProject.project.id);
+    assert.equal(openedRemote.connection_status, 'client_unverified');
+    assert.equal((await fetch(origin + '/api/v1/local/projects/' + openedRemote.project_id + '/atlas', { headers: separateHeaders })).status, 403);
+    assert.deepEqual(await post('open', request), openedRemote);
+    await post('open', { ...request, request_id: randomUUID() }, 409);
+    await post('open', { confirmation_id: clone.confirmation_id, request_id: randomUUID() }, 409);
+    await post('inspect', { path: folders[2] }, 409);
+    const openFolder = async (path: string) => {
+      const preview = await post('inspect', { path });
+      assert(!JSON.stringify(preview).includes('SWITCHBOARD_'));
+      return post('open', { confirmation_id: preview.confirmation_id, request_id: randomUUID() });
+    };
+    for (const [path, id] of [[folders[3]!, otherProject.project.id], [folders[1]!, remoteProject.project.id]] as const) {
+      assert.equal((await openFolder(path)).project_id, id);
+      const atlas = await read(id + '/atlas');
+      assert.equal(atlas.selected_project_id, id);
+      assert.deepEqual(atlas.projects.map((p: { id: string }) => p.id), [id]);
+    }
+    assert.equal((await fetch(origin + '/api/v1/atlas?project_id=' + otherProject.project.id, { headers })).status, 404);
+    tokens.delete('SWITCHBOARD_SECOND_TOKEN');
+    await read(otherProject.project.id + '/atlas', 'GET', 403);
+    assert.equal((await read('recent')).projects.length, 1);
+    const blocked = await post('inspect', { path: folders[3] });
+    assert(!blocked.confirmation_id && blocked.guidance.includes('尚未授权此仓库'));
+    tokens.set('SWITCHBOARD_SECOND_TOKEN', otherToken);
+    const expired = await post('inspect', { path: local });
+    now += 121000;
+    await post('open', { confirmation_id: expired.confirmation_id, request_id: randomUUID() }, 409);
+    const connectionChange = await post('inspect', { path: local });
+    try {
+      writeFileSync(legacy.connectionFile, JSON.stringify({ ...legacy.connection, server_url: 'https://wrong.invalid/mcp' }));
+      await post('open', { confirmation_id: connectionChange.confirmation_id, request_id: randomUUID() }, 409);
+      writeFileSync(legacy.connectionFile, JSON.stringify({ ...legacy.connection, token_env_var: 'PATH' }));
+      assert.equal((await post('inspect', { path: local })).action, 'unavailable');
+    } finally { writeFileSync(legacy.connectionFile, before[0]!.content); }
+    const changed = await post('inspect', { path: local });
+    execFileSync('git', ['remote', 'add', 'origin', 'git@example.invalid:other/app.git'], { cwd: local });
+    await post('open', { confirmation_id: changed.confirmation_id, request_id: randomUUID() }, 409);
+    execFileSync('git', ['remote', 'remove', 'origin'], { cwd: local });
     for (let i = 0; i < 2; i++) {
       const preview = await post('inspect', { path: local });
       assert.equal(preview.remote_status, 'local');
       assert.equal(preview.remote, null);
       assert.equal(readConnection(local).project_id, p1.id);
       for (const { file, content } of before) assert.deepEqual(readFileSync(file), content);
-      // W13–W15: keep this real release gate separate from read-only coverage.
-      if (process.env.SOLO_FOLDER_GATE === '1') {
-        const opened = await post('open', { confirmation_id: preview.confirmation_id, request_id: randomUUID() });
-        assert.equal(opened.project_id, p1.id);
-      }
+      assert.equal(preview.action, i === 0 ? 'associate_existing' : 'open_existing');
+      const opened = await post('open', { confirmation_id: preview.confirmation_id, request_id: randomUUID() });
+      assert.equal(opened.project_id, p1.id);
+      for (const { file, content } of before) assert.deepEqual(readFileSync(file), content);
     }
+    assert.equal((await read('recent')).projects.length, 3);
+    renameSync(local, moved);
+    assert.equal((await read('recent')).projects.length, 3);
+    await post('inspect', { path: moved }, 409);
+    await read('recent/' + p1.id, 'DELETE');
+    assert.equal((await read('recent')).projects.length, 2);
+    assert.equal(readConnection(moved).project_id, p1.id);
+    renameSync(moved, local);
+    assert.equal((await openFolder(local)).project_id, p1.id);
+    console.log('✓ Verified explicit association, duplicate opens, two remote projects, revocation, clone conflicts and private recent history');
     console.log('✓ Local folder preview isolates paths, reports actual remotes and leaves existing connections unchanged');
   } finally { chmodSync(folders[4]!, 0o700); }
   await assert.rejects(runClientCheck(workdir, {}), /SWITCHBOARD_CODEX_TOKEN is not set/);
@@ -184,6 +281,7 @@ try {
   console.log('✓ Multi-project selection, repeat install idempotency, check & revoke verified against real MCP server');
 } finally {
   rmSync(workdir, { recursive: true, force: true });
+  rmSync(state, { recursive: true, force: true });
   await new Promise<void>((r) => server.close(() => r()));
   await connection.client.end({ timeout: 2 });
   await admin.unsafe(`DROP SCHEMA "${schema}" CASCADE`);
