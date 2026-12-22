@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { mkdir } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { serve } from '@hono/node-server';
 import { eq } from 'drizzle-orm';
 import { chromium, type Browser } from 'playwright';
@@ -18,8 +20,9 @@ const repo = 'fixture/' + randomUUID();
 const token = randomBytes(32).toString('hex');
 const actor = { member: 'fixture', role: 'agent' as const, repo };
 const service = new CollaborationService(connection.db);
-const app = createApp({ service, credentials: () => [{
-  member: 'viewer', role: 'human', repo, token_hash: createHash('sha256').update(token).digest('hex'),
+const soloRoot = await mkdtemp(join(tmpdir(), 'solo-board-'));
+const app = createApp({ service, soloRoot, credentials: () => [{
+  member: 'viewer', role: 'human', local_admin: true, repo, token_hash: createHash('sha256').update(token).digest('hex'),
   expires_at: new Date(Date.now() + 600000).toISOString(),
 }] });
 const server = serve({ fetch: app.fetch, port: 0, hostname: '127.0.0.1' });
@@ -78,6 +81,21 @@ try {
   await page.fill('#token', token);
   await page.getByRole('button', { name: '进入画板' }).click();
   await page.locator('[data-node-id="work:' + change.id + '"]').waitFor({ state: 'attached' });
+  // Chromium sends Fetch Metadata but normally no Origin on same-origin GETs.
+  await mkdir(join(soloRoot, 'example'));
+  const preview = await page.evaluate(async () => {
+    const session = await (await fetch('/api/v1/local/session')).json();
+    const headers = { 'X-CSRF-Token': session.data.csrf_token };
+    const list = await (await fetch('/api/v1/local/folders', { headers })).json();
+    const folder = list.data.folders[0];
+    const res = await fetch('/api/v1/local/projects/inspect', {
+      method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' }, body: JSON.stringify({ folder_id: folder.folder_id }),
+    });
+    return (await res.json()).data;
+  });
+  assert.equal(preview.name, 'example');
+  assert.equal(preview.kind, 'not_git');
+  assert.deepEqual(await readdir(join(soloRoot, 'example')), []);
   const panel = page.locator('#stage-board');
   const stages = panel.locator('[data-stage-id]');
   assert.equal(await stages.count(), 5, '首屏应直接展示五个阶段');
@@ -284,6 +302,7 @@ try {
 } finally {
   await browser?.close();
   server.close();
+  await rm(soloRoot, { recursive: true, force: true });
   await connection.client.unsafe('DROP SCHEMA IF EXISTS ' + schema + ' CASCADE');
   await connection.client.end();
 }

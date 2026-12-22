@@ -336,6 +336,8 @@ export type RoutePermissionPolicy = {
 
 export const HTTP_ROUTE_POLICIES: RoutePermissionPolicy[] = [
   { method: 'GET', path: '/api/v1/local/session', auth: 'web_cookie', csrfRequired: false, allowedRoles: ['local_admin'], notes: 'Explicit loopback-only launcher, same-origin local administrator session only' },
+  { method: 'GET', path: '/api/v1/local/folders', auth: 'web_cookie', csrfRequired: true, allowedRoles: ['local_admin'], notes: 'One level under the authorized root, session-bound references only' },
+  { method: 'POST', path: '/api/v1/local/projects/inspect', auth: 'web_cookie', csrfRequired: true, allowedRoles: ['local_admin'], notes: 'Read-only local Git metadata preview; no project or credential writes' },
   { method: 'GET', path: '/api/v1/projects/:id/runs', auth: 'web_cookie', csrfRequired: false, allowedRoles: ['project_owner', 'project_member'], notes: 'Project-scoped run summaries and cursors; private fields only for the initiator' },
   { method: 'GET', path: '/api/v1/projects/:id/runs/:runId', auth: 'web_cookie', csrfRequired: false, allowedRoles: ['project_owner', 'project_member'], notes: 'Verified project membership and initiating user in accounts mode' },
   { method: 'GET', path: '/health', auth: 'public', csrfRequired: false, allowedRoles: ['public'], notes: 'Liveness probe only' },

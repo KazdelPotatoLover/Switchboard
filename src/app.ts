@@ -16,6 +16,7 @@ import { DomainError, schemas, type Actor, type Action } from './domain/contract
 import { ACTION_POLICIES } from './domain/permissions.js';
 import { computeOrchestrationStats, getProjectRunDetail, listProjectRuns } from './domain/orchestration.js';
 import type { CollaborationService } from './domain/service.js';
+import { LocalFolders } from './local/folders.js';
 import { handleMcp } from './mcp/server.js';
 
 export type AppOptions = {
@@ -366,6 +367,7 @@ export function createApp(options: AppOptions) {
   app.use('/mcp', authenticateMcpRequest);
 
   if (options.soloRoot) {
+    const folders = new LocalFolders(options.soloRoot, clock);
     app.use('/api/v1/local/*', async (c, next) => {
       const socket = (c.env as HttpBindings | undefined)?.incoming?.socket;
       const host = c.req.header('host');
@@ -392,6 +394,17 @@ export function createApp(options: AppOptions) {
     app.get('/api/v1/local/session', c => c.json({
       data: { csrf_token: c.get('localCsrf') }, meta: { request_id: c.get('requestId') },
     }));
+    app.get('/api/v1/local/folders', async c => {
+      if (Object.values(c.req.queries()).some(values => values.length !== 1)) {
+        throw new DomainError('VALIDATION_ERROR', 'Query parameters must occur once');
+      }
+      const data = await folders.list(c.get('localCsrf'), c.req.query());
+      return c.json({ data, meta: { request_id: c.get('requestId') } });
+    });
+    app.post('/api/v1/local/projects/inspect', async c => {
+      const data = await folders.inspect(c.get('localCsrf'), await c.req.json());
+      return c.json({ data, meta: { request_id: c.get('requestId') } });
+    });
   }
 
   // ---- Accounts-mode Account & Project Management Routes ----

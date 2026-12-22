@@ -32,17 +32,16 @@ const repo = `onboarding/${randomUUID()}`;
 const humanToken = randomBytes(32).toString('hex');
 const codexToken = randomBytes(32).toString('hex');
 const credentials: Credential[] = [
-  { member: 'lead', role: 'human', repo, token_hash: createHash('sha256').update(humanToken).digest('hex'), expires_at: new Date(Date.now() + 3600000).toISOString() },
+  { member: 'lead', role: 'human', local_admin: true, repo, token_hash: createHash('sha256').update(humanToken).digest('hex'), expires_at: new Date(Date.now() + 3600000).toISOString() },
   { member: 'codex', role: 'agent', repo, token_hash: createHash('sha256').update(codexToken).digest('hex'), expires_at: new Date(Date.now() + 3600000).toISOString() },
 ];
 
-const server = serve({ fetch: createApp({ service, credentials: () => credentials }).fetch, hostname: '127.0.0.1', port: 0 });
+const workdir = mkdtempSync(join(tmpdir(), 'switchboard-setup-int-'));
+const server = serve({ fetch: createApp({ service, credentials: () => credentials, soloRoot: workdir }).fetch, hostname: '127.0.0.1', port: 0 });
 if (!server.listening) await new Promise<void>((r) => server.once('listening', r));
 const addr = server.address();
 assert(addr && typeof addr !== 'string');
 const serverUrl = `http://127.0.0.1:${addr.port}/mcp`;
-const workdir = mkdtempSync(join(tmpdir(), 'switchboard-setup-int-'));
-
 try {
   await migrate(databaseUrl, schema);
   writeFileSync(join(workdir, 'AGENTS.md'), '# Team Repo\n\nExisting guideline.\n', 'utf8');
@@ -114,26 +113,44 @@ try {
   renameSync(moved, local);
   chmodSync(folders[4]!, 0);
   try {
-    // Opt-in release gate until the trusted local entry point is implemented (W07–W15).
-    if (process.env.SOLO_FOLDER_GATE === '1') {
-      const login = await fetch(new URL('/auth/login', serverUrl), {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: humanToken }),
+    const before = [legacy.connectionFile, join(local, 'AGENTS.md')].map(file => ({ file, content: readFileSync(file) }));
+    const origin = new URL(serverUrl).origin;
+    const login = await fetch(origin + '/auth/login', {
+      method: 'POST', headers: { Origin: origin, 'Content-Type': 'application/json' }, body: JSON.stringify({ token: humanToken }),
+    });
+    assert.equal(login.status, 200);
+    const headers = { Origin: origin, Cookie: login.headers.get('set-cookie')!.split(';')[0]! };
+    const session = await fetch(origin + '/api/v1/local/session', { headers });
+    assert.equal(session.status, 200);
+    const csrf = (await session.json()).data.csrf_token;
+    const post = async (action: string, body: object, status = 200) => {
+      const response = await fetch(origin + '/api/v1/local/projects/' + action, {
+        method: 'POST', headers: { ...headers, 'Content-Type': 'application/json', 'X-CSRF-Token': csrf }, body: JSON.stringify(body),
       });
-      assert.equal(login.status, 200);
-      const post = async (action: string, body: object) => {
-        const response = await fetch(new URL('/api/v1/local/projects/' + action, serverUrl), {
-          method: 'POST', headers: { 'Content-Type': 'application/json', Origin: new URL(serverUrl).origin,
-            Cookie: login.headers.get('set-cookie')!.split(';')[0]! }, body: JSON.stringify(body),
-        });
-        assert.equal(response.status, 200, action + ' 应能找回已有项目');
-        return (await response.json()).data;
-      };
-      for (let i = 0; i < 2; i++) {
-        const preview = await post('inspect', { path: local });
+      assert.equal(response.status, status, action + ' 应符合接入契约');
+      return (await response.json()).data;
+    };
+    const remote = await post('inspect', { path: folders[1] });
+    const clone = await post('inspect', { path: folders[2] });
+    assert.equal(remote.remote, 'example.invalid/' + repo);
+    assert.equal(clone.remote, remote.remote);
+    assert.notEqual(clone.folder_id, remote.folder_id);
+    assert.equal((await post('inspect', { path: folders[3] })).remote, 'example.invalid/other/app');
+    await post('inspect', { path: folders[3], repo }, 400);
+    await post('inspect', { path: folders[4] }, 403);
+    for (let i = 0; i < 2; i++) {
+      const preview = await post('inspect', { path: local });
+      assert.equal(preview.remote_status, 'local');
+      assert.equal(preview.remote, null);
+      assert.equal(readConnection(local).project_id, p1.id);
+      for (const { file, content } of before) assert.deepEqual(readFileSync(file), content);
+      // W13–W15: keep this real release gate separate from read-only coverage.
+      if (process.env.SOLO_FOLDER_GATE === '1') {
         const opened = await post('open', { confirmation_id: preview.confirmation_id, request_id: randomUUID() });
         assert.equal(opened.project_id, p1.id);
       }
     }
+    console.log('✓ Local folder preview isolates paths, reports actual remotes and leaves existing connections unchanged');
   } finally { chmodSync(folders[4]!, 0o700); }
   await assert.rejects(runClientCheck(workdir, {}), /SWITCHBOARD_CODEX_TOKEN is not set/);
 
