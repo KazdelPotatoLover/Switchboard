@@ -163,6 +163,7 @@ npm run verify
 
 ## 更多文档
 
+- [单人工作台开发计划 · 打开文件夹与多模型画板](docs/plans/solo-workspace-and-board.md)
 - [单人多模型协同与官方接入指南](docs/orchestration-guide.md) · [配置示例](templates/orchestration/config.example.json)
 - [多模型协同验收、执行约束与自动补证开发计划](docs/plans/orchestration-acceptance-and-evidence.md)
 - [官方联网模型与本地隔离执行开发计划](docs/plans/online-model-isolated-execution.md)
