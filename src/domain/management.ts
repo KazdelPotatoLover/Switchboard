@@ -1,5 +1,5 @@
 import { taskContract } from './acceptance.js';
-import { summarizeStages, verifiedParticipant, type BoardStep } from './board-stages.js';
+import { passedTestEvidence, summarizeStages, verifiedParticipant, type BoardStep } from './board-stages.js';
 import { publish } from './reliability.js';
 import { randomUUID } from 'node:crypto';
 import { and, desc, eq, gt, inArray, isNull, or, sql } from 'drizzle-orm';
@@ -544,8 +544,9 @@ export class Management {
       actual_model: s.actual_model, model_verified: s.model_verified, candidate_sha: s.candidate_sha,
       input_version: s.input_version, task_definition_version: s.task_definition_version,
       reconnecting: sql<boolean>`coalesce(${s.artifact_summary}->>'reconnecting' = 'true', false)`,
-      verdict: sql<string | null>`${s.artifact_summary}->>'verdict'`,
-      passed: sql<boolean>`coalesce(${s.artifact_summary}->'overall_passed' = 'true'::jsonb, false)`,
+      verdict: sql<string | null>`case when ${s.phase} <> 'code_review' or ${s.artifact_summary}->>'verdict' <> 'pass'
+        or ${s.artifact_summary}->>'reviewed_sha' = ${s.candidate_sha} then ${s.artifact_summary}->>'verdict' end`,
+      passed: passedTestEvidence,
     }).from(s).where(and(inArray(s.run_id, [...new Set(runs.map(run => run.id))]),
       inArray(s.project_id, [...new Set(runs.map(run => run.project))]),
       bindings.length ? undefined : eq(s.subtask_id, '')))

@@ -1912,8 +1912,7 @@ function renderRunDetail(body, report, stage = null) {
   if (r.state==='waiting_input' && r.waiting_reason==='缺少隔离能力') {
     detailSec.append(el('p','isolation-note','能力不支持 · 请从原对话查询各角色的隔离预检结果'));
   }
-  const tested=steps.filter(s=>s.phase==='testing' && s.candidate_sha===r.candidate_sha && s.run_epoch===r.run_epoch).at(-1);
-  if (r.candidate_sha && tested?.status==='completed' && tested.artifact_summary?.overall_passed===true) {
+  if (r.candidate_sha && steps.some(s => s.id === r.passing_test_step_id)) {
     detailSec.append(el('p','small','本地执行 · 本地测试通过 · '+r.candidate_sha.slice(0,12)));
   }
   detailSec.append(el('p','small muted','补证 '+rounds+' 次 · '+(r.state==='finalizing'?'等待同步':orchStateLabels[r.state] ?? r.state)));

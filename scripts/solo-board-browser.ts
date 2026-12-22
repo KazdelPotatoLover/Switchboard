@@ -179,6 +179,21 @@ try {
   assert.ok(await panel.evaluate(e => e.scrollWidth <= e.clientWidth));
   assert.equal(details.length, before);
 
+  // A stale report must not acquire the new candidate's passing status.
+  await connection.db.transaction(async db => {
+    await db.update(t.workflowSteps).set({ artifact_summary: {
+      ...steps[7]!.artifact_summary, candidate_sha: 'd'.repeat(40),
+    } }).where(eq(t.workflowSteps.id, steps[7]!.id));
+    await db.update(t.workflowRuns).set({ waiting_reason: '补证未解决' }).where(eq(t.workflowRuns.id, run.id));
+  });
+  await page.click('#refresh');
+  await panel.getByText(/补证未解决/).waitFor();
+  assert.doesNotMatch(await panel.innerText(), /命令通过/);
+  await stages.nth(3).click();
+  await page.locator('.orch-step-card').first().waitFor();
+  assert.doesNotMatch(await page.locator('#drawer-body').innerText(), /本地测试通过/);
+  await page.click('#drawer-close');
+
   const { project: empty } = await service.execute({ ...actor, role: 'human' }, 'switchboard_manage_project', {
     request_id: randomUUID(), operation: 'create', title: '空项目',
   }) as { project: { id: string } };
@@ -206,6 +221,35 @@ try {
   assert.ok(await panel.isHidden());
   assert.ok(await page.locator('#drawer').isHidden());
   assert.doesNotMatch(await page.locator('body').innerText(), /clamp|仅供详情查看/);
+  // 100 concurrent cards have real database rows, including empty and parallel lanes.
+  const { goal: group } = await service.execute({ ...actor, role: 'human' }, 'switchboard_register_goal', {
+    project_id: empty.id, request_id: randomUUID(), title: '批量回放', objective: '批量读取阶段', acceptance: ['任务不重叠'],
+  }) as { goal: typeof t.goals.$inferSelect };
+  const batch = Array.from({ length: 100 }, (_, i) => ({
+    id: randomUUID(), repo, project_id: empty.id, goal_id: group.id, title: '独立任务 ' + i, status: 'implementing',
+    created_by: actor.member, summary: '', error_fingerprints: [], likely_scope: [],
+  }));
+  await connection.db.insert(t.changes).values(batch);
+  const runs = batch.map(c => ({ ...run, id: randomUUID(), project_id: empty.id, goal_id: group.id,
+    change_id: c.id, state: 'paused', waiting_reason: null }));
+  await connection.db.insert(t.workflowRuns).values(runs);
+  await connection.db.insert(t.workflowSteps).values(runs.slice(1).map(r => ({
+    ...steps[6]!, id: randomUUID(), project_id: empty.id, run_id: r.id, actual_model: updated,
+  })));
+  const atScale = details.length;
+  await page.click('#refresh');
+  await panel.locator('.stage-row').nth(99).waitFor({ state: 'attached' });
+  assert.equal(details.length, atScale);
+  assert.equal(await panel.locator('[aria-expanded=true]').count(), 1);
+  await page.click('#zoom-in');
+  const zoom = await page.locator('#zoom-level').innerText();
+  await panel.getByRole('button', { name: /独立任务 0 / }).click();
+  await panel.getByText('尚无执行步骤').waitFor();
+  assert.equal(await page.locator('#zoom-level').innerText(), zoom);
+  assert.ok(await panel.evaluate(e => {
+    const rows = [...e.querySelectorAll('.stage-row')].map(n => n.getBoundingClientRect());
+    return e.scrollWidth <= e.clientWidth && rows.every((r, i) => !i || r.top >= rows[i - 1]!.bottom);
+  }));
   assert.deepEqual(errors, []);
   console.log('✓ 单人画板：1 项工作、3 个模型、5 个阶段、10 次尝试');
 } finally {

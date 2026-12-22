@@ -8,6 +8,7 @@ import { DomainError, redact, schemas, type Actor } from './contracts.js';
 import { Management } from './management.js';
 import { appendEvidence, checkEvidence, checkIntegratedProof, requireSupportedTransport } from './workflow-evidence.js';
 import { summarizeAuditEffects } from './audit-effects.js';
+import { passedTestEvidence, testResult } from './board-stages.js';
 import { publish } from './reliability.js';
 
 const TERMINAL_STATES = ['completed', 'cancelled', 'failed'] as const;
@@ -1098,7 +1099,7 @@ export async function getProjectRunDetail(db: Database, actor: Actor, projectId:
   if (ifNoneMatch === etag) return { etag, data: null };
 
   const [steps, events] = await Promise.all([
-    db.select().from(t.workflowSteps)
+    db.select({ ...getTableColumns(t.workflowSteps), passed: passedTestEvidence }).from(t.workflowSteps)
       .where(and(eq(t.workflowSteps.project_id, projectId), eq(t.workflowSteps.run_id, runId)))
       .orderBy(asc(t.workflowSteps.run_epoch), asc(t.workflowSteps.started_at), asc(t.workflowSteps.id)),
     db.select().from(t.workflowEvents)
@@ -1106,11 +1107,17 @@ export async function getProjectRunDetail(db: Database, actor: Actor, projectId:
       .orderBy(asc(t.workflowEvents.run_epoch), asc(t.workflowEvents.seq)),
   ]);
 
+  const test = steps.filter(s => s.phase === 'testing' && !s.subtask_id).at(-1);
+  const currentTest = test && testResult(test, {
+    epoch: run.run_epoch, state: run.state, candidate: run.candidate_sha,
+    requirement: run.requirement_version, taskVersion: run.task_definition_version,
+  }) === 'passed' ? test.id : null;
   return {
     etag,
     data: {
       run: {
         id: run.id,
+        passing_test_step_id: currentTest,
         project_id: run.project_id,
         change_id: run.change_id,
         goal_id: run.goal_id,
@@ -1135,7 +1142,7 @@ export async function getProjectRunDetail(db: Database, actor: Actor, projectId:
         updated_at: run.updated_at,
         completed_at: run.completed_at,
       },
-      steps,
+      steps: steps.map(({ passed: _passed, ...step }) => step),
       events,
     },
   };

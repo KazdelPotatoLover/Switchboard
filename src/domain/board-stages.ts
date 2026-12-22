@@ -1,4 +1,17 @@
-import type { WorkflowStepRow } from '../db/schema.js';
+import { sql } from 'drizzle-orm';
+import { workflowSteps as s, type WorkflowStepRow } from '../db/schema.js';
+
+// Both the atlas and detail query use the same evidence test. Only return the
+// boolean, never command excerpts. A list of commands is not a count of cases.
+export const passedTestEvidence = sql<boolean>`case when ${s.phase} = 'testing' and
+    jsonb_typeof(${s.artifact_summary}->'commands') = 'array' then coalesce(
+    ${s.artifact_summary}->'overall_passed' = 'true'::jsonb and
+    ${s.artifact_summary}->>'candidate_sha' = ${s.candidate_sha} and
+    ${s.artifact_summary}->'missing_criteria_indices' = '[]'::jsonb and
+    jsonb_array_length(${s.artifact_summary}->'commands') > 0 and not exists (
+      select 1 from jsonb_array_elements(${s.artifact_summary}->'commands') cmd
+      where not (cmd @> '{"passed":true,"exit_code":0,"timed_out":false}'::jsonb)
+    ), false) else false end`;
 
 // Deliberately narrower than the private run report. Never serialize an artifact,
 // requested model, failure message or provider configuration into the atlas.
@@ -25,6 +38,14 @@ type BoardRun = {
   epoch: number; state: string; candidate: string | null; requirement: number; taskVersion: number;
 };
 
+export function testResult(step: Pick<BoardStep, 'runtime_kind' | 'passed' | 'candidate_sha' | 'run_epoch' |
+  'input_version' | 'task_definition_version' | 'status'>, run: BoardRun) {
+  if (step.status !== 'completed' || step.runtime_kind !== 'deterministic_process' ||
+      !step.passed || !step.candidate_sha) return 'unconfirmed';
+  return step.run_epoch === run.epoch && step.candidate_sha === run.candidate &&
+    step.input_version === run.requirement && step.task_definition_version === run.taskVersion ? 'passed' : 'outdated';
+}
+
 function result(step: BoardStep, run: BoardRun, active: boolean) {
   if (step.status === 'running') {
     const current = active && step.run_epoch === run.epoch &&
@@ -32,11 +53,7 @@ function result(step: BoardStep, run: BoardRun, active: boolean) {
     return !current ? 'inactive' : step.reconnecting ? 'reconnecting' : 'running';
   }
   if (step.status !== 'completed') return step.status;
-  if (step.phase === 'testing') {
-    if (step.runtime_kind !== 'deterministic_process' || !step.passed || !step.candidate_sha) return 'unconfirmed';
-    return step.run_epoch === run.epoch && step.candidate_sha === run.candidate &&
-      step.input_version === run.requirement && step.task_definition_version === run.taskVersion ? 'passed' : 'outdated';
-  }
+  if (step.phase === 'testing') return testResult(step, run);
   if (step.phase === 'code_review' || step.phase === 'plan_review') {
     const allowed = step.phase === 'code_review'
       ? ['pass', 'changes_requested', 'missing_evidence', 'policy_violation', 'needs_input']
