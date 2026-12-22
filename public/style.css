@@ -1059,7 +1059,15 @@ dialog::backdrop {
 .folder-row:hover { background: var(--bg); }
 #folder-preview { margin-top: 14px; padding: 14px; border: 1px solid var(--brand-line); border-radius: 10px; background: var(--brand-soft); }
 #folder-preview p { margin: 6px 0; line-height: 1.6; }
+#folder-controls.folder-review > :not(#folder-preview) { display: none; }
+.folder-review #folder-preview { padding: 18px; }
+.folder-review #folder-preview p:first-of-type { font-weight: 600; color: var(--brand); }
+.folder-name { display: grid; gap: 5px; font-weight: 600; margin: 16px 0; }
+.folder-name input { min-width: 0; width: 100%; font-weight: 400; }
+.folder-files { margin: 5px 0 0; padding: 10px 12px; font: 12px/1.8 monospace; list-style: none; background: var(--bg); border-radius: 7px; }
+.folder-actions { display: flex; justify-content: space-between; gap: 8px; margin-top: 16px; }
 #folder-status:not(:empty) { margin-top: 10px; }
+#folder-status button { display: block; margin-top: 8px; }
 .dialog-head {
   display: flex;
   align-items: center;

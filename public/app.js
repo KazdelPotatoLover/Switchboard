@@ -754,12 +754,12 @@ function renderCanvas(force = false) {
     const card = el("div", "empty-card");
     if (folderProject) {
       card.append(el('h2', '', '已打开项目，等待第一项工作'),
-        el('p', '', '客户端连接尚未核验。请在这个文件夹打开 Codex，检查接入后提出第一条需求。'));
+        el('p', '', '客户端连接尚未核验。请在这个文件夹打开 Codex，确认工具已加载后提出第一条需求。'));
       const guide = el('button', 'secondary compact-btn', '检查接入');
       guide.addEventListener('click', () => openDrawer({ mode: 'onboarding' }));
       card.append(guide);
     } else if (folderSession && !hasProjects) {
-      card.append(el('h2', '', '从本机文件夹开始'), el('p', '', '选择已接入的 WSL 项目，查看原有任务和执行历史。'));
+      card.append(el('h2', '', '从本机文件夹开始'), el('p', '', '选择 WSL 中的 Git 文件夹，预览接入方式或打开已有项目。'));
       const choose = el('button', 'primary', '选择项目目录');
       choose.addEventListener('click', () => folderPicker.show(folderSession));
       card.append(choose);
@@ -2330,7 +2330,9 @@ function renderDrawer() {
       el(
         "p",
         "small muted",
-        "在编程客户端配置 MCP 地址和各自的 Agent 令牌。客户端通过 model_name 上报模型名，未上报时画板会注明。",
+        folderProject
+          ? "首次接入生成的 .switchboard/codex-mcp.toml 是 HTTP 配置片段，不会自动启用本地桥接。请在可信客户端核对服务地址与凭据来源，并检查是否已加载 switchboard_begin_work。"
+          : "在编程客户端配置 MCP 地址和各自的 Agent 令牌。客户端通过 model_name 上报模型名，未上报时画板会注明。",
       ),
     );
     body.append(sec);

@@ -16,6 +16,7 @@ export function createFolderPicker({ api, el, newRequestId, onOpen }) {
   let saving = false;
 
   function clearPreview() {
+    controls.classList.remove('folder-review');
     preview.hidden = true;
     preview.replaceChildren();
   }
@@ -49,12 +50,12 @@ export function createFolderPicker({ api, el, newRequestId, onOpen }) {
     return node;
   }
 
-  async function request(load, render, write = false) {
+  async function request(load, render, write = false, retrySelection) {
     const current = ++generation;
     controls.disabled = true;
     saving = cancel.disabled = write;
     status.className = 'small muted';
-    status.textContent = write ? '正在更新本机记录…' : '正在检查…';
+    status.textContent = retrySelection ? '正在接入项目并检查服务端工具…' : write ? '正在更新本机记录…' : '正在检查…';
     try {
       const result = await load();
       if (!dialog.open || current !== generation) return;
@@ -65,6 +66,9 @@ export function createFolderPicker({ api, el, newRequestId, onOpen }) {
       status.className = 'dialog-error';
       status.textContent = error.message;
       if (error.status === 409 || error.status === 403) clearPreview();
+      if (retrySelection && error.code === 'LOCAL_SETUP_INCOMPLETE') {
+        status.append(button('重新预览', '重新预览', () => inspect(retrySelection), 'secondary compact-btn'));
+      }
     } finally {
       if (current === generation) saving = controls.disabled = cancel.disabled = false;
     }
@@ -119,19 +123,63 @@ export function createFolderPicker({ api, el, newRequestId, onOpen }) {
     if (!list.childElementCount) list.append(el('p', 'small muted', '没有可浏览的子目录。'));
   }
 
+  function setupReview(data, selection) {
+    const creating = data.action === 'create_project';
+    controls.classList.add('folder-review');
+    const body = { confirmation_id: data.confirmation_id, request_id: newRequestId() };
+    const name = el('input');
+    if (creating) {
+      const label = el('label', 'folder-name', '项目名称');
+      name.value = data.title;
+      name.maxLength = 200;
+      name.required = true;
+      name.autocomplete = 'off';
+      name.addEventListener('input', () => name.setCustomValidity(''));
+      label.append(name);
+      preview.append(label);
+    }
+    if (data.files.length) {
+      const files = el('ul', 'folder-files');
+      for (const file of data.files) files.append(el('li', '', file));
+      preview.append(el('strong', 'small', '确认后将写入'), files);
+    } else preview.append(el('p', 'small muted', '配置文件已写入，仅继续核验和保存最近记录。'));
+    const action = creating ? '接入此文件夹' : '继续接入';
+    const submit = button(action, action, () => {
+      if (creating) {
+        const value = name.value.trim();
+        if (!value || /[\\/\p{Cc}\p{Cf}]/u.test(value)) {
+          name.setCustomValidity('请填写项目名称，不能包含路径分隔符或控制字符。');
+          name.reportValidity();
+          return;
+        }
+        body.title = value;
+      }
+      request(() => api(projects + 'open', body), result => {
+        close();
+        onOpen(result.project_id);
+      }, true, selection);
+    }, 'primary');
+    const actions = el('div', 'folder-actions');
+    actions.append(button('重新选择', '重新选择', clearPreview), submit);
+    preview.append(actions);
+    dialog.scrollTop = 0;
+  }
+
   function inspect(selection) {
     clearPreview();
     if (!selection.path) path.value = '';
     request(() => api(projects + 'inspect', selection), data => {
       preview.hidden = false;
-      preview.append(el('h3', '', data.title ?? data.name));
+      preview.append(el('h3', '', data.action === 'create_project' ? '接入 Git 文件夹' : data.title ?? data.name));
       if (data.kind === 'git') {
         const location = data.relative_path === '.' ? data.name : data.relative_path ?? data.name;
         preview.append(el('p', '', [location, data.detached ? '分离 HEAD' : data.branch, data.remote].filter(Boolean).join(' · ')));
       }
       preview.append(el('p', '', data.guidance));
       if (data.git_root) preview.append(button('选择 Git 根目录', '选择 Git 根目录', () => inspect({ folder_id: data.git_root.folder_id })));
-      if (data.confirmation_id) {
+      if (data.action === 'create_project' || data.action === 'resume_project') {
+        setupReview(data, selection);
+      } else if (data.confirmation_id) {
         preview.append(el('p', 'small muted', '已有本机连接 · 项目 ID ' + data.project_id));
         const title = data.action === 'associate_existing' ? '确认关联并打开' : '打开已有项目';
         const body = { confirmation_id: data.confirmation_id, request_id: newRequestId() };

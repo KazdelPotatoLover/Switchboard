@@ -383,6 +383,57 @@ try {
   await page.keyboard.press('Escape');
   assert.deepEqual(errors, []);
   console.log('✓ 浏览、预览、取消、手动路径、打开旧项目、移除最近项和撤权后刷新均在 Chromium 验证');
+  const fresh = join(soloRoot, 'example', 'my-app');
+  await mkdir(fresh);
+  execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: fresh });
+  admin.local_workspace.new_projects = [{ repo: otherRepo, remote: null, agent_member: agent.member, token_env_var: 'SWITCHBOARD_TEST_TOKEN' }];
+  await page.reload();
+  const previewNew = async () => {
+    await open.click();
+    await picker.getByLabel('WSL 路径').fill(fresh);
+    await picker.getByRole('button', { name: '检查路径' }).click();
+    await picker.getByText(/尚未接入/).waitFor();
+  };
+  await previewNew();
+  const projectName = picker.getByRole('textbox', { name: '项目名称' });
+  assert.equal(await projectName.inputValue({ timeout: 3000 }), 'my-app');
+  assert.match(await picker.innerText(), /本地 Git 仓库/);
+  assert.match(await picker.innerText(), /connection.json/);
+  assert(!(await picker.innerText()).includes('SWITCHBOARD_TEST_TOKEN'));
+  for (const width of [1440, 1024, 390]) {
+    await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
+    await picker.getByRole('button', { name: '接入此文件夹' }).scrollIntoViewIfNeeded();
+    assert(await picker.evaluate(el => el.scrollWidth <= el.clientWidth && el.getBoundingClientRect().right <= innerWidth));
+    await page.screenshot({ path: '.switchboard/screenshots/enroll-' + width + '.png' });
+  }
+  await page.keyboard.press('Escape');
+  assert.deepEqual(await readdir(fresh), ['.git']);
+  await previewNew();
+  await projectName.fill('我的新项目');
+  const execute = service.execute.bind(service);
+  service.execute = async (...args) => {
+    if (args[1] === 'switchboard_get_project') throw new Error('simulated service interruption');
+    return execute(...args);
+  };
+  try {
+    await picker.getByRole('button', { name: '接入此文件夹' }).click();
+    await picker.getByText(/服务端工具尚未核验/).waitFor();
+  } finally { service.execute = execute; }
+  await picker.getByRole('button', { name: '重新预览' }).click();
+  await picker.getByText(/配置文件已写入/).waitFor();
+  assert.equal(await projectName.count(), 0);
+  await picker.getByRole('button', { name: '继续接入' }).click();
+  await page.locator('#project-select option').filter({ hasText: '我的新项目' }).waitFor({ state: 'attached' });
+  const projectId = await page.inputValue('#project-select');
+  assert(projectId && projectId !== id);
+  assert.match(await page.locator('#empty-canvas').innerText(), /客户端.*未核验/);
+  await page.reload();
+  await open.click();
+  await picker.getByRole('button', { name: '查看最近项目 example/my-app' }).click();
+  await picker.getByRole('button', { name: '打开已有项目' }).click();
+  await page.locator('#project-select option[value="' + projectId + '"]').waitFor({ state: 'attached' });
+  assert.deepEqual(errors, []);
+  console.log('✓ 新目录预览、取消不写入、修改名称、工具检查中断后继续接入及刷新重开均在 Chromium 验证');
 } finally {
   await browser?.close();
   server.close();
