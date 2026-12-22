@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import postgres from 'postgres';
@@ -191,6 +191,7 @@ try {
     })).status, 409);
     await post('open', { ...request, repo }, 400);
     await post('open', { ...request, project_id: p1.id }, 400);
+    await post('open', { ...request, title: '不能重命名已有项目' }, 400);
     const openedRemote = await post('open', request);
     assert.equal(openedRemote.project_id, remoteProject.project.id);
     assert.equal(openedRemote.connection_status, 'client_unverified');
@@ -266,6 +267,134 @@ try {
     assert.equal(readConnection(moved).project_id, p1.id);
     renameSync(moved, local);
     assert.equal((await openFolder(local)).project_id, p1.id);
+    const fresh = (name: string, remote?: string) => {
+      const path = join(workdir, name, 'app');
+      mkdirSync(path, { recursive: true });
+      execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: path });
+      if (remote) execFileSync('git', ['remote', 'add', 'origin', remote], { cwd: path });
+      return path;
+    };
+    const path = fresh('fresh');
+    const workspace = credentials[0]!.local_workspace!;
+    const localRule = { repo, remote: null, agent_member: 'codex', token_env_var: 'SWITCHBOARD_AGENT_TOKEN' };
+    const secondRule = { ...localRule, repo: secondRepo, remote: secondRepo, token_env_var: 'SWITCHBOARD_SECOND_TOKEN' };
+    assert.equal((await post('inspect', { path })).action, 'unavailable');
+    workspace.new_projects = [localRule, secondRule];
+    const count = async () => (await connection.client`select id from projects`).length;
+    const initial = await count();
+    const preview = await post('inspect', { path });
+    assert.equal(preview.action, 'create_project');
+    assert.equal(preview.title, 'app');
+    assert.deepEqual(preview.files, ['.switchboard/.gitignore', '.switchboard/codex-mcp.toml', '.switchboard/connection.json']);
+    assert.deepEqual(readdirSync(path), ['.git']);
+    assert.equal(await count(), initial);
+    const create = { confirmation_id: preview.confirmation_id, request_id: randomUUID(), title: '个人应用' };
+    await post('open', { ...create, title: ' ' }, 400);
+    await post('open', { ...create, title: path }, 400);
+    await post('open', { ...create, repo }, 400);
+    workspace.new_projects = [];
+    await post('open', create, 403);
+    workspace.new_projects = [localRule, secondRule];
+    assert.equal(await count(), initial);
+    const [created, retry] = await Promise.all([post('open', create), post('open', create)]);
+    assert.deepEqual(created, retry);
+    assert.equal(created.connection_status, 'client_unverified');
+    assert.equal(created.title, create.title);
+    assert.equal(created.tools_checked, true);
+    assert.equal(await count(), initial + 1);
+    assert.equal(readConnection(path).project_id, created.project_id);
+    assert.equal((await runClientCheck(path, { SWITCHBOARD_AGENT_TOKEN: codexToken })).connection.project_id, created.project_id);
+    for (const file of preview.files) {
+      assert.equal(statSync(join(path, file)).mode & 0o777, 0o600);
+      assert(!readFileSync(join(path, file), 'utf8').includes(codexToken));
+    }
+    await post('open', { ...create, title: 'changed' }, 409);
+    assert.deepEqual(await post('open', create), created);
+    assert.equal((await openFolder(path)).project_id, created.project_id);
+    assert.equal((await post('inspect', { recent_id: created.project_id })).title, create.title);
+    await read(created.project_id + '/atlas');
+    workspace.new_projects = [secondRule];
+    await read(created.project_id + '/atlas', 'GET', 403);
+    assert.equal((await post('inspect', { path })).action, 'unavailable');
+    workspace.new_projects = [localRule, secondRule];
+    const source = 'git@example.invalid:other/app.git';
+    const copy = fresh('copy', source);
+    const anotherCopy = fresh('another-copy', source);
+    const firstCopy = await openFolder(copy);
+    const secondCopy = await openFolder(anotherCopy);
+    assert.notEqual(firstCopy.project_id, secondCopy.project_id);
+    assert.equal(readConnection(copy).repo, secondRepo);
+    assert.equal((await post('inspect', { path: fresh('wrong-host', 'git@elsewhere.invalid:other/app.git') })).action, 'unavailable');
+    const changedPath = fresh('changed');
+    const config = join(changedPath, '.switchboard');
+    const changedPreview = await post('inspect', { path: changedPath });
+    symlinkSync(state, config);
+    await post('open', { confirmation_id: changedPreview.confirmation_id, request_id: randomUUID() }, 403);
+    rmSync(config);
+    mkdirSync(config, { mode: 0o700 });
+    writeFileSync(join(config, 'codex-mcp.toml'), 'user-owned');
+    await post('inspect', { path: changedPath }, 409);
+    assert.equal(await count(), initial + 3);
+    assert.equal(readFileSync(join(config, 'codex-mcp.toml'), 'utf8'), 'user-owned');
+    console.log('✓ 新目录仅确认后创建、双击幂等、同名克隆独立、旧配置保护、凭据撤权及工具检查');
+    // Inject an interruption after the transaction commits, before installation.
+    const interrupted = fresh('interrupted');
+    const target = join(interrupted, '.switchboard');
+    const incoming = await post('inspect', { path: interrupted });
+    const execute = service.execute.bind(service);
+    service.execute = async (...args) => {
+      const result = await execute(...args);
+      if (args[1] === 'switchboard_manage_project') {
+        mkdirSync(target, { mode: 0o700 });
+        writeFileSync(join(target, 'connection.json'), 'user-file');
+      }
+      return result;
+    };
+    try {
+      await post('open', { confirmation_id: incoming.confirmation_id, request_id: randomUUID(), title: '中断恢复' }, 409);
+    } finally { service.execute = execute; }
+    assert.equal(readFileSync(join(target, 'connection.json'), 'utf8'), 'user-file');
+    assert.equal(await count(), initial + 4);
+    assert(!(await read('recent')).projects.some((p: { relative_path: string }) => p.relative_path === 'interrupted/app'));
+    rmSync(join(target, 'connection.json'));
+    now += 121000;
+    const resume = await post('inspect', { path: interrupted });
+    assert.equal(resume.action, 'resume_project');
+    assert.equal(resume.title, '中断恢复');
+    const resumed = await post('open', { confirmation_id: resume.confirmation_id, request_id: randomUUID() });
+    assert.equal(resumed.project_id, readConnection(interrupted).project_id);
+    assert.equal(await count(), initial + 4);
+    console.log('✓ 项目创建后目标被占用：保留原文件，确认过期后重新预览复用原项目');
+    for (const failure of ['switchboard_manage_project', 'switchboard_get_project']) {
+      const folder = fresh(failure);
+      const total = await count();
+      const attempt = await post('inspect', { path: folder });
+      const failed = { confirmation_id: attempt.confirmation_id, request_id: randomUUID() };
+      let injected = false;
+      service.execute = async (...args) => {
+        const result = await execute(...args);
+        if (args[1] === failure) {
+          injected = true;
+          throw new Error('simulated response loss');
+        }
+        return result;
+      };
+      try { await post('open', failed, 409); }
+      finally { service.execute = execute; }
+      assert(injected);
+      assert.equal(await count(), total + 1);
+      const recover = await post('inspect', { path: folder });
+      assert.equal(recover.action, 'resume_project');
+      const afterWrite = failure === 'switchboard_get_project';
+      assert.deepEqual(recover.files, afterWrite ? [] : attempt.files);
+      const original = afterWrite ? readConnection(folder) : undefined;
+      if (original) await read(original.project_id + '/atlas', 'GET', 403);
+      const reply = await post('open', { confirmation_id: recover.confirmation_id, request_id: randomUUID() });
+      assert.equal(reply.tools_checked, true);
+      assert.equal((original ?? readConnection(folder)).project_id, reply.project_id);
+      assert.equal(await count(), total + 1);
+    }
+    console.log('✓ 数据库提交后响应丢失及工具核验中断均可继续，未完成检查前不开放项目读取');
     console.log('✓ Verified explicit association, duplicate opens, two remote projects, revocation, clone conflicts and private recent history');
     console.log('✓ Local folder preview isolates paths, reports actual remotes and leaves existing connections unchanged');
   } finally { chmodSync(folders[4]!, 0o700); }

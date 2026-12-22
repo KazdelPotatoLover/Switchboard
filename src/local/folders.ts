@@ -139,4 +139,14 @@ export class LocalFolders {
       };
     });
   }
+
+  async atGitRoot<T>(session: string, folder: string, expected: { git_id: string; configDigest: string },
+    fn: (dir: Directory) => Promise<T>) {
+    return this.visit(session, this.lookup(session, folder), async dir => {
+      if (!dir.git) throw stale();
+      const git = await previewGit(dir);
+      if (git.gitId !== expected.git_id || git.configDigest !== expected.configDigest) throw stale();
+      return fn(dir);
+    });
+  }
 }
