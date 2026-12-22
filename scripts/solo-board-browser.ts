@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { mkdir } from 'node:fs/promises';
 import { serve } from '@hono/node-server';
+import { eq } from 'drizzle-orm';
 import { chromium, type Browser } from 'playwright';
 import { createApp } from '../src/app.js';
 import { connectDatabase } from '../src/db/client.js';
@@ -57,22 +58,58 @@ try {
     candidate_sha: i >= 6 ? run.candidate_sha : null, duration_ms: 200,
     started_at: new Date(Date.parse(run.started_at) + 1000 * i).toISOString(),
     status: outcome === 'timeout' ? 'failed' : 'completed', failure_code: outcome === 'timeout' ? 'session_timeout' : null,
-    artifact_summary: phase === 'testing' ? { overall_passed: true, commands: [{ command_id: 'unit', passed: true, exit_code: 0 }] }
+    artifact_summary: phase === 'testing' ? { overall_passed: true, candidate_sha: run.candidate_sha,
+      missing_criteria_indices: [], commands: [{ command_id: 'unit', passed: true, exit_code: 0, timed_out: false }] }
       : { verdict: outcome, summary: '仅供详情查看' },
   }));
   await connection.db.insert(t.workflowSteps).values([...steps].reverse());
   browser = await chromium.launch({ executablePath: process.env.SWITCHBOARD_CHROMIUM_PATH });
   const page = await browser.newPage();
+  page.setDefaultTimeout(6000);
+  const errors: string[] = [];
+  const details: string[] = [];
+  page.on('pageerror', error => errors.push(error.message));
+  page.on('request', request => { if (request.url().includes('/runs/')) details.push(request.url()); });
   await page.goto('http://127.0.0.1:' + address.port);
   await page.fill('#token', token);
   await page.getByRole('button', { name: '进入画板' }).click();
   await page.locator('[data-node-id="work:' + change.id + '"]').waitFor({ state: 'attached' });
+  const panel = page.locator('#stage-board');
+  const stages = panel.locator('[data-stage-id]');
+  assert.equal(await stages.count(), 5, '首屏应直接展示五个阶段');
+  assert.equal(details.length, 0);
+  assert.match(await panel.innerText(), /3 个模型 · 5 个阶段 · 10 次尝试/);
+  assert.match(await panel.innerText(), /命令通过/);
+  assert.match(await panel.innerText(), /缺少历史证据/);
+  assert.equal(await stages.filter({ hasText: gpt }).count(), 2);
+  assert.doesNotMatch(await panel.innerText(), /1\/1|已完成交付|request-only/);
   await mkdir('.switchboard/screenshots', { recursive: true });
   for (const width of [1440, 1024, 390]) {
     await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
     await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+    assert.ok(await panel.evaluate(e => e.scrollWidth <= e.clientWidth));
+    const boxes = await stages.evaluateAll(nodes => nodes.map(n => n.getBoundingClientRect().toJSON()));
+    for (let i = 1; i < boxes.length; i++) {
+      assert.ok(width === 390 ? boxes[i].top >= boxes[i - 1].bottom : boxes[i].left >= boxes[i - 1].right);
+    }
     await page.screenshot({ path: '.switchboard/screenshots/solo-' + width + '.png' });
   }
+  for (const model of [neon, hydrogen]) {
+    await page.selectOption('#filter-member', 'model:' + model);
+    assert.equal(await stages.count(), 5);
+  }
+  await stages.first().focus();
+  await page.keyboard.press('Enter');
+  await page.locator('.orch-step-card').first().waitFor();
+  assert.equal(await page.locator('.orch-step-card').count(), 4);
+  assert.match(await page.locator('#drawer-body').innerText(), /session_timeout/);
+  assert.equal(details.length, 1);
+  await page.click('#drawer-close');
+  await panel.getByRole('button', { name: '查看执行历史' }).click();
+  await page.locator('.orch-step-card').first().waitFor();
+  assert.equal(await page.locator('.orch-step-card').count(), 10);
+  await page.click('#drawer-close');
+  assert.deepEqual(errors, []);
   const response = await page.request.get(new URL('/api/v1/atlas?project_id=' + goal.project_id, page.url()).href);
   const { data } = await response.json();
   assert.equal(data.changes.length, 1);
@@ -106,6 +143,70 @@ try {
   assert.equal((await page.request.get(list.href + '?before=invalid')).status(), 400);
   const refreshed = await page.request.get(response.url());
   assert.equal((await refreshed.json()).data.changes.find((c: t.Change) => c.id === change.id).orchestration.id, run.id);
+  await page.click('#refresh');
+  await page.locator('#orch-badge', { hasText: '50+' }).waitFor();
+  await stages.last().click();
+  await page.locator('.orch-step-card').first().waitFor();
+  assert.equal(details.at(-1), list.href + '/' + run.id);
+  assert.equal(await page.locator('.orch-step-card').count(), 2);
+  await page.click('#drawer-close');
+  await page.click('#btn-orchestration');
+  await page.getByRole('button', { name: '加载更早的运行' }).click();
+  await page.locator('[data-run-id="' + run.id + '"]').click();
+  await page.locator('.orch-step-card').first().waitFor();
+  assert.equal(await page.locator('.orch-step-card').count(), 10);
+  await page.click('#drawer-close');
+
+  // A report changes steps and the run in one transaction, without changing the work version.
+  const before = details.length;
+  const updated = 'new-' + 'model-'.repeat(18);
+  const updateModel = async (model: string, verified: boolean) => {
+    await connection.db.transaction(async db => {
+      await db.update(t.workflowSteps).set({ actual_model: model, model_verified: verified }).where(eq(t.workflowSteps.id, steps[6]!.id));
+      await db.update(t.workflowRuns).set({ waiting_reason: verified ? '需要业务决定' : '等待本地核查' }).where(eq(t.workflowRuns.id, run.id));
+    });
+    const check = page.waitForResponse(r => r.url().includes('/atlas') && r.status() === 200);
+    await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+    await check;
+  };
+  await page.selectOption('#filter-member', '');
+  await updateModel(updated, false);
+  await stages.filter({ hasText: '模型待确认' }).waitFor();
+  assert.ok(!(await panel.innerText()).includes(updated));
+  await updateModel(updated, true);
+  await stages.filter({ hasText: updated }).waitFor();
+  assert.match(await panel.innerText(), /需要业务决定/);
+  assert.ok(await panel.evaluate(e => e.scrollWidth <= e.clientWidth));
+  assert.equal(details.length, before);
+
+  const { project: empty } = await service.execute({ ...actor, role: 'human' }, 'switchboard_manage_project', {
+    request_id: randomUUID(), operation: 'create', title: '空项目',
+  }) as { project: { id: string } };
+  await page.click('#refresh');
+  await page.locator('#project-select option[value="' + empty.id + '"]').waitFor({ state: 'attached' });
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  let intercepted!: () => void;
+  const pending = new Promise<void>(resolve => { intercepted = resolve; });
+  let finished!: () => void;
+  const delivered = new Promise<void>(resolve => { finished = resolve; });
+  await page.route(list.href + '/' + run.id, async route => {
+    const result = await route.fetch();
+    intercepted();
+    await held;
+    try { await route.fulfill({ response: result }); } finally { finished(); }
+  }, { times: 1 });
+  await stages.first().click();
+  await pending;
+  await page.selectOption('#project-select', empty.id);
+  await page.locator('#empty-canvas').waitFor();
+  release();
+  await delivered;
+  await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => resolve())));
+  assert.ok(await panel.isHidden());
+  assert.ok(await page.locator('#drawer').isHidden());
+  assert.doesNotMatch(await page.locator('body').innerText(), /clamp|仅供详情查看/);
+  assert.deepEqual(errors, []);
   console.log('✓ 单人画板：1 项工作、3 个模型、5 个阶段、10 次尝试');
 } finally {
   await browser?.close();

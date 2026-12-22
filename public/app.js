@@ -1,4 +1,6 @@
 import {
+  boardModels,
+  modelColor,
   buildCollaborationGraph,
   computeCollisions,
   extractModulePrefix,
@@ -184,6 +186,7 @@ let orchestrationStatsData = null;
 let selectedOrchRunId = "";
 let orchSubtab = "runs";
 let orchRequest = 0;
+let expandedWork = null;
 
 let project = null;
 let selectedProject = "";
@@ -338,6 +341,9 @@ function clearSession() {
   if ($("orch-badge")) $("orch-badge").textContent = "0";
   project = null;
   selectedProject = "";
+  expandedWork = null;
+  $("stage-board").replaceChildren();
+  $("stage-board").hidden = true;
   lastAtlasEtag = "";
   drawerState = null;
   currentGraph = { placed: [], edges: [], width: 400, height: 260, nodeW: 280 };
@@ -529,6 +535,7 @@ function updateSearchHighlights(jumpToFirst = false) {
       const hay = [
         n.label,
         n.headerLeft,
+        ...(n.kind === 'work' ? boardModels(n.ref) : []),
         n.ref?.claim?.member,
         n.ref?.created_by,
         n.ref?.member,
@@ -563,7 +570,7 @@ function renderCanvasNav() {
   const members = [...new Set(project.changes.flatMap((c) => [c.claim?.member, c.created_by]).filter(Boolean))].sort();
   const modules = [...new Set(project.changes.flatMap((c) => (c.likely_scope ?? []).map(extractModulePrefix)))].sort();
 
-  const models = [...new Set(project.changes.map(modelLabel))].sort();
+  const models = [...new Set(project.changes.flatMap(boardModels))].sort();
   const identitySel = $("filter-member");
   identitySel.replaceChildren(new Option("全部模型", ""));
   for (const [key, label, values] of [["model", "模型", models], ["member", "成员账号", members]]) {
@@ -589,6 +596,87 @@ function renderCanvasNav() {
   $("clear-filters").hidden = !canvasSearchQuery && !filterIdentity && !filterModule;
 }
 
+const stageResults = {
+  completed: '✓ 已完成', passed: '✓ 命令通过', pass: '✓ 审计通过', approve: '✓ 审查通过',
+  revise: '↩ 退回修订', changes_requested: '↩ 退回修复', missing_evidence: '缺少证据',
+  needs_input: '等待确认', policy_violation: '限制待核实', failed: '✕ 失败', interrupted: '已中断',
+  skipped: '已跳过', inactive: '活动未确认', running: '执行中', reconnecting: '正在重连',
+  outdated: '旧版本结果', unconfirmed: '结果待核实',
+};
+
+function stageButton(work, stage) {
+  const button = el('button', 'stage-step');
+  button.dataset.stageId = stage.id;
+  button.dataset.relation = stage.relation;
+  button.dataset.result = stage.result;
+  const local = stage.executor === 'local';
+  const name = local ? '本地测试' : stage.last_verified_model ?? '模型待确认';
+  const model = el('span', 'stage-model', name);
+  const participant = stage.participants.find(p => p.model === name);
+  if (participant) model.style.color = modelColor(participant.provider_id, name);
+  const phase = stage.phase === 'testing' ? '功能验收' : orchStateLabels[stage.phase] ?? stage.phase;
+  const label = phase + (stage.attempts > 1 ? ' ×' + stage.attempts : '');
+  const outcome = stageResults[stage.result] ?? '等待上报';
+  button.title = [name, label, outcome, ...stage.participants.map(p => p.provider_id + ' / ' + p.model)].join(' · ');
+  button.append(model, el('strong', '', label), el('span', 'stage-outcome', outcome +
+    (stage.failures && stage.attempts > 1 ? ' · 失败 ' + stage.failures + ' 次' : '')));
+  button.addEventListener('click', () => openStage(work, stage, button));
+  return button;
+}
+
+function renderStageBoard(nodes) {
+  const panel = $('stage-board');
+  const rows = nodes.filter(n => n.kind === 'work' && n.ref.orchestration?.stages)
+    .sort((a, b) => Date.parse(b.ref.orchestration.updated_at) - Date.parse(a.ref.orchestration.updated_at));
+  const previousFocus = panel.contains(document.activeElement) ? document.activeElement.dataset : null;
+  panel.hidden = !rows.length;
+  panel.replaceChildren();
+  const expanded = expandedWork === '' ? null : rows.find(n => n.id === expandedWork) ??
+    rows.find(n => n.stages.length && !['completed', 'cancelled', 'failed'].includes(n.ref.orchestration.state)) ??
+    rows.find(n => n.stages.length) ?? rows[0];
+  for (const node of rows) {
+    const work = node.ref, run = work.orchestration;
+    const open = node === expanded;
+    const row = el('article', 'stage-row');
+    const head = el('button', 'stage-toggle');
+    head.dataset.workId = node.id;
+    head.setAttribute('aria-expanded', String(open));
+    const count = node.stages.reduce((sum, s) => sum + s.attempts, 0);
+    const summary = run.verified_model_count + ' 个模型 · ' + node.stages.length + ' 个阶段 · ' + count + ' 次尝试';
+    const names = run.participants.map(p => p.model).join('、');
+    const state = run.reconnecting ? '重连中' : orchStateLabels[run.state] ?? statusLabels[run.state] ?? run.state;
+    head.append(el('strong', '', (open ? '▾ ' : '▸ ') + work.title),
+      el('span', 'stage-summary', open ? summary : names || '尚无已核实模型'), el('span', 'badge', state));
+    head.title = work.title + ' · ' + names + ' · ' + summary;
+    head.addEventListener('click', () => {
+      expandedWork = open ? '' : node.id;
+      renderStageBoard(nodes);
+    });
+    row.append(head);
+    if (open) {
+      const track = el('div', 'stage-track');
+      for (const stage of node.stages) track.append(stageButton(work, stage));
+      if (!node.stages.length) track.append(el('span', 'muted', '尚无执行步骤'));
+      const foot = el('div', 'stage-foot');
+      if (run.state === 'waiting_input') {
+        const reason = run.notice === '缺少历史证据' ? '缺少历史证据，无法核实全过程' : run.notice ?? '等待补充信息';
+        foot.append(el('span', 'stage-wait', reason + ' · 发起人可回到原编程对话核对并继续'));
+      } else if (run.notice) foot.append(el('span', 'stage-wait', run.notice));
+      if (run.candidate_sha) foot.append(el('code', '', '候选 ' + run.candidate_sha.slice(0, 7)));
+      const history = el('button', 'link-btn', '查看执行历史');
+      history.dataset.historyId = node.id;
+      history.addEventListener('click', () => openStage(work, null, history));
+      foot.append(history);
+      row.append(track, foot);
+    }
+    panel.append(row);
+  }
+  if (previousFocus) {
+    const [key, value] = Object.entries(previousFocus)[0] ?? [];
+    if (key) [...panel.querySelectorAll('button')].find(b => b.dataset[key] === value)?.focus({ preventScroll: true });
+  }
+}
+
 function renderCanvas(force = false) {
   const safeAtlas = project ?? {
     goals: [],
@@ -611,6 +699,7 @@ function renderCanvas(force = false) {
     selectedNodeId: drawerState?.mode === "node" ? drawerState.nodeId : null,
   });
   lastBuiltFileStats = built.fileStats ?? [];
+  renderStageBoard(built.nodes);
   currentGraph = layoutCollaborationGraph(built);
   nodeById = new Map(currentGraph.placed.map((n) => [n.id, n]));
   updateSearchHighlights(false);
@@ -886,6 +975,7 @@ function openDrawer(next) {
 }
 
 function closeDrawer() {
+  const trigger = drawerState?.trigger;
   const wasNode = drawerState?.mode === "node";
   drawerState = null;
   renderTopbar();
@@ -893,6 +983,7 @@ function closeDrawer() {
   else schedulePaint();
   $("drawer").hidden = true;
   document.querySelector(".stage-layout")?.classList.remove("drawer-open");
+  trigger?.focus({ preventScroll: true });
 }
 
 async function copyText(text, successMsg) {
@@ -1632,21 +1723,50 @@ function formatDurationMs(ms) {
   return `${sec}s`;
 }
 
+function openStage(work, stage, trigger) {
+  expandedWork = 'work:' + work.id;
+  const view = { mode: 'stage', projectId: work.project_id, workId: work.id, runId: work.orchestration.id, stage, trigger,
+    title: work.title, revision: work.orchestration.revision, report: { loading: true } };
+  drawerState = view;
+  renderTopbar();
+  renderDrawer();
+  $('drawer-body').scrollTop = 0;
+  $('drawer-close').focus();
+  void loadStage(view);
+}
+
+async function loadStage(view) {
+  const request = newRequestId();
+  view.request = request;
+  const cache = { etag: view.report.etag, data: view.report.data };
+  try {
+    const data = await api('/api/v1/projects/' + view.projectId + '/runs/' + view.runId, undefined, 'GET', cache);
+    if (drawerState !== view || request !== view.request) return;
+    if (data === view.report.data) return;
+    view.report = { data, etag: cache.etag };
+  } catch (error) {
+    if (drawerState !== view || request !== view.request) return;
+    view.report = { forbidden: error.status === 403,
+      error: error.status === 403 ? '详细报告仅对发起人可见，画板仍可查看公开阶段。' : error.message };
+  }
+  renderDrawer();
+}
+
 async function loadOrchestrationRunDetail(projectId, runId, quiet = false) {
   const reqId = ++orchRequest;
   const gen = sessionGeneration;
   const cached = orchestrationDetailData?.projectId === projectId && orchestrationDetailData.runId === runId
     ? { etag: orchestrationDetailData.etag, data: orchestrationDetailData.data } : {};
-  if (!quiet) {
-    orchestrationDetailData = { loading: true, runId };
+  if (!quiet || orchestrationDetailData?.runId !== runId) {
+    orchestrationDetailData = { loading: true, projectId, runId };
     if (drawerState?.mode === "orchestration") renderDrawer();
   }
   try {
     const res = await api(`/api/v1/projects/${encodeURIComponent(projectId)}/runs/${encodeURIComponent(runId)}`, undefined, 'GET', cached);
-    if (reqId !== orchRequest || gen !== sessionGeneration) return;
+    if (reqId !== orchRequest || gen !== sessionGeneration || projectId !== activeOrchestrationProjectId()) return;
     orchestrationDetailData = { loading: false, projectId, runId, data: res, etag: cached.etag };
   } catch (error) {
-    if (reqId !== orchRequest || gen !== sessionGeneration) return;
+    if (reqId !== orchRequest || gen !== sessionGeneration || projectId !== activeOrchestrationProjectId()) return;
     orchestrationDetailData = {
       loading: false,
       runId,
@@ -1702,10 +1822,18 @@ async function loadOrchestrationData({ listOnly = false, quiet = listOnly } = {}
     const runsRes = await api(`/api/v1/projects/${encodeURIComponent(projectId)}/runs`);
     if (reqId !== orchRequest || gen !== sessionGeneration || projectId !== activeOrchestrationProjectId()) return;
     const runs = runsRes.runs ?? [];
-    orchestrationRunsData = { loading: false, runs, loadedAt: Date.now() };
-    if ($("orch-badge")) $("orch-badge").textContent = String(runs.length);
+    const page = orchestrationRunsData;
+    const retain = quiet && !listOnly && page?.older;
+    if (retain) {
+      const ids = new Set(runs.map(r => r.id));
+      runs.push(...page.runs.filter(r => !ids.has(r.id)));
+    }
+    const cursor = retain ? page.cursor : runsRes.next_cursor;
+    orchestrationRunsData = { loading: false, runs, cursor, older: retain, loadedAt: Date.now() };
+    if ($("orch-badge")) $("orch-badge").textContent = String(runs.length) + (cursor ? '+' : '');
     renderStatusBar();
     if (runs.length > 0 && (!selectedOrchRunId || !runs.some((r) => r.id === selectedOrchRunId))) {
+      orchestrationDetailData = null;
       selectedOrchRunId = runs[0].id;
     }
     if (!runs.length) { selectedOrchRunId = null; orchestrationDetailData = null; }
@@ -1725,11 +1853,171 @@ async function loadOrchestrationData({ listOnly = false, quiet = listOnly } = {}
   }
 }
 
+async function loadOlderRuns(projectId, page) {
+  if (page !== orchestrationRunsData || page.paging || !page.cursor) return;
+  page.paging = true;
+  try {
+    const data = await api('/api/v1/projects/' + projectId + '/runs?before=' + encodeURIComponent(page.cursor));
+    if (page !== orchestrationRunsData || projectId !== activeOrchestrationProjectId()) return;
+    const ids = new Set(page.runs.map(r => r.id));
+    page.runs.push(...data.runs.filter(r => !ids.has(r.id)));
+    page.cursor = data.next_cursor;
+    page.older = true;
+    if (drawerState?.mode === 'orchestration') renderDrawer();
+  } catch (error) {
+    if (page === orchestrationRunsData) message(error.message, true);
+  } finally { page.paging = false; }
+}
+
 function stepModelLabel(step, reconnecting) {
   if (step.phase === 'testing') return '本地测试（不调用模型）';
   if (!step.model_verified || !step.actual_model) return '模型未确认（请求：' + step.requested_model + '）';
   if (reconnecting && step.status === 'running') return '重连中 · 最近确认 ' + step.actual_model;
   return step.actual_model;
+}
+
+function renderRunDetail(body, report, stage = null) {
+  const detailSec = el("section", "drawer-section");
+  detailSec.append(el("h3", "", stage ? (orchStateLabels[stage.phase] ?? stage.phase) + ' · 尝试记录' : '执行详情与时间线'));
+  if (!report || report.loading) {
+    detailSec.append(el("p", "small muted", "正在读取运行详情…"));
+    body.append(detailSec);
+    return;
+  }
+  if (report.error) {
+    detailSec.append(el("div", `notice-box${report.forbidden ? " warn" : ""}`, report.error));
+    body.append(detailSec);
+    return;
+  }
+  const detail = report.data;
+  if (!detail?.run) {
+    detailSec.append(el("p", "small muted", "点击上方某条运行记录查看步骤与证据。"));
+    body.append(detailSec);
+    return;
+  }
+
+  const r = detail.run;
+  if (r.waiting_reason) detailSec.append(el('p', 'isolation-note', '等待原因：' + r.waiting_reason + ' · 发起人可回原编程对话继续'));
+  const usage = r.budget_usage ?? {};
+  const budget = r.budget ?? {};
+  detailSec.append(el("p", "small muted", `预算使用：模型任务 ${usage.model_tasks ?? 0}/${budget.max_model_tasks ?? "-"} · 方案修订 ${usage.plan_revisions ?? 0}/${budget.max_plan_revisions ?? "-"} · 返修 ${usage.repairs ?? 0}/${budget.max_repairs ?? "-"} · 耗时 ${formatDurationMs(usage.elapsed_ms)}`));
+
+  const stepList = el("div", "orch-step-list");
+  const observed = { startup: '启动客户端', initialize: '初始化协议', session: '创建会话并核实模型', waiting: '等待模型响应',
+    output: '收到模型输出', reading: '收到文件读取或搜索事件', tool: '收到工具调用', tool_result: '收到工具结果',
+    permission_denied: '工具权限被拒绝', tool_failed: '工具执行失败', retry: '准备重试' };
+  const entries = [...new Map((detail.events ?? []).map(e => [e.run_epoch + ':' + e.seq, e])).values()];
+  const steps = (detail.steps ?? []).filter(s => !stage || (s.phase === stage.phase && s.subtask_id === stage.subtask_id));
+  const rounds=entries.filter(e=>e.event_type==='evidence.collecting').length;
+  if (r.state==='waiting_input' && r.waiting_reason==='缺少隔离能力') {
+    detailSec.append(el('p','isolation-note','能力不支持 · 请从原对话查询各角色的隔离预检结果'));
+  }
+  const tested=steps.filter(s=>s.phase==='testing' && s.candidate_sha===r.candidate_sha && s.run_epoch===r.run_epoch).at(-1);
+  if (r.candidate_sha && tested?.status==='completed' && tested.artifact_summary?.overall_passed===true) {
+    detailSec.append(el('p','small','本地执行 · 本地测试通过 · '+r.candidate_sha.slice(0,12)));
+  }
+  detailSec.append(el('p','small muted','补证 '+rounds+' 次 · '+(r.state==='finalizing'?'等待同步':orchStateLabels[r.state] ?? r.state)));
+  const timeline = steps.map(step => ({ step, epoch: step.run_epoch, at: Date.parse(step.started_at) }));
+  for (const event of entries) {
+    if (!stage && (event.event_type.startsWith('evidence.') || ['run.budget_changed','policy.denied','policy.violated'].includes(event.event_type))) {
+      timeline.push({ event, epoch: event.run_epoch, at: Date.parse(event.created_at) });
+    }
+  }
+  timeline.sort((a,b) => a.epoch - b.epoch || a.at - b.at);
+  for (const {step:s,event} of timeline) {
+    if (event) {
+      const p=event.payload;
+      if (event.event_type.startsWith('policy.')) {
+        stepList.append(el('p','orch-step-card',event.event_type==='policy.denied' ? '执行器 · 工具请求已拒绝（未认定违规）' : '执行器 · 已确认违反限制'));
+        continue;
+      }
+      const labels={'evidence.collecting':'正在补证','evidence.added':'新增清单','evidence.unchanged':'材料未变','evidence.unavailable':'缺少历史证据'};
+      const txt=event.event_type==='run.budget_changed' ? '预算生效 · 模型任务 '+(p.max_model_tasks ?? p.current?.max_model_tasks ?? '未知')+' · 分钟 '+(p.max_minutes ?? p.current?.max_minutes ?? '未知') :
+        '执行器 · 第 '+p.round+' 轮 · '+(labels[event.event_type] ?? '待核对')+' · '+(p.candidate_sha?.slice(0,12) ?? '未知')+' · '+formatDurationMs(p.duration_ms);
+      stepList.append(el('p','orch-step-card',txt));
+      continue;
+    }
+    const sc = el("div", `orch-step-card ${s.status}`);
+    const sh = el("div", "list-card-head");
+    const actualLabel = stepModelLabel(s, s.artifact_summary?.reconnecting);
+    sh.append(
+      el("strong", "", `${orchStateLabels[s.phase] ?? s.phase} #${s.attempt}${s.subtask_id ? ` [${s.subtask_id}]` : ""}`),
+      el("span", "badge", s.status),
+    );
+    sc.append(sh);
+    sc.append(el("p", "small muted", `角色：${s.role} · 渠道：${s.provider_id} · 模型：${actualLabel} · 耗时：${formatDurationMs(s.duration_ms)}`));
+    const progress = s.artifact_summary ?? {};
+    sc.append(el('p', 'small muted', '执行代次 ' + s.run_epoch + ' · 输入版本 ' + s.input_version + ' · 任务版本 ' + s.task_definition_version));
+    if (s.phase !== 'code_review' && typeof progress.summary === 'string') sc.append(el('p', 'small', progress.summary));
+    if (s.phase === 'plan_review' && progress.verdict) sc.append(el('p', 'small', '审查结论：' + (stageResults[progress.verdict] ?? '待核实')));
+    sc.append(el('p','small muted','结论来源：'+(s.phase==='testing'?'执行器':s.model_verified?'模型（身份已核实）':'模型（身份未核实）')));
+    if (!s.usage && s.phase!=='testing') sc.append(el('p','small muted','用量未知'));
+    const history = entries.filter(e => e.payload?.step_id === s.id && e.run_epoch === s.run_epoch);
+    const retries = history.filter(e => e.event_type === 'step.retry');
+    const lastActivity = progress.last_activity_at ?? history.filter(e => e.payload.last_activity_at).at(-1)?.payload.last_activity_at;
+    if (s.status === 'running' && !progress.reconnecting && s.run_epoch === r.run_epoch &&
+        (r.state === s.phase || (r.state === 'implementing' && s.phase === 'repairing'))) {
+      const elapsed = Math.max(0, Date.now() - Date.parse(s.started_at));
+      sc.append(el('p', 'small', '最近观测：' + (observed[progress.activity] ?? '等待上报') + ' · 本步骤已用 ' + formatDurationMs(elapsed)));
+    }
+    if (lastActivity) sc.append(el('p', 'small muted', '最近有效活动：' + new Date(lastActivity).toLocaleString()));
+    if (retries.length) sc.append(el('p', 'small warn', '重试 ' + retries.length + ' 次：' + retries.map(e => e.payload.reason).join('、')));
+    if (s.candidate_sha) {
+      sc.append(el("p", "orch-mono muted", `绑定 SHA：${s.candidate_sha.slice(0, 12)}`));
+    }
+    if (s.usage) {
+      const tok = typeof s.usage.total_tokens === "number" ? `${s.usage.total_tokens} tokens` : "tokens 未知";
+      const cost = typeof s.usage.cost_usd === "number" ? `$${s.usage.cost_usd.toFixed(4)}` : "费用未知";
+      const missing = s.usage.unknown_usage_requests ? `（${s.usage.unknown_usage_requests} 次用量未知）` : '';
+      sc.append(el("p", "small muted", `用量：${tok}${missing} · API 费用：${cost}（${s.usage.billing_mode ?? "unknown"}）`));
+    }
+    if (s.phase === "testing" && Array.isArray(s.artifact_summary?.commands)) {
+      for (const cmd of s.artifact_summary.commands) {
+        sc.append(el("p", "orch-mono", `${cmd.passed ? "✓" : "✕"} ${cmd.command_id} exit=${cmd.exit_code ?? "err"} ${formatDurationMs(cmd.duration_ms)}`));
+      }
+    }
+    if (s.phase === "code_review" && s.artifact_summary?.verdict) {
+      sc.append(el("p", "small", `审计结论：${s.artifact_summary.verdict ?? "unknown"} — ${s.artifact_summary.summary ?? ""}`));
+      for (const issue of s.artifact_summary.issues ?? []) {
+        const item = el("div", "orch-issue-item");
+        item.append(el("strong", "", `[${issue.severity}] ${issue.file}${issue.line ? `:${issue.line}` : ""} · ${issue.summary}`));
+        item.append(el("p", "small muted", `依据：${issue.evidence} · 验证：${issue.verification_method}`));
+        sc.append(item);
+      }
+    }
+    if (s.failure_code || s.failure_message) {
+      sc.append(el('p', 'blocked small', [s.failure_code, s.failure_message].filter(Boolean).join(' · ')));
+    }
+    stepList.append(sc);
+  }
+  detailSec.append(stepList);
+
+  if (!stage && r.delivery_summary) {
+    const ds = r.delivery_summary;
+    const box = el("div", "verification-box");
+    box.append(el("strong", "", "最终交付摘要"));
+    box.append(el("p", "small", `测试：${ds.tests_passed ? "通过" : "未通过"} · 审计：${ds.audit_verdict ?? "not_run"} · 返修：${ds.repair_rounds ?? 0} 轮`));
+    if (Array.isArray(ds.changed_files) && ds.changed_files.length) {
+      box.append(el("p", "orch-mono", `改动文件：${ds.changed_files.join(", ")}`));
+    }
+    if (Array.isArray(ds.remaining_risks) && ds.remaining_risks.length) {
+      box.append(el("p", "small warn", `剩余风险：${ds.remaining_risks.join("；")}`));
+    }
+    detailSec.append(box);
+  }
+
+  if (!stage && entries.length) {
+    detailSec.append(el("h4", "", `事件时间线（${entries.length}）`));
+    for (const ev of entries) {
+      const row = el("div", "event-row");
+      row.append(
+        el("time", "", `#${ev.seq} (epoch ${ev.run_epoch}) · ${new Date(ev.created_at).toLocaleString()}`),
+        el("span", "", `${ev.event_type} [${ev.source}]`),
+      );
+      detailSec.append(row);
+    }
+  }
+  body.append(detailSec);
 }
 
 function renderOrchestrationDrawer(body) {
@@ -1817,151 +2105,25 @@ function renderOrchestrationDrawer(body) {
       if (run.failure_reason) {
         card.append(el("p", "blocked small", `失败原因：${run.failure_reason}`));
       }
+      card.tabIndex = 0;
+      card.setAttribute('role', 'button');
+      card.addEventListener('keydown', e => {
+        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); card.click(); }
+      });
       card.addEventListener("click", () => {
         selectedOrchRunId = run.id;
-        renderDrawer();
         void loadOrchestrationRunDetail(projectId, run.id);
       });
       sec.append(card);
     }
+    if (orchestrationRunsData.cursor) {
+      const older = el('button', 'secondary compact-btn', '加载更早的运行');
+      older.addEventListener('click', () => void loadOlderRuns(projectId, orchestrationRunsData));
+      sec.append(older);
+    }
     body.append(sec);
 
-    // Selected run detail section
-    const detailSec = el("section", "drawer-section");
-    detailSec.append(el("h3", "", "执行详情与时间线"));
-    if (!orchestrationDetailData || orchestrationDetailData.loading) {
-      detailSec.append(el("p", "small muted", "正在读取运行详情…"));
-      body.append(detailSec);
-      return;
-    }
-    if (orchestrationDetailData.error) {
-      detailSec.append(el("div", `notice-box${orchestrationDetailData.forbidden ? " warn" : ""}`, orchestrationDetailData.error));
-      body.append(detailSec);
-      return;
-    }
-    const detail = orchestrationDetailData.data;
-    if (!detail?.run) {
-      detailSec.append(el("p", "small muted", "点击上方某条运行记录查看步骤与证据。"));
-      body.append(detailSec);
-      return;
-    }
-
-    const r = detail.run;
-    const usage = r.budget_usage ?? {};
-    const budget = r.budget ?? {};
-    detailSec.append(el("p", "small muted", `预算使用：模型任务 ${usage.model_tasks ?? 0}/${budget.max_model_tasks ?? "-"} · 方案修订 ${usage.plan_revisions ?? 0}/${budget.max_plan_revisions ?? "-"} · 返修 ${usage.repairs ?? 0}/${budget.max_repairs ?? "-"} · 耗时 ${formatDurationMs(usage.elapsed_ms)}`));
-
-    const stepList = el("div", "orch-step-list");
-    const observed = { startup: '启动客户端', initialize: '初始化协议', session: '创建会话并核实模型', waiting: '等待模型响应',
-      output: '收到模型输出', reading: '收到文件读取或搜索事件', tool: '收到工具调用', tool_result: '收到工具结果',
-      permission_denied: '工具权限被拒绝', tool_failed: '工具执行失败', retry: '准备重试' };
-    const entries=detail.events ?? [];
-    const steps=detail.steps ?? [];
-    const rounds=entries.filter(e=>e.event_type==='evidence.collecting').length;
-    if (r.state==='waiting_input' && r.waiting_reason==='缺少隔离能力') {
-      detailSec.append(el('p','isolation-note','能力不支持 · 请从原对话查询各角色的隔离预检结果'));
-    }
-    const tested=steps.filter(s=>s.phase==='testing' && s.candidate_sha===r.candidate_sha && s.run_epoch===r.run_epoch).at(-1);
-    if (r.candidate_sha && tested?.status==='completed' && tested.artifact_summary?.overall_passed===true) {
-      detailSec.append(el('p','small','本地执行 · 本地测试通过 · '+r.candidate_sha.slice(0,12)));
-    }
-    detailSec.append(el('p','small muted','补证 '+rounds+' 次 · '+(r.state==='finalizing'?'等待同步':orchStateLabels[r.state] ?? r.state)));
-    const eventIndex=new Map(entries.flatMap((e,i)=>e.event_type==='step.started' ? [[e.payload.step_id,i]] : []));
-    const timeline=steps.map(step=>({step,at:Date.parse(step.started_at),order:eventIndex.get(step.id)}));
-    for (const [order,event] of entries.entries()) {
-      if (event.event_type.startsWith('evidence.') || ['run.budget_changed','policy.denied','policy.violated'].includes(event.event_type)) timeline.push({event,order,at:Date.parse(event.created_at)});
-    }
-    timeline.sort((a,b)=>a.order!=null && b.order!=null ? a.order-b.order : a.at-b.at);
-    for (const {step:s,event} of timeline) {
-      if (event) {
-        const p=event.payload;
-        if (event.event_type.startsWith('policy.')) {
-          stepList.append(el('p','orch-step-card',event.event_type==='policy.denied' ? '执行器 · 工具请求已拒绝（未认定违规）' : '执行器 · 已确认违反限制'));
-          continue;
-        }
-        const labels={'evidence.collecting':'正在补证','evidence.added':'新增清单','evidence.unchanged':'材料未变','evidence.unavailable':'缺少历史证据'};
-        const txt=event.event_type==='run.budget_changed' ? '预算生效 · 模型任务 '+(p.max_model_tasks ?? p.current?.max_model_tasks ?? '未知')+' · 分钟 '+(p.max_minutes ?? p.current?.max_minutes ?? '未知') :
-          '执行器 · 第 '+p.round+' 轮 · '+(labels[event.event_type] ?? '待核对')+' · '+(p.candidate_sha?.slice(0,12) ?? '未知')+' · '+formatDurationMs(p.duration_ms);
-        stepList.append(el('p','orch-step-card',txt));
-        continue;
-      }
-      const sc = el("div", `orch-step-card ${s.status}`);
-      const sh = el("div", "list-card-head");
-      const actualLabel = stepModelLabel(s, s.artifact_summary?.reconnecting);
-      sh.append(
-        el("strong", "", `${orchStateLabels[s.phase] ?? s.phase} #${s.attempt}${s.subtask_id ? ` [${s.subtask_id}]` : ""}`),
-        el("span", "badge", s.status),
-      );
-      sc.append(sh);
-      sc.append(el("p", "small muted", `角色：${s.role} · 渠道：${s.provider_id} · 模型：${actualLabel} · 耗时：${formatDurationMs(s.duration_ms)}`));
-      const progress = s.artifact_summary ?? {};
-      sc.append(el('p','small muted','结论来源：'+(s.phase==='testing'?'执行器':s.model_verified?'模型（身份已核实）':'模型（身份未核实）')));
-      if (!s.usage && s.phase!=='testing') sc.append(el('p','small muted','用量未知'));
-      const history = (detail.events ?? []).filter(e => e.payload?.step_id === s.id);
-      const retries = history.filter(e => e.event_type === 'step.retry');
-      const lastActivity = progress.last_activity_at ?? history.filter(e => e.payload.last_activity_at).at(-1)?.payload.last_activity_at;
-      if (s.status === 'running') {
-        const elapsed = Math.max(0, Date.now() - Date.parse(s.started_at));
-        sc.append(el('p', 'small', '最近观测：' + (observed[progress.activity] ?? '等待上报') + ' · 本步骤已用 ' + formatDurationMs(elapsed)));
-      }
-      if (lastActivity) sc.append(el('p', 'small muted', '最近有效活动：' + new Date(lastActivity).toLocaleString()));
-      if (retries.length) sc.append(el('p', 'small warn', '重试 ' + retries.length + ' 次：' + retries.map(e => e.payload.reason).join('、')));
-      if (s.candidate_sha) {
-        sc.append(el("p", "orch-mono muted", `绑定 SHA：${s.candidate_sha.slice(0, 12)}`));
-      }
-      if (s.usage) {
-        const tok = typeof s.usage.total_tokens === "number" ? `${s.usage.total_tokens} tokens` : "tokens 未知";
-        const cost = typeof s.usage.cost_usd === "number" ? `$${s.usage.cost_usd.toFixed(4)}` : "费用未知";
-        const missing = s.usage.unknown_usage_requests ? `（${s.usage.unknown_usage_requests} 次用量未知）` : '';
-        sc.append(el("p", "small muted", `用量：${tok}${missing} · API 费用：${cost}（${s.usage.billing_mode ?? "unknown"}）`));
-      }
-      if (s.phase === "testing" && Array.isArray(s.artifact_summary?.commands)) {
-        for (const cmd of s.artifact_summary.commands) {
-          sc.append(el("p", "orch-mono", `${cmd.passed ? "✓" : "✕"} ${cmd.command_id} exit=${cmd.exit_code ?? "err"} ${formatDurationMs(cmd.duration_ms)}`));
-        }
-      }
-      if (s.phase === "code_review" && s.artifact_summary?.verdict) {
-        sc.append(el("p", "small", `审计结论：${s.artifact_summary.verdict ?? "unknown"} — ${s.artifact_summary.summary ?? ""}`));
-        for (const issue of s.artifact_summary.issues ?? []) {
-          const item = el("div", "orch-issue-item");
-          item.append(el("strong", "", `[${issue.severity}] ${issue.file}${issue.line ? `:${issue.line}` : ""} · ${issue.summary}`));
-          item.append(el("p", "small muted", `依据：${issue.evidence} · 验证：${issue.verification_method}`));
-          sc.append(item);
-        }
-      }
-      if (s.failure_message) {
-        sc.append(el("p", "blocked small", `${s.failure_code ?? "error"}: ${s.failure_message}`));
-      }
-      stepList.append(sc);
-    }
-    detailSec.append(stepList);
-
-    if (r.delivery_summary) {
-      const ds = r.delivery_summary;
-      const box = el("div", "verification-box");
-      box.append(el("strong", "", "最终交付摘要"));
-      box.append(el("p", "small", `测试：${ds.tests_passed ? "通过" : "未通过"} · 审计：${ds.audit_verdict ?? "not_run"} · 返修：${ds.repair_rounds ?? 0} 轮`));
-      if (Array.isArray(ds.changed_files) && ds.changed_files.length) {
-        box.append(el("p", "orch-mono", `改动文件：${ds.changed_files.join(", ")}`));
-      }
-      if (Array.isArray(ds.remaining_risks) && ds.remaining_risks.length) {
-        box.append(el("p", "small warn", `剩余风险：${ds.remaining_risks.join("；")}`));
-      }
-      detailSec.append(box);
-    }
-
-    if ((detail.events ?? []).length) {
-      detailSec.append(el("h4", "", `事件时间线（${detail.events.length}）`));
-      for (const ev of detail.events) {
-        const row = el("div", "event-row");
-        row.append(
-          el("time", "", `#${ev.seq} (epoch ${ev.run_epoch}) · ${new Date(ev.created_at).toLocaleString()}`),
-          el("span", "", `${ev.event_type} [${ev.source}]`),
-        );
-        detailSec.append(row);
-      }
-    }
-    body.append(detailSec);
+    renderRunDetail(body, orchestrationDetailData);
     return;
   }
 
@@ -2080,6 +2242,11 @@ function renderDrawer() {
   }
   if (authMode === "accounts" && drawerState.mode === "account") {
     renderAccountDrawer(body);
+    return;
+  }
+  if (drawerState.mode === 'stage') {
+    $('drawer-title').textContent = drawerState.title;
+    renderRunDetail(body, drawerState.report, drawerState.stage);
     return;
   }
   if (drawerState.mode === "orchestration") {
@@ -2345,7 +2512,9 @@ function renderDrawer() {
   const statusKey = c.orchestration?.reconnecting ? 'reconnecting' : c.orchestration?.state ?? ((c.waiting_for_coordination ?? c.waiting_for_decision) ? "waiting" : c.status);
   badges.append(el("span", `badge ${statusKey}`, statusLabels[statusKey] ?? statusKey));
   const source = c.orchestration?.model_source;
-  badges.append(el("span", "badge", (source === 'last_verified' ? '最近确认 · ' : source === 'current_verified' ? '当前 · ' : '') + modelLabel(c)));
+  const prefix = source === 'last_verified' ? '最近确认 · ' : source === 'current_verified' ? '当前 · ' :
+    !c.orchestration && c.model_name ? '客户端上报 · ' : '';
+  badges.append(el("span", "badge", prefix + modelLabel(c)));
   if (c.orchestration?.model_phase) badges.append(el('span', 'badge', orchStateLabels[c.orchestration.model_phase] ?? c.orchestration.model_phase));
   if (!c.orchestration && c.lifecycle === "managed" && !c.claim && !["completed", "abandoned"].includes(c.status)) {
     badges.append(el("span", "badge", c.claim_state === "expired" ? "租约已过期" : "未认领"));
@@ -2498,6 +2667,15 @@ function renderDrawer() {
 }
 
 function renderAll() {
+  if (drawerState?.mode === 'stage') {
+    const view = drawerState;
+    const run = project?.changes.find(c => c.id === view.workId && c.project_id === view.projectId && c.orchestration?.id === view.runId)?.orchestration;
+    if (!run) closeDrawer();
+    else if (run.revision !== view.revision || view.report.error) {
+      view.revision = run.revision;
+      void loadStage(view);
+    }
+  }
   renderTopbar();
   renderCanvasNav();
   renderCanvas();
@@ -2532,6 +2710,8 @@ async function refreshFindings() {
 
 async function selectProject(id) {
   abortInflight();
+  expandedWork = null;
+  if (drawerState?.mode === 'stage') closeDrawer();
   selectedProject = id;
   setProjectHash(id);
   lastAtlasEtag = "";
@@ -2617,6 +2797,10 @@ async function refreshAccounts(silent = false) {
     const hashId = readProjectHash();
     const accessibleIds = new Set(myProjects.projects.map((p) => p.id));
     if (selectedProject && !accessibleIds.has(selectedProject)) {
+      if (drawerState?.mode === 'stage' || drawerState?.mode === 'orchestration') closeDrawer();
+      orchestrationDetailData = orchestrationRunsData = orchestrationStatsData = null;
+      orchRequest++;
+      expandedWork = null;
       selectedProject = "";
       lastAtlasEtag = "";
       project = null;
@@ -3233,6 +3417,13 @@ async function boot() {
 }
 
 void boot();
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && project) {
+    void refresh(true);
+    if (drawerState?.mode === 'stage') void loadStage(drawerState);
+    if (drawerState?.mode === 'orchestration') void loadOrchestrationData({ quiet: true });
+  }
+});
 setInterval(() => {
   if ((project || (authMode === "accounts" && currentUser)) && !document.hidden) void refresh(true);
 }, 10000);

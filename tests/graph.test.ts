@@ -8,6 +8,24 @@ import {
 } from '../public/graph.js';
 
 describe('collaboration flow canvas graph layout', () => {
+  it('任意参与者命中同一项工作，阶段标识不随重试改变', () => {
+    const orchestration = { id: 'run', verified_model_count: 3, model_source: 'last_verified',
+      participants: ['Neon', 'GPT', 'Hydrogen'].map(model => ({ model, provider_id: 'fixture' })),
+      stages: ['planning', 'plan_review', 'implementing', 'testing', 'code_review', 'repairing'].map(phase =>
+        ({ phase, subtask_id: 'api', attempts: 1, step_id: 'v1' })) };
+    const changes = [{ id: 'clamp', title: '单元测试', model_name: 'GPT', orchestration }];
+    const graph = (filterModel: string) => buildCollaborationGraph({ changes }, [], { filterModel });
+    const work = graph('Neon').nodes[0];
+    expect(work?.headerLeft).toContain('3 个模型');
+    expect(work?.stages?.at(-1)?.relation).toBe('repair');
+    orchestration.stages[0]!.step_id = 'v2';
+    const next = graph('Hydrogen');
+    expect(next.nodes).toHaveLength(1);
+    expect(next.nodes[0]?.stages?.map(s => s.id)).toEqual(work?.stages?.map(s => s.id));
+    expect(new Set(work?.stages?.map(s => s.id)).size).toBe(6);
+    expect(graph('request-only').nodes).toHaveLength(0);
+  });
+
   it('shows model names independently of harness, owner, and other sessions', () => {
     const changes = [
       { id: 'a', title: 'One', model_name: 'Model X', created_by: 'codex', claim: { member: 'alice' }, lifecycle: 'managed' },

@@ -12,7 +12,23 @@ export function classifyOverlapCoordination(
   openDecisionPairs: Set<string>,
 ): 'uncoordinated' | 'waiting_reply' | 'coordinated' | 'reused';
 
+export interface BoardStage {
+  id: string;
+  phase: string;
+  subtask_id: string;
+  step_id: string;
+  run_epoch: number;
+  relation: 'start' | 'sequence' | 'repair';
+  attempts: number;
+  failures: number;
+  participants: { provider_id: string; model: string }[];
+  last_verified_model: string | null;
+  executor: 'model' | 'local';
+  result: string;
+}
+
 export interface GraphNode {
+  stages?: BoardStage[];
   id: string;
   entityId: string;
   kind: 'goal' | 'work' | 'hub' | 'pitfall';
@@ -63,6 +79,8 @@ export interface PlacedEdge extends GraphEdge {
 }
 
 export function modelLabel(record?: { model_name?: string | null }): string;
+export function boardModels(change: { model_name?: string | null; orchestration?: { participants?: { model: string }[] } }): string[];
+export function modelColor(provider: string, name: string): string;
 export interface BuildGraphOptions {
   filterModel?: string;
   filterMember?: string;

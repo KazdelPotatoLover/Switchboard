@@ -2,7 +2,7 @@
 // Zero SVG DOM overhead, zero browser hit-test lag during high-frequency drag/zoom,
 // with viewport culling and world-locked panning dot grid.
 
-import { TITLE_LINE_HEIGHT } from "/graph.js";
+import { TITLE_LINE_HEIGHT, modelColor } from "/graph.js";
 
 const FONT_UI = '-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", sans-serif';
 const FONT_MONO = '"JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace';
@@ -274,8 +274,18 @@ export function renderCanvasFrame(canvas, state) {
     // Footer
     ctx.font = n.hasOverlap ? `600 11px ${FONT_MONO}` : `400 11px ${FONT_MONO}`;
     ctx.fillStyle = n.hasOverlap ? "#7a4d00" : "#667085";
-    const footer = n.footer.length > 34 ? `${n.footer.slice(0, 33)}…` : n.footer;
-    ctx.fillText(footer, n.x + 14, n.y + n.height - 10);
+    const participants = n.ref?.orchestration?.participants ?? [];
+    if (participants.length) {
+      let x = n.x + 14;
+      for (const p of participants.slice(0, 3)) {
+        ctx.fillStyle = modelColor(p.provider_id, p.model);
+        const width = (nodeW - 28) / Math.min(3, participants.length);
+        ctx.fillText(fitHeader(ctx, p.model, width - 6), x, n.y + n.height - 10);
+        x += width;
+      }
+    } else {
+      ctx.fillText(fitHeader(ctx, n.footer, nodeW - 28), n.x + 14, n.y + n.height - 10);
+    }
     ctx.globalAlpha = 1;
   }
 

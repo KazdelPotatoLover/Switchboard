@@ -156,6 +156,17 @@ export function modelLabel(record) {
   return record?.model_name?.trim() || '模型未上报';
 }
 
+export function boardModels(change) {
+  const names = change.orchestration?.participants?.map(p => p.model);
+  return names?.length ? names : [modelLabel(change)];
+}
+
+export function modelColor(provider, name) {
+  let hash = 0;
+  for (const char of provider + ':' + name) hash = (hash * 31 + char.codePointAt(0)) >>> 0;
+  return 'hsl(' + (hash % 360) + ' 60% 36%)';
+}
+
 export function buildCollaborationGraph(atlas, findings = [], options = {}) {
   const allGoals = atlas?.goals ?? [];
   const allChanges = atlas?.changes ?? [];
@@ -177,7 +188,7 @@ export function buildCollaborationGraph(atlas, findings = [], options = {}) {
       const memberOk = !filterMember || owner === filterMember || c.created_by === filterMember;
       const moduleOk =
         !filterModule || (c.likely_scope ?? []).some((p) => extractModulePrefix(p) === filterModule);
-      if (memberOk && moduleOk && (!filterModel || modelLabel(c) === filterModel)) directMatch.add(c.id);
+      if (memberOk && moduleOk && (!filterModel || boardModels(c).includes(filterModel))) directMatch.add(c.id);
     }
     const keep = new Set(directMatch);
     for (const c of allChanges) {
@@ -336,6 +347,12 @@ export function buildCollaborationGraph(atlas, findings = [], options = {}) {
               : 'active';
     let claimHint = modelLabel(c);
     if (c.orchestration?.model_source === 'last_verified') claimHint = '最近 · ' + claimHint;
+    const run = c.orchestration;
+    const stages = (run?.stages ?? []).map((s, i) => ({
+      ...s, id: ['stage', c.id, run.id, encodeURIComponent(s.subtask_id), s.phase].join(':'),
+      relation: s.phase === 'repairing' ? 'repair' : i ? 'sequence' : 'start',
+    }));
+    if (stages.length) claimHint = run.verified_model_count + ' 个模型 · ' + stages.length + ' 个阶段';
     if (!c.orchestration && c.lifecycle === 'managed' && !['completed', 'abandoned'].includes(c.status)) {
       if (c.claim) claimHint += ' 负责';
       else claimHint += c.claim_state === 'expired' ? ' · 租约过期' : ' · 未认领';
@@ -344,6 +361,7 @@ export function buildCollaborationGraph(atlas, findings = [], options = {}) {
       id,
       entityId: c.id,
       kind: 'work',
+      stages,
       tone,
       dashed: c.status === 'abandoned',
       hasOverlap: hasUncoordOverlap,
