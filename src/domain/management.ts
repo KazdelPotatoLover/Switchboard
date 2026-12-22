@@ -1,4 +1,5 @@
 import { taskContract } from './acceptance.js';
+import { summarizeStages, verifiedParticipant, type BoardStep } from './board-stages.js';
 import { publish } from './reliability.js';
 import { randomUUID } from 'node:crypto';
 import { and, desc, eq, gt, inArray, isNull, or, sql } from 'drizzle-orm';
@@ -520,6 +521,7 @@ export class Management {
     // In a single-table selection Drizzle can strip column qualifiers. Keep the outer
     // run explicit so the subquery never compares e.run_id to the event's own id.
     const phaseInfo={revision:sql<string>`${r}.xmin::text`,wait:r.waiting_reason,failure:r.failure_reason,
+      candidate: r.candidate_sha, requirement: r.requirement_version, taskVersion: r.task_definition_version,
       collection:sql<string | null>`case when ${r}.state='code_review' then (
         select e.event_type from ${t.workflowEvents} e
         where e.run_id=${r}.id and e.project_id=${r}.project_id and e.event_type like 'evidence.%'
@@ -536,15 +538,30 @@ export class Management {
     }).from(b).innerJoin(r, and(eq(r.id, b.run_id), eq(r.project_id, b.project_id)))
       .where(and(scope, inArray(b.change_id, children))) : []]);
     const runs = [...parents.map(row => ({ ...row, subtask: '' })), ...bindings];
-    const models = runs.length ? await this.db.selectDistinctOn([s.run_id, s.subtask_id], {
-      run: s.run_id, project: s.project_id, epoch: s.run_epoch, phase: s.phase, status: s.status, name: s.actual_model,
-      subtask: s.subtask_id, reconnecting: sql<boolean>`coalesce(${s.artifact_summary}->>'reconnecting' = 'true', false)`,
-    }).from(s).where(and(inArray(s.run_id, [...new Set(runs.map(run => run.id))]), eq(s.model_verified, true),
-      bindings.length ? undefined : eq(s.subtask_id, ''),
-      sql`${s.actual_model} is not null and ${s.phase} <> 'testing' and ${s.runtime_kind} <> 'deterministic_process'`))
-      .orderBy(s.run_id, s.subtask_id, desc(s.run_epoch), desc(s.started_at), desc(s.attempt), desc(s.id)) : [];
-    const byWorker = new Map(models.map(model => [model.run + ':' + model.subtask, model]));
-    return new Map(runs.map(run => [run.change, { ...run, model: byWorker.get(run.id + ':' + run.subtask) }]));
+    const steps = runs.length ? await this.db.select({
+      id: s.id, run_id: s.run_id, project_id: s.project_id, run_epoch: s.run_epoch, subtask_id: s.subtask_id,
+      phase: s.phase, status: s.status, runtime_kind: s.runtime_kind, provider_id: s.provider_id,
+      actual_model: s.actual_model, model_verified: s.model_verified, candidate_sha: s.candidate_sha,
+      input_version: s.input_version, task_definition_version: s.task_definition_version,
+      reconnecting: sql<boolean>`coalesce(${s.artifact_summary}->>'reconnecting' = 'true', false)`,
+      verdict: sql<string | null>`${s.artifact_summary}->>'verdict'`,
+      passed: sql<boolean>`coalesce(${s.artifact_summary}->'overall_passed' = 'true'::jsonb, false)`,
+    }).from(s).where(and(inArray(s.run_id, [...new Set(runs.map(run => run.id))]),
+      inArray(s.project_id, [...new Set(runs.map(run => run.project))]),
+      bindings.length ? undefined : eq(s.subtask_id, '')))
+      .orderBy(s.run_id, s.run_epoch, s.started_at, s.id) : [];
+    const byWorker = new Map<string, BoardStep[]>();
+    for (const step of steps) {
+      const key = step.project_id + ':' + step.run_id + ':' + step.subtask_id;
+      const history = byWorker.get(key) ?? [];
+      history.push(step);
+      byWorker.set(key, history);
+    }
+    return new Map(runs.map(run => {
+      const history = byWorker.get(run.project + ':' + run.id + ':' + run.subtask) ?? [];
+      const model = history.reduce<BoardStep | undefined>((last, step) => verifiedParticipant(step) ? step : last, undefined);
+      return [run.change, { ...run, model, history }];
+    }));
   }
 
   async workViews(changes: t.Change[]) {
@@ -593,8 +610,8 @@ export class Management {
         (!run.subtask || c.parent_run_id === run.id) &&
         (!active || lease?.session_id === run.executor) &&
         (!['failed', 'cancelled'].includes(run.state) || Date.parse(c.updated_at) <= Date.parse(run.updated));
-      const model = run?.model?.project === c.project_id ? run.model : undefined;
-      const running = active && run && model && model.epoch === run.epoch && model.status === 'running' &&
+      const model = run?.model?.project_id === c.project_id ? run.model : undefined;
+      const running = active && run && model && model === run.history.at(-1) && model.run_epoch === run.epoch && model.status === 'running' &&
         (model.phase === run.state || (model.phase === 'repairing' && run.state === 'implementing'));
       const reconnecting = !!(running && model?.reconnecting);
       const current = running && !reconnecting;
@@ -614,9 +631,13 @@ export class Management {
       return {
         ...c,
         ...(attached ? {
-          model_name: model?.name ?? null,
+          model_name: model?.actual_model ?? null,
           orchestration: {
             id:run.id, revision:run.revision,
+            ...(this.actor.role === 'human' ? {
+              ...summarizeStages(run.history, run, active), subtask_id: run.subtask, updated_at: run.updated,
+              candidate_sha: run.subtask ? null : run.candidate,
+            } : {}),
             notice:run.state==='code_review' && run.collection==='evidence.collecting' ? '正在补证' :
               run.state==='finalizing' ? '等待同步' : run.state==='failed' && run.failure==='已确认违反限制' ? run.failure :
               run.state==='waiting_input' && run.wait && ['缺少历史证据','需要业务决定','补证未解决','缺少隔离能力','等待本地核查'].includes(run.wait) ? run.wait : null,
