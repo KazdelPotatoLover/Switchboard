@@ -11,7 +11,7 @@
 
 ![协作画板示例，按模型查看登录服务的分工、依赖和用户反馈的采用情况](docs/assets/collaboration-board.png)
 
-画板按**模型名**展示和筛选工作，成员账号用于权限和追溯。普通任务取客户端上报的模型名，缺失时显示「模型未上报」。多模型任务取本次运行中已核实的模型：暂停或重连时用「最近」标注历史记录，从未核实时显示「模型待确认」。截图使用演示数据。
+画板按**模型名**展示和筛选工作，成员账号用于权限和追溯。普通任务取客户端上报的模型名，缺失时显示「模型未上报」。多模型任务按实际执行阶段展开，筛选任一已核实的参与模型都能找到该任务。点阶段查看尝试和结果，点「查看执行历史」查看整次运行。未核实的模型显示「模型待确认」，本地测试不算模型，命令通过不代表交付完成。截图使用演示数据。
 
 ## 一次协作怎么发生
 
@@ -151,6 +151,7 @@ npm run verify
 | `npm run import:legacy -- --dry-run ...` | 旧版单仓库数据库显式映射导入与对账 |
 | `npm run orch -- --help` | 本机多模型协同 CLI（`init` / `doctor` / `models` / `list` / `status` / `pause` / `cancel` / `correct` / `export`） |
 | `npm run test:orchestration-db && npm run test:orchestration-ui` | 验证多模型编排数据库隔离、运行代次/序号围栏、记忆回写与 Chromium 协同画板 |
+| `npm run test:solo-board` | 在独立测试库回放多模型阶段，验证历史分页、切换、窄屏、键盘及本机只读预览；不调用模型 |
 | `npm run test:accounts && npm run test:isolation-full` | 验证多用户认证、项目权限、同仓库严格隔离与可靠投递 |
 | `npm run test:accounts-ui` | Chromium 多用户登录/注册/项目/成员/凭据与切换隔离测试 |
 | `npm run test:import-drill && npm run test:security-load` | 旧库导入演练、反向代理安全边界与 10 账号并发基准 |
@@ -163,7 +164,7 @@ npm run verify
 
 ## 更多文档
 
-- [单人工作台开发计划 · 打开文件夹与多模型画板](docs/plans/solo-workspace-and-board.md)
+- [单人工作台开发计划 · 打开文件夹与多模型画板](docs/plans/solo-workspace-and-board.md) · [进度与只读接口边界](docs/solo-workspace-progress.md)
 - [单人多模型协同与官方接入指南](docs/orchestration-guide.md) · [配置示例](templates/orchestration/config.example.json)
 - [多模型协同验收、执行约束与自动补证开发计划](docs/plans/orchestration-acceptance-and-evidence.md)
 - [官方联网模型与本地隔离执行开发计划](docs/plans/online-model-isolated-execution.md)
