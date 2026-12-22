@@ -21,6 +21,7 @@ export interface BoardStage {
   relation: 'start' | 'sequence' | 'repair';
   attempts: number;
   failures: number;
+  retries: number;
   participants: { provider_id: string; model: string }[];
   last_verified_model: string | null;
   executor: 'model' | 'local';

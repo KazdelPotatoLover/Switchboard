@@ -398,6 +398,7 @@ select {
 }
 .stage-row { padding: 5px 14px; }
 .stage-row + .stage-row { border-top: 1px solid var(--line); }
+.stage-branch { margin-left: 18px; border-left: 2px solid var(--brand-line); }
 .stage-toggle {
   display: flex;
   width: 100%;

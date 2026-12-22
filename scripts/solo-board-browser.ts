@@ -63,6 +63,10 @@ try {
       : { verdict: outcome, summary: '仅供详情查看' },
   }));
   await connection.db.insert(t.workflowSteps).values([...steps].reverse());
+  await connection.db.insert(t.workflowEvents).values([1, 2].map(epoch => ({
+    id: randomUUID(), project_id: goal.project_id, run_id: run.id, run_epoch: epoch, seq: 1,
+    event_type: 'step.retry', source: 'local_executor', payload: { step_id: steps[epoch === 1 ? 0 : 4]!.id, reason: 'stream_eof' },
+  })));
   browser = await chromium.launch({ executablePath: process.env.SWITCHBOARD_CHROMIUM_PATH });
   const page = await browser.newPage();
   page.setDefaultTimeout(6000);
@@ -82,6 +86,8 @@ try {
   assert.match(await panel.innerText(), /命令通过/);
   assert.match(await panel.innerText(), /缺少历史证据/);
   assert.equal(await stages.filter({ hasText: gpt }).count(), 2);
+  assert.match(await stages.first().innerText(), /重试 2 次/);
+  assert.match(await stages.first().innerText(), /已修订/);
   assert.doesNotMatch(await panel.innerText(), /1\/1|已完成交付|request-only/);
   await mkdir('.switchboard/screenshots', { recursive: true });
   for (const width of [1440, 1024, 390]) {
@@ -221,7 +227,7 @@ try {
   assert.ok(await panel.isHidden());
   assert.ok(await page.locator('#drawer').isHidden());
   assert.doesNotMatch(await page.locator('body').innerText(), /clamp|仅供详情查看/);
-  // 100 concurrent cards have real database rows, including empty and parallel lanes.
+  // 100 concurrent cards have real database rows, including an empty lane.
   const { goal: group } = await service.execute({ ...actor, role: 'human' }, 'switchboard_register_goal', {
     project_id: empty.id, request_id: randomUUID(), title: '批量回放', objective: '批量读取阶段', acceptance: ['任务不重叠'],
   }) as { goal: typeof t.goals.$inferSelect };
@@ -250,6 +256,29 @@ try {
     const rows = [...e.querySelectorAll('.stage-row')].map(n => n.getBoundingClientRect());
     return e.scrollWidth <= e.clientWidth && rows.every((r, i) => !i || r.top >= rows[i - 1]!.bottom);
   }));
+
+  const parent = runs[1]!;
+  await connection.db.update(t.workflowRuns).set({ template: 'parallel_split' }).where(eq(t.workflowRuns.id, parent.id));
+  for (const part of ['api', 'ui']) {
+    const child = { ...batch[1]!, id: randomUUID(), title: '并行分支 ' + part, parent_run_id: parent.id };
+    await connection.db.insert(t.changes).values(child);
+    await connection.db.insert(t.workflowRunSubtasks).values({ id: randomUUID(), project_id: empty.id,
+      run_id: parent.id, change_id: child.id, subtask_id: part, status: 'integrated',
+      integrated_sha: parent.candidate_sha, subtask_sha: 'a'.repeat(40) });
+    await connection.db.insert(t.workflowSteps).values({ ...steps[6]!, id: randomUUID(), project_id: empty.id,
+      run_id: parent.id, subtask_id: part, actual_model: part + '-model' });
+  }
+  await page.click('#refresh');
+  await page.locator('#filter-member option[value="model:api-model"]').waitFor({ state: 'attached' });
+  await page.selectOption('#filter-member', 'model:api-model');
+  assert.equal(await panel.locator('.stage-row').count(), 3, '筛选并行步骤时保留主任务和同次运行上下文');
+  await panel.getByRole('button', { name: /并行分支 api/ }).click();
+  assert.match(await panel.innerText(), /已集成/);
+  await stages.first().click();
+  await page.locator('.orch-step-card').first().waitFor();
+  assert.equal(await page.locator('.orch-step-card').count(), 1);
+  assert.match(await page.locator('#drawer-body').innerText(), /api-model/);
+  assert.doesNotMatch(await page.locator('#drawer-body').innerText(), /ui-model/);
   assert.deepEqual(errors, []);
   console.log('✓ 单人画板：1 项工作、3 个模型、5 个阶段、10 次尝试');
 } finally {

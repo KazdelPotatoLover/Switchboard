@@ -524,7 +524,7 @@ export class Management {
       candidate: r.candidate_sha, requirement: r.requirement_version, taskVersion: r.task_definition_version,
       collection:sql<string | null>`case when ${r}.state='code_review' then (
         select e.event_type from ${t.workflowEvents} e
-        where e.run_id=${r}.id and e.project_id=${r}.project_id and e.event_type like 'evidence.%'
+        where e.run_id=${r}.id and e.project_id=${r}.project_id and e.run_epoch=${r}.run_epoch and e.event_type like 'evidence.%'
         order by e.run_epoch desc,e.seq desc limit 1) end`};
     const [parents, bindings] = await Promise.all([this.db.selectDistinctOn([r.change_id], {
       ...phaseInfo,
@@ -534,10 +534,21 @@ export class Management {
     children.length ? this.db.select({
       ...phaseInfo,
       id: r.id, project: r.project_id, change: b.change_id, epoch: r.run_epoch, subtask: b.subtask_id,
+      integrated: sql<boolean>`${b.status} = 'integrated' and ${b.integrated_sha} = ${r.candidate_sha}`,
       state: r.state, executor: b.worker_session_id, updated: r.updated_at,
     }).from(b).innerJoin(r, and(eq(r.id, b.run_id), eq(r.project_id, b.project_id)))
       .where(and(scope, inArray(b.change_id, children))) : []]);
-    const runs = [...parents.map(row => ({ ...row, subtask: '' })), ...bindings];
+    const runs = [...parents.map(row => ({ ...row, subtask: '', integrated: false })), ...bindings];
+    const runIds = [...new Set(runs.map(run => run.id))];
+    const projectIds = [...new Set(runs.map(run => run.project))];
+    const e = t.workflowEvents;
+    // Events are unique by run/epoch/seq; transport retries are not new attempts.
+    const stepId = sql<string>`${e.payload}->>'step_id'`;
+    const counts = runs.length && this.actor.role === 'human' ? await this.db.select({
+      run: e.run_id, epoch: e.run_epoch, step: stepId, count: sql<number>`count(*)::int`,
+    }).from(e).where(and(eq(e.event_type, 'step.retry'), inArray(e.run_id, runIds), inArray(e.project_id, projectIds)))
+      .groupBy(e.run_id, e.run_epoch, stepId) : [];
+    const retries = new Map(counts.map(c => [c.run + ':' + c.epoch + ':' + c.step, c.count]));
     const steps = runs.length ? await this.db.select({
       id: s.id, run_id: s.run_id, project_id: s.project_id, run_epoch: s.run_epoch, subtask_id: s.subtask_id,
       phase: s.phase, status: s.status, runtime_kind: s.runtime_kind, provider_id: s.provider_id,
@@ -547,8 +558,7 @@ export class Management {
       verdict: sql<string | null>`case when ${s.phase} <> 'code_review' or ${s.artifact_summary}->>'verdict' <> 'pass'
         or ${s.artifact_summary}->>'reviewed_sha' = ${s.candidate_sha} then ${s.artifact_summary}->>'verdict' end`,
       passed: passedTestEvidence,
-    }).from(s).where(and(inArray(s.run_id, [...new Set(runs.map(run => run.id))]),
-      inArray(s.project_id, [...new Set(runs.map(run => run.project))]),
+    }).from(s).where(and(inArray(s.run_id, runIds), inArray(s.project_id, projectIds),
       bindings.length ? undefined : eq(s.subtask_id, '')))
       .orderBy(s.run_id, s.run_epoch, s.started_at, s.id) : [];
     const byWorker = new Map<string, BoardStep[]>();
@@ -561,7 +571,7 @@ export class Management {
     return new Map(runs.map(run => {
       const history = byWorker.get(run.project + ':' + run.id + ':' + run.subtask) ?? [];
       const model = history.reduce<BoardStep | undefined>((last, step) => verifiedParticipant(step) ? step : last, undefined);
-      return [run.change, { ...run, model, history }];
+      return [run.change, { ...run, model, history, retries }];
     }));
   }
 
@@ -636,8 +646,8 @@ export class Management {
           orchestration: {
             id:run.id, revision:run.revision,
             ...(this.actor.role === 'human' ? {
-              ...summarizeStages(run.history, run, active), subtask_id: run.subtask, updated_at: run.updated,
-              candidate_sha: run.subtask ? null : run.candidate,
+              ...summarizeStages(run.history, run, active, run.retries), subtask_id: run.subtask, updated_at: run.updated,
+              candidate_sha: run.subtask ? null : run.candidate, integrated: !!run.integrated,
             } : {}),
             notice:run.state==='code_review' && run.collection==='evidence.collecting' ? '正在补证' :
               run.state==='finalizing' ? '等待同步' : run.state==='failed' && run.failure==='已确认违反限制' ? run.failure :

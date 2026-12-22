@@ -191,7 +191,10 @@ export function buildCollaborationGraph(atlas, findings = [], options = {}) {
       if (memberOk && moduleOk && (!filterModel || boardModels(c).includes(filterModel))) directMatch.add(c.id);
     }
     const keep = new Set(directMatch);
+    const matchedRuns = new Set(allChanges.filter(c => directMatch.has(c.id) && c.orchestration?.id)
+      .map(c => c.project_id + ':' + c.orchestration.id));
     for (const c of allChanges) {
+      if (filterModel && c.orchestration?.id && matchedRuns.has(c.project_id + ':' + c.orchestration.id)) keep.add(c.id);
       if (directMatch.has(c.id)) {
         for (const d of c.dependencies ?? []) keep.add(d.change_id);
       } else if ((c.dependencies ?? []).some((d) => directMatch.has(d.change_id))) {

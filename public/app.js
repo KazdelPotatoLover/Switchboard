@@ -597,6 +597,7 @@ function renderCanvasNav() {
 }
 
 const stageResults = {
+  revised: '✓ 已修订', waiting_input: '等待确认',
   completed: '✓ 已完成', passed: '✓ 命令通过', pass: '✓ 审计通过', approve: '✓ 审查通过',
   revise: '↩ 退回修订', changes_requested: '↩ 退回修复', missing_evidence: '缺少证据',
   needs_input: '等待确认', policy_violation: '限制待核实', failed: '✕ 失败', interrupted: '已中断',
@@ -615,7 +616,7 @@ function stageButton(work, stage) {
   const participant = stage.participants.find(p => p.model === name);
   if (participant) model.style.color = modelColor(participant.provider_id, name);
   const phase = stage.phase === 'testing' ? '功能验收' : orchStateLabels[stage.phase] ?? stage.phase;
-  const label = phase + (stage.attempts > 1 ? ' ×' + stage.attempts : '');
+  const label = phase + (stage.attempts > 1 ? ' ×' + stage.attempts : '') + (stage.retries ? ' · 重试 ' + stage.retries + ' 次' : '');
   const outcome = stageResults[stage.result] ?? '等待上报';
   button.title = [name, label, outcome, ...stage.participants.map(p => p.provider_id + ' / ' + p.model)].join(' · ');
   button.append(model, el('strong', '', label), el('span', 'stage-outcome', outcome +
@@ -644,8 +645,10 @@ function renderStageBoard(nodes) {
     const count = node.stages.reduce((sum, s) => sum + s.attempts, 0);
     const summary = run.verified_model_count + ' 个模型 · ' + node.stages.length + ' 个阶段 · ' + count + ' 次尝试';
     const names = run.participants.map(p => p.model).join('、');
-    const state = run.reconnecting ? '重连中' : orchStateLabels[run.state] ?? statusLabels[run.state] ?? run.state;
-    head.append(el('strong', '', (open ? '▾ ' : '▸ ') + work.title),
+    const state = run.reconnecting ? '重连中' : run.integrated ? '已集成' :
+      run.subtask_id && run.state === 'completed' ? '子任务已完成' : orchStateLabels[run.state] ?? statusLabels[run.state] ?? run.state;
+    if (run.subtask_id) row.classList.add('stage-branch');
+    head.append(el('strong', '', (open ? '▾ ' : '▸ ') + work.title + (run.subtask_id ? ' · ' + run.subtask_id : '')),
       el('span', 'stage-summary', open ? summary : names || '尚无已核实模型'), el('span', 'badge', state));
     head.title = work.title + ' · ' + names + ' · ' + summary;
     head.addEventListener('click', () => {
