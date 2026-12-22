@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import postgres from 'postgres';
@@ -16,7 +17,7 @@ import {
   runClientRevoke,
   runClientSetup,
 } from '../src/client/setup.js';
-import { readConnection } from '../src/client/connection.js';
+import { detectGitRemoteRepo, readConnection } from '../src/client/connection.js';
 
 const databaseUrl = process.env.DATABASE_URL;
 if (!databaseUrl) throw new Error('DATABASE_URL required');
@@ -88,6 +89,52 @@ try {
   const checked = await runClientCheck(workdir, { SWITCHBOARD_CODEX_TOKEN: codexToken });
   assert.equal(checked.connection.project_id, p1.id);
   assert.equal(checked.agentsBlockPresent, true);
+
+  // Independent WSL roots; an authorization scope is not a Git remote.
+  const folders = ['local', 'remote', 'clone', 'conflict', 'denied'].map(parent => {
+    const cwd = join(workdir, parent, 'app');
+    mkdirSync(cwd, { recursive: true });
+    execFileSync('git', ['init', '-q', '-b', 'main'], { cwd });
+    if (['remote', 'clone', 'conflict'].includes(parent)) {
+      const slug = parent === 'conflict' ? 'other/app' : repo;
+      execFileSync('git', ['remote', 'add', 'origin', 'git@example.invalid:' + slug + '.git'], { cwd });
+    }
+    return cwd;
+  });
+  const local = folders[0]!;
+  assert.equal(detectGitRemoteRepo(local), null);
+  assert.equal(detectGitRemoteRepo(folders[1]!), repo);
+  assert.equal(detectGitRemoteRepo(folders[2]!), repo);
+  await assert.rejects(runClientSetup({ cwd: folders[3]!, serverUrl, token: codexToken }), /Repository mismatch/);
+  const legacy = await runClientSetup({ cwd: local, serverUrl, token: codexToken });
+  assert.equal(legacy.connection.project_id, p1.id);
+  const moved = join(workdir, 'relocated');
+  renameSync(local, moved);
+  assert.equal(readConnection(moved).project_id, p1.id);
+  renameSync(moved, local);
+  chmodSync(folders[4]!, 0);
+  try {
+    // Opt-in release gate until the trusted local entry point is implemented (W07–W15).
+    if (process.env.SOLO_FOLDER_GATE === '1') {
+      const login = await fetch(new URL('/auth/login', serverUrl), {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: humanToken }),
+      });
+      assert.equal(login.status, 200);
+      const post = async (action: string, body: object) => {
+        const response = await fetch(new URL('/api/v1/local/projects/' + action, serverUrl), {
+          method: 'POST', headers: { 'Content-Type': 'application/json', Origin: new URL(serverUrl).origin,
+            Cookie: login.headers.get('set-cookie')!.split(';')[0]! }, body: JSON.stringify(body),
+        });
+        assert.equal(response.status, 200, action + ' 应能找回已有项目');
+        return (await response.json()).data;
+      };
+      for (let i = 0; i < 2; i++) {
+        const preview = await post('inspect', { path: local });
+        const opened = await post('open', { confirmation_id: preview.confirmation_id, request_id: randomUUID() });
+        assert.equal(opened.project_id, p1.id);
+      }
+    }
+  } finally { chmodSync(folders[4]!, 0o700); }
   await assert.rejects(runClientCheck(workdir, {}), /SWITCHBOARD_CODEX_TOKEN is not set/);
 
   // 4. Remember a prior selection, but require an explicit choice for a fresh setup.
