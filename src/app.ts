@@ -157,6 +157,7 @@ export function createApp(options: AppOptions) {
   app.get('/auth/mode', c => c.json({
     data: {
       auth_mode: authMode,
+      ...(options.soloRoot ? { solo_workspace: true } : {}),
       instance_id: authMode === 'accounts' ? (instanceId || null) : null,
       public_origin: options.publicOrigin ?? null,
     },
@@ -166,6 +167,7 @@ export function createApp(options: AppOptions) {
   app.get('/graph.js', c => { c.header('Content-Type', 'application/javascript'); return c.body(readFileSync(resolve('public/graph.js'), 'utf8')); });
   app.get('/canvas-renderer.js', c => { c.header('Content-Type', 'application/javascript'); return c.body(readFileSync(resolve('public/canvas-renderer.js'), 'utf8')); });
   app.get('/app.js', c => { c.header('Content-Type', 'application/javascript'); return c.body(readFileSync(resolve('public/app.js'), 'utf8')); });
+  app.get('/folders.js', c => { c.header('Content-Type', 'application/javascript'); return c.body(readFileSync(resolve('public/folders.js'), 'utf8')); });
   app.get('/style.css', c => { c.header('Content-Type', 'text/css'); return c.body(readFileSync(resolve('public/style.css'), 'utf8')); });
 
   const setSessionCookie = (c: Context<AppEnvironment>, token: string) => {
@@ -370,10 +372,10 @@ export function createApp(options: AppOptions) {
   app.use('/mcp', authenticateMcpRequest);
 
   if (options.soloState && !options.soloRoot) throw new Error('私有索引需要单人工作台授权目录');
-  if (options.soloRoot) {
-    const folders = new LocalFolders(options.soloRoot, clock);
-    const local = options.soloState && new LocalProjects(options.soloRoot, options.soloState, folders,
-      options.service, clock, options.localToken ?? (() => undefined));
+  const folders = options.soloRoot && new LocalFolders(options.soloRoot, clock);
+  const local = options.soloRoot && folders && options.soloState && new LocalProjects(options.soloRoot,
+    options.soloState, folders, options.service, clock, options.localToken ?? (() => undefined));
+  if (folders) {
     app.use('/api/v1/local/*', async (c, next) => {
       const socket = (c.env as HttpBindings | undefined)?.incoming?.socket;
       const host = c.req.header('host');
@@ -406,7 +408,7 @@ export function createApp(options: AppOptions) {
       await next();
     });
     app.get('/api/v1/local/session', c => c.json({
-      data: { csrf_token: c.get('localAccess').session }, meta: { request_id: c.get('requestId') },
+      data: { csrf_token: c.get('localAccess').session, recent: !!local }, meta: { request_id: c.get('requestId') },
     }));
     app.get('/api/v1/local/folders', async c => {
       if (Object.values(c.req.queries()).some(values => values.length !== 1)) {
@@ -749,6 +751,19 @@ export function createApp(options: AppOptions) {
 
   // ---- Shared Board & Collaboration Routes ----
 
+  if (local) app.get('/api/v1/local/projects/:id/findings', async c => {
+    const id = uuidSchema.parse(c.req.param('id'));
+    const actor = await local.boardActor(c.get('localAccess'), id);
+    const query = z.union([
+      z.object({ scope: z.literal('project'), project_id: z.literal(id) }).strict(),
+      z.object({ scope: z.literal('change'), change_id: uuidSchema }).strict(),
+    ]).parse(c.req.query());
+    if (query.scope === 'change' && await resolveProjectIdForResource(query) !== id) {
+      throw new DomainError('NOT_FOUND', 'Resource was not found', 404);
+    }
+    return c.json({ data: await options.service.readFindings(actor, query), meta: { request_id: c.get('requestId') } });
+  });
+
   app.get('/api/v1/atlas', async c => {
     const query = schemas.switchboard_get_project.parse(c.req.query());
     let actor: Actor;
@@ -794,6 +809,7 @@ export function createApp(options: AppOptions) {
   });
 
   const resolveProjectActor = async (c: Context<AppEnvironment>, projectId: string): Promise<Actor> => {
+    if (local && c.get('localAccess')) return local.boardActor(c.get('localAccess'), projectId);
     if (authMode === 'accounts') {
       const { projectAccess: pa, web } = requireAccountsMode(c);
       return pa.resolveWebActorForProject(web.user.id, projectId);
@@ -801,7 +817,8 @@ export function createApp(options: AppOptions) {
     return c.get('actor')!;
   };
 
-  app.get('/api/v1/projects/:id/runs', async c => {
+  const projectReads = new Hono<AppEnvironment>();
+  projectReads.get('/:id/runs', async c => {
     const projectId = uuidSchema.parse(c.req.param('id'));
     const actor = await resolveProjectActor(c, projectId);
     if (Object.values(c.req.queries()).some(values => values.length !== 1)) {
@@ -812,7 +829,7 @@ export function createApp(options: AppOptions) {
     return c.json({ data, meta: { request_id: c.get('requestId') } });
   });
 
-  app.get('/api/v1/projects/:id/runs/:runId', async c => {
+  projectReads.get('/:id/runs/:runId', async c => {
     const projectId = uuidSchema.parse(c.req.param('id'));
     const runId = uuidSchema.parse(c.req.param('runId'));
     const actor = await resolveProjectActor(c, projectId);
@@ -822,12 +839,15 @@ export function createApp(options: AppOptions) {
     return c.json({ data, meta: { request_id: c.get('requestId') } });
   });
 
-  app.get('/api/v1/projects/:id/orchestration/stats', async c => {
+  projectReads.get('/:id/orchestration/stats', async c => {
     const projectId = uuidSchema.parse(c.req.param('id'));
     const actor = await resolveProjectActor(c, projectId);
     const stats = await computeOrchestrationStats(options.service.db, actor, projectId);
     return c.json({ data: stats, meta: { request_id: c.get('requestId') } });
   });
+
+  app.route('/api/v1/projects', projectReads);
+  if (local) app.route('/api/v1/local/projects', projectReads);
 
   app.get('/api/v1/context', async c => {
     const q = c.req.query();

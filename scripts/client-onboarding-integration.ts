@@ -209,10 +209,25 @@ try {
       const atlas = await read(id + '/atlas');
       assert.equal(atlas.selected_project_id, id);
       assert.deepEqual(atlas.projects.map((p: { id: string }) => p.id), [id]);
+      await read(id + '/runs');
+      await read(id + '/orchestration/stats');
+      await read(id + '/findings?scope=project&project_id=' + id);
+      await read(id + '/findings?scope=project&project_id=' + p1.id, 'GET', 400);
+      await read(id + '/findings?scope=repo', 'GET', 400);
+      assert.equal((await post('inspect', { recent_id: id })).action, 'open_existing');
     }
     assert.equal((await fetch(origin + '/api/v1/atlas?project_id=' + otherProject.project.id, { headers })).status, 404);
+    const otherGrant = credentials[0]!.local_workspace!.projects[2]!;
+    otherGrant.remote = 'different.invalid/other/app';
+    assert.equal((await read('recent')).projects.length, 1, '授权更换后不能继续显示旧目录');
+    await post('inspect', { recent_id: otherProject.project.id }, 403);
+    await read('recent/' + otherProject.project.id, 'DELETE', 403);
+    await read(otherProject.project.id + '/atlas', 'GET', 403);
+    otherGrant.remote = secondRepo;
     tokens.delete('SWITCHBOARD_SECOND_TOKEN');
     await read(otherProject.project.id + '/atlas', 'GET', 403);
+    await read(otherProject.project.id + '/runs', 'GET', 403);
+    await post('inspect', { recent_id: otherProject.project.id }, 403);
     assert.equal((await read('recent')).projects.length, 1);
     const blocked = await post('inspect', { path: folders[3] });
     assert(!blocked.confirmation_id && blocked.guidance.includes('尚未授权此仓库'));

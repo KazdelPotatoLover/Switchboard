@@ -27,6 +27,15 @@ describe('A1 permission policy coverage', () => {
     }
   });
 
+  it('requires an administrator web session and CSRF even for local project reads', () => {
+    const prefix = '/api/v1/local/projects/';
+    for (const [method, suffix] of [['POST', 'inspect'], ['POST', 'open'], ['GET', 'recent'], ['DELETE', 'recent/:id'],
+      ['GET', ':id/atlas'], ['GET', ':id/findings'], ['GET', ':id/runs'], ['GET', ':id/runs/:runId'], ['GET', ':id/orchestration/stats']] as const) {
+      expect(HTTP_ROUTE_POLICIES.find(route => route.path === prefix + suffix && route.method === method))
+        .toMatchObject({ auth: 'web_cookie', csrfRequired: true, allowedRoles: ['local_admin'] });
+    }
+  });
+
   it('covers web auth, project management, collaboration, MCP, maintenance, metrics, and client replay', () => {
     const paths = new Set(HTTP_ROUTE_POLICIES.map(r => `${r.method} ${r.path}`));
     expect(paths.has('POST /auth/register')).toBe(true);

@@ -16,7 +16,7 @@ function fixture() {
   for (const path of [state, root]) mkdirSync(path, { mode: 0o700 });
   const owner = { member: 'owner', repo: 'home/repo', instance_id: randomUUID() };
   const binding = { path: join(root, 'first/app'), directory_id: '1:2:3', git_id: '1:3:4',
-    project_id: randomUUID(), connection_version: 1, fingerprint: 'a'.repeat(64) };
+    project_id: randomUUID(), connection_version: 1, fingerprint: 'a'.repeat(64), grant_fingerprint: 'b'.repeat(64) };
   return { root, state, owner, binding, index: new ProjectIndex(state, root) };
 }
 
@@ -33,7 +33,9 @@ it('不在预览时写文件，按本机实例、用户及原授权隔离，隐�
   for (const change of [{ instance_id: randomUUID() }, { member: 'other' }, { repo: 'other/repo' }]) {
     expect(index.list({ ...owner, ...change })).toEqual([]);
   }
-  restarted.hide(owner, binding.project_id);
+  expect(() => restarted.hide(owner, binding.project_id, 'c'.repeat(64))).toThrow(/授权已变化/);
+  expect(index.list(owner)).toHaveLength(1);
+  restarted.hide(owner, binding.project_id, binding.grant_fingerprint);
   expect(index.list(owner)).toEqual([]);
   expect(index.match(owner, binding)).toBe(true);
   expect(() => index.remember(owner, { ...binding, project_id: randomUUID() }, randomUUID(), new Date())).toThrow();

@@ -10,6 +10,7 @@ const bindingSchema = z.object({
   path: z.string().max(4096).refine(p => isAbsolute(p) && resolve(p) === p),
   directory_id: z.string().max(100), git_id: z.string().max(100), project_id: z.uuid(),
   connection_version: z.number().int().positive(), fingerprint: z.string().regex(/^[a-f0-9]{64}$/),
+  grant_fingerprint: z.string().regex(/^[a-f0-9]{64}$/),
 }).strict();
 const recordSchema = bindingSchema.extend({ last_opened: z.iso.datetime(), request_id: z.uuid(), hidden: z.boolean() });
 const indexSchema = z.object({ version: z.literal(1), owner: ownerSchema.strict(), entries: z.array(recordSchema).max(512) }).strict();
@@ -99,7 +100,7 @@ export class ProjectIndex {
         }
       } finally { closeSync(fd); }
     } catch (error) {
-      if (error instanceof DomainError && error.code === 'LOCAL_BINDING_CONFLICT') throw error;
+      if (error instanceof DomainError && ['LOCAL_BINDING_CONFLICT', 'LOCAL_PROJECT_DENIED'].includes(error.code)) throw error;
       throw invalid();
     }
   }
@@ -126,9 +127,12 @@ export class ProjectIndex {
     });
   }
 
-  hide(owner: IndexOwner, projectId: string) {
+  hide(owner: IndexOwner, projectId: string, grantFingerprint: string) {
     this.access(owner, true, entries => {
       const entry = entries.find(e => e.project_id === projectId && inside(this.root, e.path));
+      if (entry && entry.grant_fingerprint !== grantFingerprint) {
+        throw new DomainError('LOCAL_PROJECT_DENIED', '项目授权已变化，请重新检查目录', 403);
+      }
       if (entry) entry.hidden = true;
     });
   }

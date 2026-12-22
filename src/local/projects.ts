@@ -69,7 +69,7 @@ export class LocalProjects {
         saved.repo !== grant.repo || saved.member !== grant.agent_member || saved.token_env_var !== grant.token_env_var) return null;
     const binding: Binding = {
       path: dir.path, directory_id: dir.directory_id, git_id: dir.git_id, project_id: saved.project_id,
-      connection_version: saved.version, fingerprint: digest([grant, dir.connection]),
+      connection_version: saved.version, fingerprint: digest(dir.connection), grant_fingerprint: digest(grant),
     };
     const snapshot = digest([scope.owner, binding, dir.configDigest, dir.git]);
     return { owner: scope.owner, grant, binding, snapshot };
@@ -83,6 +83,16 @@ export class LocalProjects {
   }
 
   async inspect(access: LocalAccess, input: unknown) {
+    const recent = z.object({ recent_id: z.uuid() }).strict().safeParse(input);
+    if (recent.success) {
+      const scope = this.scope(access);
+      const grant = scope?.grantFor(recent.data.recent_id);
+      if (!scope || !grant) throw unauthorized();
+      const row = this.index.list(scope.owner).find(e => e.project_id === recent.data.recent_id);
+      if (!row) throw stale();
+      if (row.grant_fingerprint !== digest(grant)) throw unauthorized();
+      input = { path: row.path };
+    }
     const { preview, candidate } = await this.folders.inspect(access.session, input, !!this.scope(access));
     if (!candidate) return preview;
     const resolved = this.resolve(access, candidate);
@@ -92,13 +102,14 @@ export class LocalProjects {
       return { ...preview, action: 'unavailable', guidance: preview.guidance + note };
     }
     const { owner, binding, grant, snapshot } = resolved;
+    if (recent.success && recent.data.recent_id !== binding.project_id) throw stale();
     const existing = this.index.match(owner, binding);
     const { title } = await this.project(owner, grant);
     const confirmation_id = randomUUID();
     if (this.confirmations.size >= 512) this.confirmations.delete(this.confirmations.keys().next().value!);
     this.confirmations.set(confirmation_id, { session: access.session, folder: preview.folder_id,
       projectId: binding.project_id, snapshot, expires: this.clock().getTime() + 120000 });
-    return { ...preview, confirmation_id, project_id: binding.project_id, title,
+    return { ...preview, confirmation_id, project_id: binding.project_id, title, relative_path: relative(this.root, binding.path) || '.',
       action: existing ? 'open_existing' : 'associate_existing',
       guidance: preview.guidance + (existing ? '已匹配本机记录。' : '旧连接没有实例标识，请确认目录与项目一致后关联。') +
         '只更新本机最近记录，不改写项目文件。客户端连接尚未核验。' };
@@ -134,15 +145,19 @@ export class LocalProjects {
   recent(access: LocalAccess) {
     const scope = this.scope(access);
     if (!scope) return { projects: [] };
-    return { projects: this.index.list(scope.owner).filter(row => scope.grantFor(row.project_id)).map(row => ({
+    return { projects: this.index.list(scope.owner).filter(row => {
+      const grant = scope.grantFor(row.project_id);
+      return grant && row.grant_fingerprint === digest(grant);
+    }).map(row => ({
       project_id: row.project_id, name: basename(row.path), relative_path: relative(this.root, row.path) || '.', last_opened: row.last_opened,
     })) };
   }
 
   hide(access: LocalAccess, projectId: string) {
     const scope = this.scope(access);
-    if (!scope?.grantFor(projectId)) throw unauthorized();
-    this.index.hide(scope.owner, projectId);
+    const grant = scope?.grantFor(projectId);
+    if (!scope || !grant) throw unauthorized();
+    this.index.hide(scope.owner, projectId, digest(grant));
     return { removed: true };
   }
 }

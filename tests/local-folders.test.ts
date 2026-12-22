@@ -52,6 +52,16 @@ async function fixture(enabled = true) {
 }
 
 describe('WSL 单人目录授权', () => {
+  it('未指定私有索引时只提供浏览和预览，不注册确认、历史或画板接口', async () => {
+    const f = await fixture();
+    const headers = await f.session();
+    expect((await (await f.local('session', headers)).json()).data.recent).toBe(false);
+    expect((await f.local('projects/open', headers, {})).status).toBe(404);
+    for (const path of ['recent', randomUUID() + '/atlas', randomUUID() + '/runs']) {
+      expect((await f.local('projects/' + path, headers)).status).toBe(404);
+    }
+  });
+
   it('按层分页，目录标识仅在原会话、原目录且未过期时有效', async () => {
     const f = await fixture();
     const headers = await f.session();
