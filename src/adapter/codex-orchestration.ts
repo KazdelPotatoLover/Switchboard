@@ -41,6 +41,15 @@ function extractFinalAgentText(turn: Turn): string {
   return (messages.filter(m => m.phase === 'final_answer').at(-1) ?? messages.filter(m => m.phase !== 'commentary').at(-1))?.text?.trim() ?? '';
 }
 
+// Deliberately does not call workspacePermissions or accept a thread to resume.
+export function codexProposalRequests(model:string) {
+  return {
+    open:{method:'thread/start',params:{model,cwd:'/tmp',ephemeral:true,sandbox:'read-only',approvalPolicy:'never'}},
+    prompt:(threadId:string,text:string) => ({method:'turn/start',params:{threadId,model,approvalPolicy:'never',
+      sandboxPolicy:{type:'readOnly',networkAccess:false},input:[{type:'text',text}]} }),
+  };
+}
+
 export class CodexAppServerAdapter implements AgentAdapter {
   public readonly providerId: string;
   public readonly kind = 'codex_app_server' as const;

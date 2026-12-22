@@ -200,6 +200,23 @@ describe('真实协议故障回归（仅模拟子进程）', () => {
       if(template==='parallel_split') expect(j.waiting_reason).toContain('并行');
     } finally { await engine.dispose(); rmSync(repo,{recursive:true,force:true}); }
   });
+  it('R05: online selection cannot fall back to an installed offline module or an ordinary session', async () => {
+    const repo = makeTempRepo(), cfg = makeTestConfig(), requirement = makeRequirement();
+    Object.assign(cfg, { restricted_transport:'online_proposal' });
+    cfg.providers.antigravity!.isolated_stdio_module = MOCK_ACP;
+    cfg.providers.codex!.isolated_stdio_module = MOCK_CODEX;
+    const engine = new OrchestrationEngine(cfg);
+    try {
+      const { journal } = await engine.run({repoRoot:repo, requirement});
+      expect(journal.budget_usage.model_tasks).toBe(0);
+      expect(journal.waiting_reason).toContain('egress_policy_unavailable');
+      expect(journal.worktree_path).toBeFalsy();
+      const other = new OrchestrationEngine(makeTestConfig());
+      try {
+        await expect(other.resume({repoRoot:repo,runId:journal.run_id})).rejects.toThrow(/transport/);
+      } finally { await other.dispose(); }
+    } finally { await engine.dispose(); rmSync(repo,{recursive:true,force:true}); }
+  });
   it('B01: checks all required providers before planning or creating a worktree', async () => {
     const repo = makeTempRepo(), cfg = makeTestConfig(), requirement = makeRequirement();
     requirement.acceptance_contract = defineAcceptance(['功能'],'本地候选',undefined,['src'])!;

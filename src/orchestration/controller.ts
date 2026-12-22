@@ -199,6 +199,7 @@ function seedLocalRun(input: LocalRunStartInput, opts: { spawnWorker?: boolean; 
     budget_usage: { model_tasks: 0, plan_revisions: 0, repairs: 0, elapsed_ms: 0 },
     role_overrides: { ...(input.role_overrides ?? {}) },
     config_path: input.config_path,
+    restricted_transport: config.restricted_transport ?? 'offline_module',
     scope_policy: initialScopePolicy,
     allowed_write_paths: [...initialScopePolicy.effective_paths],
     prohibited_changes: [],

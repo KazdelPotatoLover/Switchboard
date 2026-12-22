@@ -132,6 +132,7 @@ export type RunResumeParams = {
 };
 
 export function createAdaptersFromConfig(config: OrchestrationConfig): Record<string, AgentAdapter> {
+  if (config.restricted_transport === 'online_proposal') return {};
   const out: Record<string, AgentAdapter> = {};
   for (const [providerId, provider] of Object.entries(config.providers)) {
     if (provider.kind === 'antigravity_acp') {
@@ -1247,6 +1248,13 @@ export class OrchestrationEngine {
     const preLoaded = entry.mode === 'resume'
       ? loadRunJournal(repoRoot, entry.resumeParams.runId)
       : (entry.startParams.runId ? loadRunJournal(repoRoot, entry.startParams.runId) : null);
+    const transport = this.config.restricted_transport ?? 'offline_module';
+    if (preLoaded && (preLoaded.restricted_transport ?? 'offline_module') !== transport) {
+      throw new AdapterError('policy_blocked','restricted_transport changed; refusing to switch an existing run');
+    }
+    if (entry.mode === 'resume' && transport === 'online_proposal') {
+      throw new AdapterError('policy_blocked','online_proposal unavailable: verify official egress, tool isolation and evidence version first');
+    }
 
     if (entry.mode === 'resume') {
       if (!preLoaded) throw new AdapterError('unknown', `Run ${entry.resumeParams.runId} not found in local journals`, false);
@@ -1985,6 +1993,7 @@ export class OrchestrationEngine {
             completed_at: null,
           };
 
+        journal.restricted_transport = transport;
         // Check if user already cancelled the pre-seeded queued run before startup!
         const preCancel = readPendingControlCommands(repoRoot, runId).find(c => c.action === 'cancel');
         if (preCancel || journal.state === 'cancelled' || journal.state === 'cancelling') {
@@ -1998,6 +2007,19 @@ export class OrchestrationEngine {
           return { journal, delivery };
         }
 
+        // Do not register online work with a server using the old evidence contract.
+        if (transport === 'online_proposal') {
+          const report = restrictedPreflight(this.config, {
+            template:templateName, implementer:sp.implementerRole, overrides:journal.role_overrides,
+            environmentReady:true, connectionReady:false, authorized:false,
+          });
+          journal.state = 'waiting_input';
+          journal.waiting_reason = '联网隔离能力不支持，未派发、未写入：' + report.blockers.join(', ');
+          journal.owner_pid = 0;
+          appendRunEvent(journal,'run.preflight_blocked','local_executor',{ blockers:report.blockers });
+          saveRunJournal(repoRoot,journal);
+          return { journal, delivery:this.buildDeliveryReport(journal,[],null,null,[]) };
+        }
         appendRunEvent(journal, 'run.queued', 'local_executor', { template: templateName, base_sha: baseline.head_sha });
         saveRunJournal(repoRoot, journal);
 

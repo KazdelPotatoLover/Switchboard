@@ -38,6 +38,7 @@ function strFlag(flags: Record<string, string | boolean>, name: string, fallback
 async function runOnlineProbe(cwd: string, configPath?: string) {
   const offline = await runOfflineDiagnostics({ cwd, configPath });
   const config = loadOrchestrationConfig(cwd, configPath);
+  if (config.restricted_transport === 'online_proposal') throw new Error('Use offline doctor --restricted; online boundary unverified');
   const adapters = createAdaptersFromConfig(config);
   try {
     for (const p of offline.providers) {

@@ -3,6 +3,7 @@ import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync }
 import { dirname, join, resolve } from 'node:path';
 import { z } from 'zod';
 import { contractSchema } from '../domain/acceptance.js';
+import { restrictedTransportSchema } from './config.js';
 import { boundEvidenceSchema, collectionResultSchema } from './types.js';
 import { atomicWritePrivateFile, readConnection, type ConnectionConfig } from '../client/connection.js';
 import { redact } from '../domain/contracts.js';
@@ -247,6 +248,7 @@ export const orchestrationRunJournalSchema = z.object({
   }).default({ model_tasks: 0, plan_revisions: 0, repairs: 0, elapsed_ms: 0 }),
   role_overrides: z.record(z.string(), z.string()).default({}),
   config_path: z.string().optional(),
+  restricted_transport: restrictedTransportSchema.optional(),
   scope_policy: writeScopePolicySchema.optional(),
   acceptance_contract: contractSchema.optional(),
   evidence: z.array(boundEvidenceSchema).optional(),

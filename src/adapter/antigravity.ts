@@ -69,6 +69,15 @@ function mapAcpToolKind(kind: unknown): PermissionActionKind {
   return 'other';
 }
 
+// Offline protocol rehearsal only. No session/load or host cwd in the proposal protocol.
+export function acpProposalRequests(model: string) {
+  return {
+    open: {method:'session/new', params:{cwd:'/tmp',mcpServers:[]}},
+    select: (sessionId:string) => ({method:'session/set_config_option',params:{sessionId,configId:'model',value:model}}),
+    prompt: (sessionId:string,text:string) => ({method:'session/prompt',params:{sessionId,prompt:[{type:'text',text}]}}),
+  };
+}
+
 export class AntigravityACPAdapter implements AgentAdapter {
   public readonly providerId: string;
   public readonly kind = 'antigravity_acp' as const;

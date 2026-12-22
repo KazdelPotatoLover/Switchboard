@@ -98,6 +98,7 @@ export const restrictedTransportSchema = z.enum(['offline_module', 'online_propo
 export type RestrictedTransport = z.infer<typeof restrictedTransportSchema>;
 
 export const orchestrationConfigSchema = z.object({
+  restricted_transport: restrictedTransportSchema.optional(),
   evidence_limits: z.object({max_rounds:z.number().int().min(0).max(2),max_seconds:z.number().int().min(0).max(30)}).strict().optional(),
   version: z.literal(1),
   resilience: resilienceSchema.prefault({}),
@@ -424,7 +425,15 @@ export function loadOrchestrationConfig(cwd: string, explicitPath?: string): Orc
     return createDefaultOrchestrationConfig();
   }
   const raw = JSON.parse(readFileSync(path, 'utf8')) as unknown;
-  return orchestrationConfigSchema.parse(raw);
+  const config = orchestrationConfigSchema.parse(raw);
+  // Only the operator can select a transport outside the repository. Never silently
+  // downgrade a repository asking for a stronger boundary to the legacy path.
+  const local = restrictedTransportSchema.optional().parse(process.env.SWITCHBOARD_RESTRICTED_TRANSPORT);
+  if (local && config.restricted_transport && local !== config.restricted_transport) {
+    throw new Error('restricted_transport conflicts with local policy');
+  }
+  if (local) config.restricted_transport = local;
+  return config;
 }
 
 export type WorkspaceWriteScopePolicy = {

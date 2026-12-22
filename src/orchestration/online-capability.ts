@@ -59,7 +59,7 @@ export function restrictedPreflight(config: OrchestrationConfig, opts: {
   transport?: RestrictedTransport; installed?: Set<string>; environmentReady: boolean;
   connectionReady: boolean; authorized: boolean;
 }) {
-  const transport = opts.transport ?? 'offline_module';
+  const transport = opts.transport ?? config.restricted_transport ?? 'offline_module';
   const online = transport === 'online_proposal';
   const name = opts.template ?? config.default_template;
   const template = config.templates?.[name] ?? DEFAULT_TEMPLATES[name];
@@ -67,6 +67,8 @@ export function restrictedPreflight(config: OrchestrationConfig, opts: {
     isDeepStrictEqual(template.steps, DEFAULT_TEMPLATES[name].steps);
   const blockers: string[] = [];
   if (!config.enabled) blockers.push('orchestration_disabled');
+  if (online && process.env.SWITCHBOARD_RESTRICTED_TRANSPORT !== transport) blockers.push('local_opt_in_required');
+  if (config.restricted_transport && config.restricted_transport !== transport) blockers.push('transport_mismatch');
   if (!supported) blockers.push('unsupported_template');
   if (!opts.environmentReady) blockers.push('environment_unavailable');
   if (!opts.connectionReady) blockers.push('connection_unverified');
