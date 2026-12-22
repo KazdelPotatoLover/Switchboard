@@ -1,6 +1,7 @@
 import type { Action } from './contracts.js';
 
 export type AccessRole =
+  | 'local_admin'
   | 'authenticated_user'
   | 'project_owner'
   | 'project_member'
@@ -334,6 +335,9 @@ export type RoutePermissionPolicy = {
 };
 
 export const HTTP_ROUTE_POLICIES: RoutePermissionPolicy[] = [
+  { method: 'GET', path: '/api/v1/local/session', auth: 'web_cookie', csrfRequired: false, allowedRoles: ['local_admin'], notes: 'Explicit loopback-only launcher, same-origin local administrator session only' },
+  { method: 'GET', path: '/api/v1/projects/:id/runs', auth: 'web_cookie', csrfRequired: false, allowedRoles: ['project_owner', 'project_member'], notes: 'Project-scoped run summaries and cursors; private fields only for the initiator' },
+  { method: 'GET', path: '/api/v1/projects/:id/runs/:runId', auth: 'web_cookie', csrfRequired: false, allowedRoles: ['project_owner', 'project_member'], notes: 'Verified project membership and initiating user in accounts mode' },
   { method: 'GET', path: '/health', auth: 'public', csrfRequired: false, allowedRoles: ['public'], notes: 'Liveness probe only' },
   { method: 'GET', path: '/ready', auth: 'public', csrfRequired: false, allowedRoles: ['public'], notes: 'Readiness probe (DB, migrations, mode check)' },
   { method: 'GET', path: '/auth/mode', auth: 'public', csrfRequired: false, allowedRoles: ['public'], notes: 'Expose auth mode (local vs accounts) without secrets' },

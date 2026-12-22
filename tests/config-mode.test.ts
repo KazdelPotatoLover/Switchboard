@@ -1,10 +1,27 @@
 import { randomUUID } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
-import { resolveServerConfig } from '../src/config.js';
+import { resolveServerConfig, resolveSoloRoot } from '../src/config.js';
 
 const dbUrl = 'postgres://switchboard:secret@127.0.0.1:55432/switchboard';
 
 describe('A3 server configuration mode separation', () => {
+  it('仅显式指定本机范围时允许单人目录功能', () => {
+    const base = { DATABASE_URL: dbUrl, SWITCHBOARD_AUTH_MODE: 'local', SWITCHBOARD_AUTH_FILE: 'fixture.json' };
+    const local = resolveServerConfig(base);
+    const args = ['--solo-workspace', '--folder-root=/tmp/projects'];
+    expect(resolveSoloRoot(local, [])).toBeUndefined();
+    expect(resolveSoloRoot(local, args)).toBe('/tmp/projects');
+    for (const bad of [args.slice(0, 1), args.slice(1), [...args, args[1]!], ['--solo-workspace', '--folder-root=/'],
+      ['--solo-workspace', '--folder-root=relative']]) expect(() => resolveSoloRoot(local, bad)).toThrow();
+    for (const override of [{ SWITCHBOARD_HOST: '0.0.0.0' }, { SWITCHBOARD_TRUST_PROXY: 'true' },
+      { SWITCHBOARD_ALLOWED_HOSTS: 'localhost,external.example' }]) {
+      expect(() => resolveSoloRoot(resolveServerConfig({ ...base, ...override }), args)).toThrow();
+    }
+    const accounts = resolveServerConfig({ DATABASE_URL: dbUrl, SWITCHBOARD_AUTH_MODE: 'accounts',
+      SWITCHBOARD_INSTANCE_ID: randomUUID(), SWITCHBOARD_PUBLIC_URL: 'http://127.0.0.1:3000' });
+    expect(() => resolveSoloRoot(accounts, args)).toThrow();
+  });
+
   it('resolves legacy local mode when SWITCHBOARD_AUTH_FILE is provided', () => {
     const cfg = resolveServerConfig({
       DATABASE_URL: dbUrl,

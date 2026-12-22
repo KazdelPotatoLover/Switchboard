@@ -1,11 +1,13 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { isAbsolute, resolve } from 'node:path';
 import { z } from 'zod';
 import type { Actor } from './domain/contracts.js';
 
 export type AuthMode = 'local' | 'accounts';
 
 export const credentialSchema = z.object({
+  local_admin: z.boolean().optional(),
   member: z.string().min(1).max(100), role: z.enum(['human', 'agent']), repo: z.string().min(1).max(200),
   token_hash: z.string().regex(/^[a-f0-9]{64}$/), expires_at: z.iso.datetime(),
 });
@@ -47,6 +49,23 @@ export type AccountsServerConfig = {
 };
 
 export type ServerConfig = LocalServerConfig | AccountsServerConfig;
+
+// This capability is a launcher choice, never inferred from a repository file,
+// environment variable, web request or an ordinary local human credential.
+export function resolveSoloRoot(config: ServerConfig, argv: string[]): string | undefined {
+  const roots = argv.filter(arg => arg.startsWith('--folder-root='));
+  const enabled = argv.filter(arg => arg === '--solo-workspace');
+  if (!enabled.length && !roots.length) return undefined;
+  const root = roots[0]?.slice('--folder-root='.length);
+  if (enabled.length !== 1 || roots.length !== 1 || !root || !isAbsolute(root) || resolve(root) === '/') {
+    throw new Error('单人工作台需要 --solo-workspace 和一个 --folder-root=绝对目录');
+  }
+  if (process.platform !== 'linux' || config.authMode !== 'local' || config.host !== '127.0.0.1' ||
+      config.trustProxy || config.allowedHosts.some(h => !['127.0.0.1', 'localhost'].includes(h))) {
+    throw new Error('单人工作台仅允许 Linux 本机 local 登录、回环监听且不使用代理');
+  }
+  return resolve(root);
+}
 
 const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 

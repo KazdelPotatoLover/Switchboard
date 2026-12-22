@@ -3,6 +3,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { eq, sql } from 'drizzle-orm';
 import { Hono, type Context, type MiddlewareHandler } from 'hono';
+import type { HttpBindings } from '@hono/node-server';
 import { getCookie, setCookie, deleteCookie } from 'hono/cookie';
 import { bodyLimit } from 'hono/body-limit';
 import { z, ZodError } from 'zod';
@@ -21,6 +22,7 @@ export type AppOptions = {
   service: CollaborationService;
   authMode?: 'local' | 'accounts';
   credentials?: () => Credential[];
+  soloRoot?: string;
   publicOrigin?: string;
   instanceId?: string;
   allowedHosts?: string[];
@@ -36,6 +38,7 @@ export type AppOptions = {
 type AppEnvironment = {
   Variables: {
     actor?: Actor;
+    localCsrf: string;
     webSession?: AuthenticatedWebSession;
     requestId: string;
   };
@@ -66,9 +69,13 @@ export function createApp(options: AppOptions) {
   const rateLimiter = options.rateLimiter ?? new RateLimiter(clock);
 
   const app = new Hono<AppEnvironment>();
-  const loginSessions = new Map<string, { token: string; expires: number }>();
+  const loginSessions = new Map<string, { token: string; expires: number; csrf: string }>();
   const cookieName = 'switchboard_session';
   const allowedHosts = (options.allowedHosts ?? ['localhost', '127.0.0.1']).map(h => h.toLowerCase());
+  if (options.soloRoot && (authMode !== 'local' || options.trustProxy || options.publicOrigin ||
+      allowedHosts.some(h => !['127.0.0.1', 'localhost'].includes(h)))) {
+    throw new Error('目录功能不允许账号模式、代理或外部访问');
+  }
 
   const clientIp = (c: Context<AppEnvironment>): string => {
     if (options.trustProxy) {
@@ -214,7 +221,7 @@ export function createApp(options: AppOptions) {
       for (const [key, session] of loginSessions) if (session.expires <= Date.now()) loginSessions.delete(key);
       if (loginSessions.size >= 500) throw new DomainError('UPSTREAM_UNAVAILABLE', 'Too many board sessions', 503);
       const key = randomBytes(32).toString('hex');
-      loginSessions.set(key, { token: token as string, expires: Date.now() + 8 * 3600000 });
+      loginSessions.set(key, { token, expires: Date.now() + 8 * 3600000, csrf: randomBytes(32).toString('hex') });
       setSessionCookie(c, key);
       return c.json({ data: actor });
     }
@@ -357,6 +364,35 @@ export function createApp(options: AppOptions) {
 
   app.use('/api/*', authenticateApiRequest);
   app.use('/mcp', authenticateMcpRequest);
+
+  if (options.soloRoot) {
+    app.use('/api/v1/local/*', async (c, next) => {
+      const socket = (c.env as HttpBindings | undefined)?.incoming?.socket;
+      const host = c.req.header('host');
+      const origin = c.req.header('origin');
+      const site = c.req.header('sec-fetch-site');
+      const cookie = getCookie(c, cookieName);
+      const session = cookie && loginSessions.get(cookie);
+      const actor = c.get('actor');
+      if (!socket || socket.localAddress !== '127.0.0.1' || socket.remoteAddress !== '127.0.0.1' ||
+          !host || !['127.0.0.1', 'localhost'].some(h => host === h + (socket.localPort === 80 ? '' : ':' + socket.localPort)) ||
+          (site && site !== 'same-origin') || (origin ? origin !== 'http://' + host : site !== 'same-origin' || c.req.method !== 'GET') ||
+          Object.keys(c.req.header()).some(h => /^(forwarded$|x-forwarded-|x-real-ip$|authorization$)/i.test(h)) ||
+          !session || session.expires <= Date.now() || actor?.role !== 'human' ||
+          !authenticate(session.token, options.credentials!().filter(a => a.local_admin && a.role === 'human' &&
+            a.member === actor.member && a.repo === actor.repo))) {
+        throw new DomainError('FORBIDDEN', '仅允许本机管理员的同源浏览器会话', 403);
+      }
+      if (c.req.path !== '/api/v1/local/session' && !safeCompare(c.req.header('x-csrf-token') ?? '', session.csrf)) {
+        throw new DomainError('FORBIDDEN', '请重新获取本机会话', 403);
+      }
+      c.set('localCsrf', session.csrf);
+      await next();
+    });
+    app.get('/api/v1/local/session', c => c.json({
+      data: { csrf_token: c.get('localCsrf') }, meta: { request_id: c.get('requestId') },
+    }));
+  }
 
   // ---- Accounts-mode Account & Project Management Routes ----
 
