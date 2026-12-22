@@ -318,6 +318,16 @@ export const planReviewArtifactSchema = z.object({
 }).strict();
 export type PlanReviewArtifact = z.infer<typeof planReviewArtifactSchema>;
 
+export const fileProposalSchema = z.object({
+  version:z.literal(1), snapshot_id:z.string().regex(/^[0-9a-f]{64}$/),
+  summary:z.string().trim().min(1).max(2000),
+  replacements:z.array(z.object({
+    file_id:z.string().regex(/^[0-9a-f]{64}$/),
+    content:z.string().refine(v => !!v.trim() && Buffer.byteLength(v,'utf8') <= 65536),
+  }).strict()).min(1).max(2),
+}).strict();
+export type FileProposal = z.infer<typeof fileProposalSchema>;
+
 export const implementationArtifactSchema = z.object({
   summary: z.string().min(1).max(2000),
   changed_files_claimed: z.array(z.string().min(1).max(300)).default([]),
