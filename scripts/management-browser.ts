@@ -67,6 +67,8 @@ try {
 
   const p = (await service.project(human)).projects[0];
   assert(p);
+  // Saving closes the dialog before the new project's atlas has rendered.
+  await page.locator(`#project-select option[value="${p.id}"]`).waitFor({ state: 'attached' });
   assert.equal(await page.locator('#project-select').inputValue(), p.id);
   assert.match(await page.locator('#empty-canvas').innerText(), /编程对话/);
 
