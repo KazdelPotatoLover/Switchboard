@@ -41,7 +41,9 @@ describe('Bridge local orchestration tools (D1/D2/T06/T07/T10)', () => {
       expect(data).toMatchObject({status:'waiting_input',preflight:{model_requests:0,wrote:false,can_dispatch:false}});
       expect(JSON.stringify(data)).toContain('egress_policy_unavailable');
       expect(JSON.stringify(data)).not.toContain('src/math.ts');
-      expect((await start(args)).structuredContent?.data).toMatchObject({run_id:data.run_id,already_active:true});
+      for (const retry of [args, {...args,request_id:randomUUID()}]) {
+        expect((await start(retry)).structuredContent?.data).toMatchObject({...data,already_active:true});
+      }
       expect((await start({...args,allowed_write_paths:['src']})).isError).toBe(true);
       for (const allowed_write_paths of [[],['../file'],['other'],['.env']]) {
         expect((await start({change_id:randomUUID(),allowed_write_paths})).isError).toBe(true);
@@ -52,6 +54,9 @@ describe('Bridge local orchestration tools (D1/D2/T06/T07/T10)', () => {
       const control={run_id:data.run_id,expected_control_version:1};
       expect((await bridge.handleCallTool('switchboard_run_control',{...control,action:'resume'})).isError).toBe(true);
       expect((await bridge.handleCallTool('switchboard_run_control',{...control,action:'cancel'})).structuredContent?.data).toMatchObject({state:'cancelled'});
+      const cancelled=(await start(args)).structuredContent?.data;
+      expect(cancelled).toMatchObject({run_id:data.run_id,status:'cancelled',already_active:false});
+      expect(cancelled).not.toHaveProperty('preflight.can_dispatch');
     } finally {
       if (previous===undefined) delete process.env.SWITCHBOARD_ORCH_NO_SPAWN;
       else process.env.SWITCHBOARD_ORCH_NO_SPAWN=previous;

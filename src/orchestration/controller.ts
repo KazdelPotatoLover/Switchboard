@@ -106,6 +106,7 @@ export function launchLocalOrchestrationRun(
 }
 
 function preflightFacts(j:OrchestrationRunJournal) {
+  if (j.state !== 'waiting_input') return;
   const blocked=j.events.filter(e=>e.run_epoch===j.run_epoch && e.event_type==='run.preflight_blocked').at(-1);
   if (!blocked) return;
   return {can_dispatch:false, blockers:blocked.payload.blockers, model_requests:j.budget_usage.model_tasks,
@@ -148,6 +149,7 @@ function seedLocalRun(input: LocalRunStartInput, opts: { spawnWorker?: boolean; 
       run_id: existingByReq.run_id,
       status: existingByReq.state,
       template: existingByReq.template,
+      preflight: preflightFacts(existingByReq),
       already_active: !['completed', 'cancelled', 'failed'].includes(existingByReq.state),
     };
   }
@@ -160,6 +162,7 @@ function seedLocalRun(input: LocalRunStartInput, opts: { spawnWorker?: boolean; 
       run_id: active.run_id,
       status: active.state,
       template: active.template,
+      preflight: preflightFacts(active),
       already_active: true,
     };
   }
@@ -328,7 +331,7 @@ export function getLocalRunStatus(cwd: string, runId?: string, sinceSeq = 0, con
     template: journal.template,
     state: journal.state,
     restricted_transport:journal.restricted_transport,
-    preflight:!terminal && journal.state==='waiting_input' ? preflightFacts(journal) : undefined,
+    preflight:preflightFacts(journal),
     sync_pending:!localPreflightOnly(journal) && (!!journal.pending_completion || journal.events.some(e=>!e.synced)),
     legacy_diagnosis:journal.acceptance_contract || localPreflightOnly(journal) ? undefined : {
       acceptance_version:1,history_verified:false,requires_confirmation:!terminal,
