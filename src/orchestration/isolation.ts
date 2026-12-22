@@ -102,3 +102,23 @@ export function capsule(cwd: string, allow: string[], deny: string[], module?: s
     return { binary,args,close,importFiles };
   } catch (err) { close(); throw err; }
 }
+
+/** Rehearsal only. Constant program; text enters on stdin and never as code. */
+export function applyInCopy(files: {before:string; after:string}[]) {
+  if (!files.length || files.length > 2) throw new Error('invalid_file_count');
+  const root = mkdtempSync('/tmp/sb-proposal-');
+  try {
+    files.forEach((file,i)=>writeFileSync(join(root,String(i)),file.before,{mode:0o600,flag:'wx'}));
+    const program = 'const fs=require("node:fs"); JSON.parse(fs.readFileSync(0,"utf8")).forEach((text,i)=>fs.writeFileSync("/data/"+i,text));';
+    execFileSync(binary,[...base,'--bind',root,'/data','--chdir','/data','/usr/bin/node','-e',program],
+      {env:{},timeout:5000,killSignal:'SIGKILL',stdio:['pipe','ignore','ignore'],input:JSON.stringify(files.map(f=>f.after))});
+    if (readdirSync(root).length !== files.length) throw new Error('unexpected_changes');
+    return files.map(({after},i)=>{
+      const path=join(root,String(i)), stat=lstatSync(path);
+      if (!stat.isFile() || stat.nlink!==1 || (stat.mode & 0o7777)!==0o600 || stat.size!==Buffer.byteLength(after)) throw new Error('unexpected_changes');
+      const bytes=readFileSync(path);
+      if (!bytes.equals(Buffer.from(after))) throw new Error('unexpected_changes');
+      return bytes;
+    });
+  } finally { rmSync(root,{recursive:true,force:true}); }
+}

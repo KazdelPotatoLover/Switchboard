@@ -5,6 +5,7 @@ import { boundEvidenceSchema, type TestReportArtifact } from './types.js';
 import { assertGitBoundary } from './isolation.js';
 
 export function observe(j: Journal, phase: 'start'|'tool'|'written'|'tested'|'audit'|'delivery', step?: string) {
+  if (j.restricted_transport === 'online_proposal') throw new Error('online_evidence_unavailable');
   if (!j.acceptance_contract) return;
   appendRunEvent(j,'policy.'+phase,'local_executor',{ step_id:step, candidate_sha:phase==='start'?null:j.candidate_sha,
     base_sha:j.base_sha, fingerprint:j.worktree_fingerprint, policy_version:j.scope_policy?.policy_version,
@@ -12,6 +13,7 @@ export function observe(j: Journal, phase: 'start'|'tool'|'written'|'tested'|'au
 }
 
 export function policyGap(j: Journal, repo: string, report: TestReportArtifact | null, delivery=false) {
+  if (j.restricted_transport === 'online_proposal') return '缺少联网边界及停止证明，不接受 v2 证据';
   const contract=j.acceptance_contract;
   if (!contract) return;
   const breach=j.evidence?.find(e=>e.judgment==='violated' && e.source==='local_executor' && e.run_id===j.run_id &&

@@ -6,7 +6,7 @@ import * as t from '../db/schema.js';
 import { recordCompletionIsolationAndReleaseLease, validateChangeCompletion } from './completion.js';
 import { DomainError, redact, schemas, type Actor } from './contracts.js';
 import { Management } from './management.js';
-import { appendEvidence, checkEvidence, checkIntegratedProof } from './workflow-evidence.js';
+import { appendEvidence, checkEvidence, checkIntegratedProof, requireSupportedTransport } from './workflow-evidence.js';
 import { summarizeAuditEffects } from './audit-effects.js';
 import { publish } from './reliability.js';
 
@@ -189,6 +189,8 @@ export class OrchestrationDomain {
     }
 
     // ---- REGISTER: claim single active run slot & return authoritative change + goal ----
+    requireSupportedTransport(rawInput.config_snapshot);
+    const binding = change.acceptance_contract ? { restricted_transport:'offline_module', evidence_version:2 } : {};
     if ((change.acceptance_contract || goal.acceptance_contract) && ['register','resume'].includes(rawInput.operation)) {
       if (rawInput.acceptance_protocol!==2 || rawInput.template==='parallel_split') {
         throw new DomainError('VERIFICATION_REQUIRED','需要兼容 v2 的串行执行器；受限并行尚不支持',409);
@@ -224,6 +226,7 @@ export class OrchestrationDomain {
       ));
       if (existingById) {
         this.assertInitiator(existingById);
+        requireSupportedTransport(existingById.config_snapshot);
         return { run: existingById, change, goal };
       }
 
@@ -254,7 +257,7 @@ export class OrchestrationDomain {
         failure_reason: null,
         budget: stripLocalSensitiveFields(rawInput.budget ?? {}) as Record<string, unknown>,
         budget_usage: stripLocalSensitiveFields(rawInput.budget_usage ?? {}) as Record<string, unknown>,
-        config_snapshot: stripLocalSensitiveFields(rawInput.config_snapshot ?? {}) as Record<string, unknown>,
+        config_snapshot: { ...stripLocalSensitiveFields(rawInput.config_snapshot ?? {}) as Record<string, unknown>, ...binding },
         delivery_summary: null,
         started_at: nowIso,
         updated_at: nowIso,
@@ -279,6 +282,7 @@ export class OrchestrationDomain {
     ));
     if (!existing) throw new DomainError('RUN_NOT_FOUND', 'Workflow run was not found in this project', 404);
     this.assertInitiator(existing);
+    requireSupportedTransport(existing.config_snapshot);
 
     // Section 6.3: Allow the initiating actor of an already-completed workflow run to attach a verified
     // reconciliation session strictly to THIS run's change_id (and NO other change!) to flush unsynced findings/feedback.
@@ -949,7 +953,7 @@ export class OrchestrationDomain {
       failure_reason: rawInput.failure_reason !== undefined ? (rawInput.failure_reason ? redact(rawInput.failure_reason) : null) : existing.failure_reason,
       budget_usage: rawInput.budget_usage ? (stripLocalSensitiveFields(rawInput.budget_usage) as Record<string, unknown>) : existing.budget_usage,
       budget: budget ?? existing.budget,
-      config_snapshot: budget ? { ...snapshot, budgets: budget } : snapshot,
+      config_snapshot: { ...snapshot, ...(budget ? { budgets: budget } : {}), ...binding },
       delivery_summary: rawInput.delivery_summary !== undefined
         ? (rawInput.delivery_summary ? stripLocalSensitiveFields(rawInput.delivery_summary) as Record<string, unknown> : null)
         : existing.delivery_summary,

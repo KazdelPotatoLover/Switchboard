@@ -406,6 +406,12 @@ try {
   const register = () => mcpCall<{ change: { id: string }; goal: { id: string; version: number } }>(entryClient,'switchboard_begin_work', intake);
   const gap = await register();
   assert.equal((await register()).change.id, gap.change.id);
+  // B12: a generic snapshot must not smuggle an online run through the v2 endpoint.
+  for (const config_snapshot of [{restricted_transport:'online_proposal'}, {evidence_version:3}]) {
+    await assert.rejects(mcpCall(entryClient,'switchboard_report_run',{operation:'register',request_id:randomUUID(),
+      run_id:randomUUID(),change_id:gap.change.id,acceptance_protocol:2,template:'standard',base_sha:journal.base_sha,
+      config_snapshot}),/VERIFICATION_REQUIRED/);
+  }
   await assert.rejects(mcpCall(entryClient,'switchboard_update_intent', { request_id: randomUUID(), goal_id: gap.goal.id,
     expected_version: gap.goal.version, conversation_key: randomUUID(), correction_reason: '模拟纠正', objective: '改写' }), /FORBIDDEN/);
   cfg.test_commands[0]!.covers_all_criteria = true;

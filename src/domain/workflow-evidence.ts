@@ -33,7 +33,16 @@ export function checkIntegratedProof(parent:t.Change,child:t.Change,binding:t.Wo
   }
 }
 
+/** Legacy rows have no binding. Their evidence can never authorize a new transport. */
+export function requireSupportedTransport(snapshot:Record<string,unknown> | undefined) {
+  if (!snapshot) return;
+  requireFact((!Object.hasOwn(snapshot,'restricted_transport') || snapshot.restricted_transport==='offline_module') &&
+    (!Object.hasOwn(snapshot,'evidence_version') || snapshot.evidence_version===2),
+    '尚不支持该隔离执行方式或证据版本，禁止降级到 v2');
+}
+
 export async function appendEvidence(db:QueryDatabase,run:t.WorkflowRunRow,change:t.Change,input:Report) {
+  requireSupportedTransport(run.config_snapshot);
   if (!input.evidence) return;
   requireFact(input.operation==='update' && (input.state==='code_review' || input.state==='finalizing') &&
     change.acceptance_contract && run.template!=='parallel_split' && input.session_id===run.executor_session_id,'证据只接受受控审计期间的执行器追加');
@@ -59,6 +68,7 @@ const testProjection=z.object({worktree_dirty:z.literal(false),worktree_fingerpr
 });
 export async function checkEvidence(db:QueryDatabase,run:t.WorkflowRunRow,change:t.Change,input:Report,
   test:t.WorkflowStepRow,audit:t.WorkflowStepRow,steps:t.WorkflowStepRow[]) {
+  requireSupportedTransport(run.config_snapshot);
   const contract=change.acceptance_contract;
   const policy=run.policy_history?.at(-1);
   const v=input.verification;

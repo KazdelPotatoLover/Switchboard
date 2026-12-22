@@ -760,6 +760,7 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
 
   async registerAndClaim(params: RegisterAndClaimParams) {
     const { journal, configSnapshot, expectedRequirementVersion, modelName } = params;
+    if (journal.restricted_transport === 'online_proposal') throw new Error('online_evidence_unavailable');
     // Open session BEFORE registering so workflow_runs.executor_session_id is bound atomically from the start!
     const lease = await this.openExecutorSession({ projectId: journal.project_id, modelName });
     let registeredOnServer = false;
@@ -1158,6 +1159,7 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
     step?: RunStepRecord,
     leaseOverride?: Pick<ServerLeaseHandle, 'runtime_id' | 'runtime_epoch'>,
   ): Promise<void> {
+    if (journal.restricted_transport === 'online_proposal') throw new Error('online_evidence_unavailable');
     const unsyncedAll = journal.events
       .filter(e => !e.synced && e.run_epoch === journal.run_epoch)
       .sort((a, b) => a.seq - b.seq);
@@ -1565,6 +1567,7 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
     requestId: string;
     completedSubtasks?: CompletedSubtaskCompletionItem[];
   }): Promise<void> {
+    if (params.journal.restricted_transport === 'online_proposal') throw new Error('online_evidence_unavailable');
     // Section 6.4: Flush ALL unsynced prior-epoch events AND any >50 current-epoch event backlogs BEFORE complete!
     // Ensures pending_completion replay NEVER leaves prior-epoch events permanently orphaned.
     const unsyncedCurrent = params.journal.events

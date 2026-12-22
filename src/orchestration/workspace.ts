@@ -306,6 +306,7 @@ export async function runApprovedTestCommands(params: {
   commands: TestCommandSpec[];
   criteriaIndices: number[];
   isolatedDeny?: string[];
+  requireTapTests?: boolean;
   rules?: import('../domain/acceptance.js').AcceptanceRule[];
   criterionCommandMap?: Map<number, string[]>;
   signal?: AbortSignal;
@@ -355,6 +356,15 @@ export async function runApprovedTestCommands(params: {
 
     const truncated = combined.length > MAX_TEST_EXCERPT;
     const excerpt = truncated ? `${combined.slice(0, MAX_TEST_EXCERPT)}\n...[output truncated]` : combined;
+    if (params.requireTapTests) {
+      const counts = (label:string) => combined.split('\n').filter(l => l.startsWith('# '+label+' '));
+      const tests = counts('tests');
+      if (tests.length !== 1 || !/^# tests [1-9][0-9]*$/.test(tests[0]!) ||
+          counts('pass').length !== 1 || counts('pass')[0] !== tests[0]!.replace('tests','pass') ||
+          ['fail','cancelled','skipped','todo'].some(label=>counts(label).length !== 1 || counts(label)[0] !== '# '+label+' 0')) {
+        throw new Error('missing_or_skipped_tests');
+      }
+    }
     const passed = !spawnError && !timedOut && exitCode === 0;
     outcomes.push({
       command_id: spec.id,

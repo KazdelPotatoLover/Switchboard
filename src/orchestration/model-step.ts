@@ -72,6 +72,9 @@ function observe(event: AdapterEvent, seen: Set<string>): Update | undefined {
 
 export async function executeModelStep<T>(step: Step<T>) {
   const { adapter, options, config } = step;
+  if (config.restricted_transport === 'online_proposal') {
+    throw new AdapterError('policy_blocked','普通工作区模型接口不能承接联网提案',false);
+  }
   const policy = resilienceSchema.parse(config.resilience ?? {});
   const writer = options.access_mode === 'workspace_write';
   const stepDeadline = step.started + 1000 * config.budgets.step_timeout_seconds;

@@ -1,5 +1,7 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { linkSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { stageProposal, testProposal } from '../src/orchestration/proposal-replay.js';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { prepareMaterials, readProposal, supplement } from '../src/orchestration/proposals.js';
@@ -56,4 +58,75 @@ it('B05/B07: strict byte-bounded replacement, no paths, commands, duplicate IDs,
   const review = prepareMaterials(cwd,{...grant,role:'auditor',write:[]});
   await expect(readProposal(review,[bytes])).rejects.toThrow();
   expect(git('diff','--stat')).toBe('');
+});
+
+function trial() {
+  const ctx=prepareMaterials(cwd,grant);
+  const fence={project_id:randomUUID(),change_id:randomUUID(),run_id:randomUUID(),step_id:randomUUID(),
+    session_id:randomUUID(),lease_id:randomUUID(),lease_epoch:1,run_epoch:1,control_version:1,
+    requirement_version:1,task_definition_version:1,policy_version:1,snapshot_id:ctx.payload.snapshot_id,
+    stopped:true,continuous:true,cancelled:false,allowed_write_paths:files};
+  const replacements=ctx.payload.files.map((f,i)=>({file_id:f.file_id,content:f.content+(i===0 ?
+    'exports.clamp = (v,min,max) => Math.max(min,Math.min(v,max));\n' :
+    'require("node:test")("clamp",()=>require("node:assert").equal(math.clamp(3,0,1),1));\n')}));
+  const proposal={version:1,snapshot_id:fence.snapshot_id,summary:'synthetic',replacements};
+  return {cwd,ctx,fence,live:()=>fence,proposal,signal:new AbortController().signal};
+}
+
+it('B07/B10/B11: one local candidate, independent baseline tests and idempotent reconciliation',async()=>{
+  writeFileSync(join(cwd,'check.js'), 'const m=require("./math"), t=require("node:test"), a=require("node:assert");\n'+
+    't("add",()=>a.equal(m.add(1,2),3)); t("clamp",()=>a.equal(m.clamp(-2,0,5),0));\n');
+  git('add','check.js'); git('commit','-qm','approved checks');
+  const input=trial(), base=git('rev-parse','HEAD');
+  const pending=await stageProposal(input);
+  expect(git('rev-parse','HEAD')).toBe(base);
+  expect(git('diff','--stat')).toBe('');
+  expect(git('diff','--name-only',base,pending.sha).split('\n')).toEqual(files);
+  const receipt=join(cwd,'.git','switchboard-rehearsal',input.fence.run_id+'.json');
+  const saved=readFileSync(receipt,'utf8');
+  expect(saved).not.toContain('clamp');
+  // Simulate death after update-ref but before acknowledging the journal transition.
+  writeFileSync(receipt,JSON.stringify({...JSON.parse(saved),phase:'import_pending'}));
+  expect((await stageProposal(input)).sha).toBe(pending.sha);
+  expect(JSON.parse(readFileSync(receipt,'utf8')).phase).toBe('candidate_created');
+  const commands=['math.test.js','check.js'].map((path,i)=>({id:'check'+i,label:'test',command:'node',
+    args:['--test','--test-reporter=tap',path],env_allowlist:[],timeout_seconds:10,covers_all_criteria:true}));
+  const verified=await testProposal(input,commands);
+  expect(verified).toMatchObject({candidate_sha:pending.sha,overall_passed:true,worktree_dirty:false});
+  expect(verified.commands.every(c=>c.output_excerpt==='')).toBe(true);
+  await expect(testProposal(input,commands.slice(0,1))).rejects.toThrow();
+  git('update-ref',pending.ref,base,pending.sha);
+  await expect(stageProposal(input)).rejects.toThrow();
+});
+
+it('B08/B09: cancellation, stale fence, revoked scope, lost stop, second file and late source changes fail before publication',async()=>{
+  const input=trial();
+  for (const patch of [{cancelled:true},{run_epoch:2},{continuous:false},{stopped:false},{allowed_write_paths:['math.js']},
+    {control_version:2},{session_id:randomUUID()},{task_definition_version:2},{lease_epoch:2}]) {
+    await expect(stageProposal({...input,live:()=>({...input.fence,...patch})})).rejects.toThrow();
+  }
+  const broken=structuredClone(input.proposal);
+  broken.replacements[1]!.content='';
+  await expect(stageProposal({...input,proposal:broken})).rejects.toThrow();
+  const path=join(cwd,'math.test.js');
+  linkSync(path,join(cwd,'linked'));
+  await expect(stageProposal(input)).rejects.toThrow();
+  unlinkSync(join(cwd,'linked'));
+  let calls=0;
+  await expect(stageProposal({...input,live:()=>{
+    if (++calls===2) writeFileSync(path,'user edit');
+    return input.fence;
+  }})).rejects.toThrow();
+  expect(readFileSync(path,'utf8')).toBe('user edit');
+  expect(git('branch','--list','codex/*')).toBe('');
+});
+
+it('B11: a skipped test cannot pass the rehearsal',async()=>{
+  writeFileSync(join(cwd,'check.js'),'require("node:test").skip("nothing",()=>{});');
+  git('add','check.js'); git('commit','-qm','skipped');
+  const input=trial();
+  await stageProposal(input);
+  const commands=['math.test.js','check.js'].map((path,i)=>({id:'check'+i,label:'test',command:'node',
+    args:['--test','--test-reporter=tap',path],env_allowlist:[],timeout_seconds:10,covers_all_criteria:true}));
+  await expect(testProposal(input,commands)).rejects.toThrow('missing_or_skipped_tests');
 });

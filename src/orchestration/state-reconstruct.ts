@@ -1,4 +1,4 @@
-import type { OrchestrationRunJournal } from './journal.js';
+import type { OrchestrationRunJournal, ReplayCheckpoint } from './journal.js';
 import {
   auditArtifactSchema,
   implementationArtifactSchema,
@@ -11,6 +11,13 @@ import {
   type RequirementSnapshot,
   type TestReportArtifact,
 } from './types.js';
+
+export function reconcileReplay(record:ReplayCheckpoint, key:string, actual:string|null) {
+  if (record.key !== key || !record.sha || ['dispatched','validated'].includes(record.phase)) throw new Error('recovery_required');
+  if (actual === record.sha) return 'already_applied';
+  if (!actual && record.phase === 'import_pending') return 'publish_pending';
+  throw new Error('candidate_conflict');
+}
 
 export function previousAudit(j:OrchestrationRunJournal, sha:string, fingerprint:string) {
   const step=j.steps.filter(s=>['testing','code_review','implementing','repairing'].includes(s.phase)).at(-1);

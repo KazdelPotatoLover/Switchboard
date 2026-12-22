@@ -203,6 +203,15 @@ export const pendingCompletionPayloadSchema = z.object({
 }).strict();
 export type PendingCompletionPayload = z.infer<typeof pendingCompletionPayloadSchema>;
 
+// Private, body-free checkpoint. Never a workflowEvidence row.
+export const replayCheckpointSchema = z.object({
+  key:z.string().regex(/^[a-f0-9]{64}$/),
+  phase:z.enum(['dispatched','validated','import_pending','candidate_created','tests_confirmed']),
+  sha:z.string().regex(/^[a-f0-9]{40}$/).optional(),
+  fingerprint:z.string().regex(/^[a-f0-9]{32}$/).optional(),
+}).strict();
+export type ReplayCheckpoint = z.infer<typeof replayCheckpointSchema>;
+
 export const orchestrationRunJournalSchema = z.object({
   version: z.literal(1),
   run_id: z.uuid(),
