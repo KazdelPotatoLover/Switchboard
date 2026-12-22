@@ -7,21 +7,26 @@ import type { Actor } from './domain/contracts.js';
 
 export type AuthMode = 'local' | 'accounts';
 
-const localProject = z.object({
-  project_id: z.uuid(), repo: z.string().min(1).max(200), agent_member: z.string().min(1).max(100),
+const localIdentity = {
+  repo: z.string().min(1).max(200), agent_member: z.string().min(1).max(100),
   token_env_var: z.string().max(128).regex(/^SWITCHBOARD_[A-Z0-9_]+_TOKEN$/),
   remote: z.string().max(300).nullable(),
-}).strict().refine(({ remote, repo }) => {
+};
+function matchesSource({ remote, repo }: { remote: string | null; repo: string }) {
   if (remote === null) return true;
   try {
     return /^[a-z0-9.-]+\.[a-z0-9-]+\/[^/]+\//.test(remote) && normalizeRepository(remote) === remote && repositoriesMatch(repo, remote);
   } catch { return false; }
-});
+}
+const localProject = z.object({ project_id: z.uuid(), ...localIdentity }).strict().refine(matchesSource);
+const newProject = z.object(localIdentity).strict().refine(matchesSource);
+export type NewProjectRule = z.infer<typeof newProject>;
 
 export const credentialSchema = z.object({
   local_workspace: z.object({
     instance_id: z.uuid(),
     projects: z.array(localProject).max(128).refine(rows => new Set(rows.map(row => row.project_id)).size === rows.length),
+    new_projects: z.array(newProject).max(128).refine(rows => new Set(rows.map(row => row.remote)).size === rows.length).optional(),
   }).strict().optional(),
   local_admin: z.boolean().optional(),
   member: z.string().min(1).max(100), role: z.enum(['human', 'agent']), repo: z.string().min(1).max(200),

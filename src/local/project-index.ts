@@ -12,8 +12,16 @@ const bindingSchema = z.object({
   connection_version: z.number().int().positive(), fingerprint: z.string().regex(/^[a-f0-9]{64}$/),
   grant_fingerprint: z.string().regex(/^[a-f0-9]{64}$/),
 }).strict();
-const recordSchema = bindingSchema.extend({ last_opened: z.iso.datetime(), request_id: z.uuid(), hidden: z.boolean() });
-const indexSchema = z.object({ version: z.literal(1), owner: ownerSchema.strict(), entries: z.array(recordSchema).max(512) }).strict();
+const location = bindingSchema.pick({ path: true, directory_id: true, git_id: true });
+const reservation = location.extend({ rule: bindingSchema.shape.grant_fingerprint, port: z.number().int().min(1).max(65535),
+  title: z.string().min(1).max(200), request_id: z.uuid() });
+const jobSchema = reservation.extend({ creation_id: z.uuid(), project_id: z.uuid().optional() });
+const recordSchema = bindingSchema.extend({ last_opened: z.iso.datetime(), request_id: z.uuid(), hidden: z.boolean(),
+  enrollment: reservation.pick({ rule: true, request_id: true }).optional() });
+const indexSchema = z.object({ version: z.literal(1), owner: ownerSchema.strict(), entries: z.array(recordSchema).max(512),
+  pending: z.array(jobSchema).max(512).default([]) }).strict();
+type Location = z.infer<typeof location>;
+export type SetupJob = z.infer<typeof jobSchema>;
 export type IndexOwner = z.infer<typeof ownerSchema>;
 export type Binding = z.infer<typeof bindingSchema>;
 type Entry = z.infer<typeof recordSchema>;
@@ -26,9 +34,19 @@ function inside(root: string, path: string) {
   return rel !== '..' && !rel.startsWith('../');
 }
 
+function overlaps(a: Location, b: Location) {
+  return a.path === b.path || a.directory_id === b.directory_id || a.git_id === b.git_id;
+}
+
+function pendingAt(jobs: SetupJob[], target: Location) {
+  const matches = jobs.filter(job => overlaps(job, target));
+  const job = matches[0];
+  if (matches.length > 1 || (job && (job.path !== target.path || job.directory_id !== target.directory_id || job.git_id !== target.git_id))) throw conflict();
+  return job;
+}
+
 function find(entries: Entry[], binding: Binding) {
-  const matches = entries.filter(e => e.path === binding.path || e.directory_id === binding.directory_id ||
-    e.git_id === binding.git_id || e.project_id === binding.project_id);
+  const matches = entries.filter(e => overlaps(e, binding) || e.project_id === binding.project_id);
   const entry = matches[0];
   if (matches.length > 1 || (entry && (Object.keys(bindingSchema.shape) as (keyof Binding)[]).some(k => entry[k] !== binding[k]))) throw conflict();
   return entry;
@@ -51,9 +69,9 @@ export class ProjectIndex {
     } catch { throw invalid(); }
   }
 
-  private read(file: string, owner: IndexOwner): Entry[] {
+  private read(file: string, owner: IndexOwner): { entries: Entry[]; pending: SetupJob[] } {
     const before = lstatSync(file, { bigint: true, throwIfNoEntry: false });
-    if (!before) return [];
+    if (!before) return { entries: [], pending: [] };
     if (!before.isFile() || before.nlink !== 1n || before.uid !== BigInt(process.getuid!()) ||
         before.mode & 0o077n || before.size > limit) throw invalid();
     const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -64,11 +82,11 @@ export class ProjectIndex {
       if (readSync(fd, data) !== data.length || fstatSync(fd, { bigint: true }).ctimeNs !== info.ctimeNs) throw invalid();
       const saved = indexSchema.parse(JSON.parse(data.toString('utf8')));
       if (JSON.stringify(saved.owner) !== JSON.stringify(owner)) throw invalid();
-      return saved.entries;
+      return saved;
     } finally { closeSync(fd); }
   }
 
-  private access<T>(identity: IndexOwner, write: boolean, apply: (entries: Entry[]) => T): T {
+  private access<T>(identity: IndexOwner, write: boolean, apply: (entries: Entry[], pending: SetupJob[]) => T): T {
     try {
       const owner = ownerSchema.parse(identity);
       const key = createHash('sha256').update(JSON.stringify(owner)).digest('hex');
@@ -78,16 +96,19 @@ export class ProjectIndex {
         const info = fstatSync(fd, { bigint: true });
         if (realpathSync(dir) !== this.state || directoryId(info) !== this.id || info.mode & 0o077n) throw invalid();
         const file = join(dir, key + '.json');
-        if (!write) return apply(this.read(file, owner));
+        const load = () => {
+          const { entries, pending } = this.read(file, owner);
+          return { entries, pending, result: apply(entries, pending) };
+        };
+        if (!write) return load().result;
         // A concurrent process must re-read after winning the lock. A leftover
         // lock after a crash blocks writes instead of replacing unknown data.
         const lock = file + '.lock';
         const temp = file + '.' + randomUUID() + '.tmp';
         const guard = openSync(lock, 'wx', 0o600);
         try {
-          const entries = this.read(file, owner);
-          const result = apply(entries);
-          const data = JSON.stringify(indexSchema.parse({ version: 1, owner, entries }));
+          const { entries, pending, result } = load();
+          const data = JSON.stringify(indexSchema.parse({ version: 1, owner, entries, pending }));
           if (Buffer.byteLength(data) > limit) throw invalid();
           writeFileSync(temp, data, { flag: 'wx', mode: 0o600, flush: true });
           renameSync(temp, file);
@@ -105,8 +126,8 @@ export class ProjectIndex {
     }
   }
 
-  list(owner: IndexOwner) {
-    return this.access(owner, false, entries => entries.filter(e => !e.hidden && inside(this.root, e.path))
+  list(owner: IndexOwner, includeHidden = false) {
+    return this.access(owner, false, entries => entries.filter(e => (includeHidden || !e.hidden) && inside(this.root, e.path))
       .sort((a, b) => b.last_opened.localeCompare(a.last_opened)));
   }
 
@@ -114,13 +135,52 @@ export class ProjectIndex {
     return this.access(owner, false, entries => !!find(entries, binding));
   }
 
-  remember(owner: IndexOwner, binding: Binding, requestId: string, now: Date) {
-    return this.access(owner, true, entries => {
+  pending(owner: IndexOwner, target: Location) {
+    return this.access(owner, false, (_, jobs) => pendingAt(jobs, target));
+  }
+
+  // Persist a server-generated mutation ID before the database transaction.
+  // A browser request ID must never select a pre-existing project mutation.
+  reserve(owner: IndexOwner, input: z.infer<typeof reservation>) {
+    return this.access(owner, true, (entries, jobs) => {
+      const record = reservation.parse(input);
+      if (!inside(this.root, record.path) || entries.some(e => overlaps(e, record) ||
+        e.request_id === record.request_id || e.enrollment?.request_id === record.request_id)) throw conflict();
+      const job = pendingAt(jobs, record);
+      if (job) {
+        if (job.rule !== record.rule || job.port !== record.port || job.title !== record.title || job.request_id !== record.request_id) throw conflict();
+        return job;
+      }
+      if (jobs.some(j => j.request_id === record.request_id) || entries.length + jobs.length >= 512) throw conflict();
+      const next: SetupJob = { ...record, creation_id: randomUUID() };
+      jobs.push(next);
+      return next;
+    });
+  }
+
+  created(owner: IndexOwner, job: SetupJob, projectId: string) {
+    this.access(owner, true, (entries, jobs) => {
+      const current = pendingAt(jobs, job);
+      if (!current || current.creation_id !== job.creation_id || (current.project_id && current.project_id !== projectId) ||
+          entries.some(e => e.project_id === projectId)) throw conflict();
+      current.project_id = projectId;
+    });
+  }
+
+  remember(owner: IndexOwner, binding: Binding, requestId: string, now: Date, creationId?: string) {
+    return this.access(owner, true, (entries, jobs) => {
       if (!inside(this.root, binding.path)) throw invalid();
       const existing = find(entries, binding);
+      const job = pendingAt(jobs, binding);
+      if (creationId !== job?.creation_id || (job && (job.project_id !== binding.project_id || job.request_id !== requestId)) ||
+          jobs.some(j => j !== job && (j.request_id === requestId || j.project_id === binding.project_id))) throw conflict();
       if (existing?.request_id === requestId) return existing;
-      if (entries.some(e => e.request_id === requestId)) throw conflict();
+      if (entries.some(e => e.request_id === requestId || e.enrollment?.request_id === requestId)) throw conflict();
       const next = recordSchema.parse({ ...binding, request_id: requestId, last_opened: now.toISOString(), hidden: false });
+      if (job) {
+        next.enrollment = { rule: job.rule, request_id: job.request_id };
+        jobs.splice(jobs.indexOf(job), 1);
+      }
       if (existing) Object.assign(existing, next);
       else entries.push(next);
       return next;

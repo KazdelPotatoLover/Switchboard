@@ -39,6 +39,18 @@ describe('A3 server configuration mode separation', () => {
     expect(credentialSchema.safeParse({ ...admin, local_admin: false }).success).toBe(false);
   });
 
+  it('首次接入仅接受明确且唯一的 Git 来源与本机 Agent 引用', () => {
+    const scope = { repo: 'team/demo', remote: 'example.invalid/team/demo', agent_member: 'codex', token_env_var: 'SWITCHBOARD_TEAM_TOKEN' };
+    const parse = (rules: unknown[]) => credentialSchema.safeParse({ member: 'admin', repo: 'home/base', role: 'human', local_admin: true,
+      token_hash: '0'.repeat(64), expires_at: new Date().toISOString(),
+      local_workspace: { instance_id: randomUUID(), projects: [], new_projects: rules } });
+    const local = { ...scope, remote: null, repo: 'local/demo', token_env_var: 'SWITCHBOARD_LOCAL_TOKEN' };
+    expect(parse([scope, local]).success).toBe(true);
+    for (const rules of [[scope, scope], [local, local], [{ ...scope, project_id: randomUUID() }],
+      [{ ...scope, remote: 'team/demo' }], [{ ...scope, repo: 'somewhere/else' }], [{ ...local, token_env_var: 'PATH' }],
+      [{ ...local, remote: undefined }], [{ ...scope, token: 'no' }]]) expect(parse(rules).success).toBe(false);
+  });
+
   it('resolves legacy local mode when SWITCHBOARD_AUTH_FILE is provided', () => {
     const cfg = resolveServerConfig({
       DATABASE_URL: dbUrl,

@@ -60,6 +60,29 @@ it('同名克隆各有项目，不能静默换路径、目录、Git 元数据或
   expect(new ProjectIndex(state, join(root, 'first')).list(owner)).toHaveLength(1);
 });
 
+it('预留首次接入的创建请求，重启后复用，不暴露未完成记录或跨目录复用请求', () => {
+  const { root, state, owner, binding, index } = fixture();
+  const { path, git_id, directory_id } = binding;
+  const reservation = { path, git_id, directory_id, rule: 'c'.repeat(64), port: 3000, title: 'Test', request_id: randomUUID() };
+  const job = index.reserve(owner, reservation);
+  const restarted = new ProjectIndex(state, root);
+  expect(restarted.pending(owner, binding)).toEqual(job);
+  expect(restarted.list(owner)).toEqual([]);
+  expect(restarted.reserve(owner, reservation)).toEqual(job);
+  expect(() => restarted.reserve(owner, { ...reservation, title: 'Other' })).toThrow();
+  expect(() => restarted.reserve(owner, { ...reservation, request_id: randomUUID() })).toThrow();
+  expect(() => restarted.reserve(owner, { ...reservation, path: join(root, 'other'), git_id: '2', directory_id: '3' })).toThrow();
+  expect(() => restarted.pending(owner, { ...reservation, git_id: 'changed' })).toThrow();
+  expect(() => restarted.remember(owner, binding, randomUUID(), new Date())).toThrow();
+  restarted.created(owner, job, binding.project_id);
+  expect(restarted.pending(owner, binding)?.project_id).toBe(binding.project_id);
+  expect(() => restarted.created(owner, job, randomUUID())).toThrow();
+  restarted.remember(owner, binding, job.request_id, new Date(), job.creation_id);
+  expect(restarted.pending(owner, binding)).toBeUndefined();
+  expect(restarted.list(owner)).toHaveLength(1);
+  expect(() => restarted.reserve(owner, reservation)).toThrow();
+});
+
 it('拒绝公开、位于仓库内、被调换或损坏的索引，不覆盖或泄露原内容', () => {
   const { root, state, owner, binding, index } = fixture();
   expect(() => new ProjectIndex(root, root)).toThrow();
