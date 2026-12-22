@@ -4,9 +4,12 @@ import { execFileSync } from 'node:child_process';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import postgres from 'postgres';
 import { serve } from '@hono/node-server';
 import { createApp } from '../src/app.js';
+import { SoloBridgeHost } from '../src/local/bridge-host.js';
 import { connectDatabase } from '../src/db/client.js';
 import { migrate } from '../src/db/migrate.js';
 import { CollaborationService } from '../src/domain/service.js';
@@ -41,8 +44,9 @@ const state = mkdtempSync(join(tmpdir(), 'switchboard-private-'));
 const otherToken = randomBytes(32).toString('hex');
 const tokens = new Map([['SWITCHBOARD_AGENT_TOKEN', codexToken], ['SWITCHBOARD_SECOND_TOKEN', otherToken]]);
 let now = Date.now();
+const soloBridge = new SoloBridgeHost();
 const server = serve({ fetch: createApp({ service, credentials: () => credentials, soloRoot: workdir,
-  soloState: state, localToken: name => tokens.get(name), clock: () => new Date(now) }).fetch, hostname: '127.0.0.1', port: 0 });
+  soloState: state, soloBridge, localToken: name => tokens.get(name), clock: () => new Date(now) }).fetch, hostname: '127.0.0.1', port: 0 });
 if (!server.listening) await new Promise<void>((r) => server.once('listening', r));
 const addr = server.address();
 assert(addr && typeof addr !== 'string');
@@ -395,6 +399,78 @@ try {
       assert.equal(await count(), total + 1);
     }
     console.log('✓ 数据库提交后响应丢失及工具核验中断均可继续，未完成检查前不开放项目读取');
+    const managed = fresh('managed');
+    const toml = join(managed, '.codex/config.toml');
+    const agents = join(managed, 'AGENTS.md');
+    const otherMcp = '# 保留注释\r\n[mcp_servers.other]\r\ncommand = "/never/run"\r\n';
+    const custom = '# 自定义说明\r\n保留非受管规则。  \r\n';
+    mkdirSync(join(managed, '.codex'));
+    writeFileSync(toml, otherMcp);
+    writeFileSync(agents, custom);
+    const plan = await post('inspect', { path: managed });
+    assert.deepEqual(plan.bridge?.files, ['AGENTS.md', '.codex/config.toml']);
+    assert.equal(readFileSync(toml, 'utf8'), otherMcp);
+    const approve = { confirmation_id: plan.confirmation_id, request_id: randomUUID(), bridge: true };
+    const total = await count();
+    writeFileSync(agents, custom + '预览后修改');
+    await post('open', approve, 409);
+    assert.equal(await count(), total);
+    const confirm = async () => ({ confirmation_id: (await post('inspect', { path: managed })).confirmation_id,
+      request_id: randomUUID(), bridge: true });
+    const consent = await confirm();
+    const installed = await post('open', consent);
+    assert.equal(installed.connection_status, 'waiting_client');
+    assert.deepEqual(await post('open', consent), installed);
+    const merged = readFileSync(toml, 'utf8');
+    const instructions = readFileSync(agents, 'utf8');
+    assert(merged.startsWith(otherMcp) && instructions.startsWith(custom + '预览后修改'));
+    assert(![codexToken, otherToken, 'SWITCHBOARD_AGENT_TOKEN'].some(s => (merged + instructions).includes(s)));
+    assert(instructions.includes('switchboard_begin_work'));
+    const projectId = installed.project_id;
+    const check = () => read(projectId + '/bridge');
+    assert.deepEqual(await check(), { service: true, identity: true, tools: true, configured: true, client_loaded: false, orchestration: false });
+    assert.equal((await fetch(origin + '/api/v1/local/projects/' + projectId + '/bridge', { headers: separateHeaders })).status, 403);
+    const launch = JSON.parse(execFileSync('/usr/bin/python3', ['-I', '-S', '-c',
+      'import sys,tomllib,json;print(json.dumps(tomllib.loads(sys.stdin.read())["mcp_servers"]["switchboard"]))'],
+    { input: merged, encoding: 'utf8', cwd: '/' }));
+    const connect = async (cwd: string) => {
+      const peer = new Client({ name: '模拟编程客户端', version: '1' });
+      const transport = new StdioClientTransport({ command: launch.command, args: launch.args, cwd, env: {}, stderr: 'pipe' });
+      try { await peer.connect(transport, { timeout: 5000 }); return peer; }
+      catch (error) { await peer.close(); throw error; }
+    };
+    await assert.rejects(connect(path));
+    const peer = await connect(managed);
+    const intent = { conversation_key: randomUUID(), intent_key: randomUUID(), title: '模拟对话登记第一项工作',
+      objective: '验证工作在原画板可见', acceptance: ['重开后可见'] };
+    try {
+      assert.equal((await check()).client_loaded, false);
+      const list = (await peer.listTools()).tools.map(t => t.name);
+      assert(list.includes('switchboard_begin_work') && !list.includes('switchboard_run_start'));
+      assert.equal((await check()).client_loaded, true);
+      const call = (name: string, args: Record<string, unknown>) => peer.callTool({ name, arguments: args });
+      assert.equal((await call('switchboard_get_project', { project_id: p1.id })).isError, true);
+      const snapshot = await call('switchboard_get_project', {});
+      assert(!JSON.stringify(snapshot).includes(p1.id));
+      assert.equal((await call('switchboard_begin_work', { ...intent, project_id: p1.id })).isError, true);
+      assert.equal((await call('switchboard_run_start', {})).isError, true);
+      assert(!(await call('switchboard_begin_work', intent)).isError);
+      assert(!(await call('switchboard_begin_work', intent)).isError);
+      assert.deepEqual((await read(projectId + '/atlas')).changes.map((c: {title:string}) => c.title), [intent.title]);
+      workspace.new_projects = [];
+      await assert.rejects(peer.listTools());
+      workspace.new_projects = [localRule, secondRule];
+    } finally { await peer.close(); }
+    assert.equal((await openFolder(managed)).project_id, projectId);
+    assert.equal((await read(projectId + '/atlas')).changes.length, 1);
+    assert.equal(readFileSync(toml, 'utf8'), merged);
+    assert.equal(readFileSync(agents, 'utf8'), instructions);
+    assert.equal((await check()).client_loaded, false);
+    writeFileSync(toml, merged.replace(launch.command, '/never/run'));
+    assert.equal((await check()).configured, false);
+    await assert.rejects(connect(managed));
+    assert.equal((await post('inspect', { path: managed })).bridge.conflict, true);
+    console.log('✓ 受管 stdio：保留用户内容，模拟客户端取工具、登记、撤权断开、重开恢复与启动命令核对');
     console.log('✓ Verified explicit association, duplicate opens, two remote projects, revocation, clone conflicts and private recent history');
     console.log('✓ Local folder preview isolates paths, reports actual remotes and leaves existing connections unchanged');
   } finally { chmodSync(folders[4]!, 0o700); }
@@ -424,6 +500,7 @@ try {
   assert.equal(readFileSync(join(workdir, 'AGENTS.md'), 'utf8').trim(), '# Team Repo\n\nExisting guideline.');
   console.log('✓ Multi-project selection, repeat install idempotency, check & revoke verified against real MCP server');
 } finally {
+  await soloBridge.close();
   rmSync(workdir, { recursive: true, force: true });
   rmSync(state, { recursive: true, force: true });
   await new Promise<void>((r) => server.close(() => r()));

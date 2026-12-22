@@ -17,6 +17,7 @@ const reservation = location.extend({ rule: bindingSchema.shape.grant_fingerprin
   title: z.string().min(1).max(200), request_id: z.uuid() });
 const jobSchema = reservation.extend({ creation_id: z.uuid(), project_id: z.uuid().optional() });
 const recordSchema = bindingSchema.extend({ last_opened: z.iso.datetime(), request_id: z.uuid(), hidden: z.boolean(),
+  bridge: bindingSchema.shape.fingerprint.optional(),
   enrollment: reservation.pick({ rule: true, request_id: true }).optional() });
 const indexSchema = z.object({ version: z.literal(1), owner: ownerSchema.strict(), entries: z.array(recordSchema).max(512),
   pending: z.array(jobSchema).max(512).default([]) }).strict();
@@ -167,7 +168,7 @@ export class ProjectIndex {
     });
   }
 
-  remember(owner: IndexOwner, binding: Binding, requestId: string, now: Date, creationId?: string) {
+  remember(owner: IndexOwner, binding: Binding, requestId: string, now: Date, creationId?: string, bridge?: string) {
     return this.access(owner, true, (entries, jobs) => {
       if (!inside(this.root, binding.path)) throw invalid();
       const existing = find(entries, binding);
@@ -177,6 +178,7 @@ export class ProjectIndex {
       if (existing?.request_id === requestId) return existing;
       if (entries.some(e => e.request_id === requestId || e.enrollment?.request_id === requestId)) throw conflict();
       const next = recordSchema.parse({ ...binding, request_id: requestId, last_opened: now.toISOString(), hidden: false });
+      if (bridge) next.bridge = bindingSchema.shape.fingerprint.parse(bridge);
       if (job) {
         next.enrollment = { rule: job.rule, request_id: job.request_id };
         jobs.splice(jobs.indexOf(job), 1);

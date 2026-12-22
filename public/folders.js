@@ -127,6 +127,19 @@ export function createFolderPicker({ api, el, newRequestId, onOpen }) {
     const creating = data.action === 'create_project';
     controls.classList.add('folder-review');
     const body = { confirmation_id: data.confirmation_id, request_id: newRequestId() };
+    let bridgeToggle;
+    if (data.bridge && !data.bridge.conflict) {
+      bridgeToggle = document.createElement('input');
+      bridgeToggle.type = 'checkbox';
+      bridgeToggle.checked = true;
+      bridgeToggle.setAttribute('aria-label', '启用本机 Codex 桥接');
+      const label = el('label', 'bridge-option');
+      label.append(bridgeToggle, el('span', '', '启用本机 Codex 桥接（受管配置，保留现有 MCP）'));
+      preview.append(label);
+      if (data.bridge.files?.length) preview.append(el('p', 'small muted', '桥接将补充：' + data.bridge.files.join('、')));
+    } else if (data.bridge?.conflict) {
+      preview.append(el('p', 'dialog-warning', '发现已有 Codex 配置冲突。默认只接入 Switchboard，不覆盖现有客户端配置。'));
+    }
     const name = el('input');
     if (creating) {
       const label = el('label', 'folder-name', '项目名称');
@@ -143,7 +156,9 @@ export function createFolderPicker({ api, el, newRequestId, onOpen }) {
       for (const file of data.files) files.append(el('li', '', file));
       preview.append(el('strong', 'small', '确认后将写入'), files);
     } else preview.append(el('p', 'small muted', '配置文件已写入，仅继续核验和保存最近记录。'));
-    const action = creating ? '接入此文件夹' : '继续接入';
+    const action = creating ? '接入此文件夹'
+      : data.action === 'associate_existing' ? '确认关联并打开'
+        : data.action === 'open_existing' ? '打开已有项目' : '继续接入';
     const submit = button(action, action, () => {
       if (creating) {
         const value = name.value.trim();
@@ -154,6 +169,7 @@ export function createFolderPicker({ api, el, newRequestId, onOpen }) {
         }
         body.title = value;
       }
+      if (bridgeToggle?.checked) body.bridge = true;
       request(() => api(projects + 'open', body), result => {
         close();
         onOpen(result.project_id);
@@ -177,7 +193,7 @@ export function createFolderPicker({ api, el, newRequestId, onOpen }) {
       }
       preview.append(el('p', '', data.guidance));
       if (data.git_root) preview.append(button('选择 Git 根目录', '选择 Git 根目录', () => inspect({ folder_id: data.git_root.folder_id })));
-      if (data.action === 'create_project' || data.action === 'resume_project') {
+      if (data.action === 'create_project' || data.action === 'resume_project' || data.bridge) {
         setupReview(data, selection);
       } else if (data.confirmation_id) {
         preview.append(el('p', 'small muted', '已有本机连接 · 项目 ID ' + data.project_id));

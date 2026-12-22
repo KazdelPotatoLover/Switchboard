@@ -326,7 +326,7 @@ try {
   await open.click();
   await picker.getByRole('button', { name: '进入 example' }).click();
   await picker.getByRole('button', { name: '预览 other' }).click();
-  await picker.getByRole('button', { name: '确认关联并打开' }).waitFor();
+  await picker.getByRole('button', { name: /确认关联并打开|打开已有项目|继续接入/ }).waitFor();
   assert.match(await picker.innerText(), /另外一个项目/);
   assert.ok((await picker.locator('#folder-preview').innerText()).includes('example/other'));
   assert.match(await picker.innerText(), /首次提交/);

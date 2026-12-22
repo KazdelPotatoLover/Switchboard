@@ -120,6 +120,9 @@ const READ_TOOLS = new Set([
 export type BridgeOptions = {
   cwd: string;
   token: string;
+  // In the managed transport cwd is a private journal namespace, never the
+  // selected checkout. Only the trusted service can supply this connection.
+  managed?: { connection: ConnectionConfig; check: () => Promise<void> };
   clientId?: string;
   modelName?: string;
   heartbeatMs?: number;
@@ -156,7 +159,7 @@ export class SwitchboardStdioBridge {
   }
 
   constructor(private options: BridgeOptions) {
-    this.connection = readConnection(options.cwd);
+    this.connection = options.managed?.connection ?? readConnection(options.cwd);
     if (options.modelName !== undefined) options.modelName = modelNameSchema.parse(options.modelName);
     if (!options.token.trim()) {
       throw new Error(`Missing token in environment variable ${this.connection.token_env_var}`);
@@ -208,7 +211,7 @@ export class SwitchboardStdioBridge {
     const client = new Client({ name: 'switchboard-stdio-bridge', version: '0.1.0' });
     try {
       const transport = new StreamableHTTPClientTransport(new URL(this.connection.server_url), {
-        requestInit: { headers: { Authorization: `Bearer ${this.options.token}` } },
+        requestInit: { headers: { Authorization: `Bearer ${this.options.token}` }, redirect: 'error' },
       });
       await client.connect(transport);
       const listed = await client.listTools();
@@ -466,7 +469,7 @@ export class SwitchboardStdioBridge {
   }
 
   private isLocalOrchestrationEnabled(): boolean {
-    if (isOrchestrationSubagentProcess()) return false;
+    if (this.options.managed || isOrchestrationSubagentProcess()) return false;
     try {
       return loadOrchestrationConfig(this.options.cwd).enabled;
     } catch {
@@ -475,7 +478,7 @@ export class SwitchboardStdioBridge {
   }
 
   private async handleLocalOrchestrationTool(name: string, rawArgs: Record<string, unknown>): Promise<UpstreamResult> {
-    if (isOrchestrationSubagentProcess()) {
+    if (this.options.managed || isOrchestrationSubagentProcess()) {
       return {
         isError: true,
         content: [{ type: 'text', text: JSON.stringify({ error: { code: 'POLICY_BLOCKED', message: 'Subagents cannot invoke local orchestration control tools' } }) }],
@@ -568,6 +571,7 @@ export class SwitchboardStdioBridge {
         await this.recoverAnonymous();
         await this.replayPending(client);
       } catch (error) {
+        if (this.options.managed) throw error;
         this.log(String(error));
       }
       const localTools = this.isLocalOrchestrationEnabled() ? LOCAL_ORCHESTRATION_TOOLS : [];
@@ -718,6 +722,7 @@ export class SwitchboardStdioBridge {
   }
 
   private async maintainOnline(): Promise<void> {
+    await this.options.managed?.check();
     if (!this.upstream) {
       try { await this.connectUpstream(); } catch { return; }
     }
@@ -811,6 +816,8 @@ export class SwitchboardStdioBridge {
     }
     this.resetUpstream();
   }
+
+  public startLifecycle() { this.lifecycle.start(); }
 
   public async startStdio(): Promise<void> {
     const server = new Server(

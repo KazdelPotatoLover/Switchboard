@@ -4,10 +4,13 @@ import { AccountService } from './auth/accounts.js';
 import { loadCredentials, resolveServerConfig, resolveSoloRoot, resolveSoloState } from './config.js';
 import { connectDatabase } from './db/client.js';
 import { CollaborationService } from './domain/service.js';
+import { SoloBridgeHost } from './local/bridge-host.js';
 
 const config = resolveServerConfig(process.env);
 const soloRoot = resolveSoloRoot(config, process.argv.slice(2));
 const soloState = resolveSoloState(soloRoot, process.argv.slice(2));
+const soloBridge = process.argv.slice(2).includes('--solo-bridge') ? new SoloBridgeHost() : undefined;
+if (soloBridge && !soloState) throw new Error('--solo-bridge 需要显式开启本机工作台和私有索引');
 if (config.authMode === 'local') {
   loadCredentials(config.authFile);
 }
@@ -31,6 +34,7 @@ const app = createApp(
       authMode: 'local',
       soloRoot,
       soloState,
+      soloBridge,
       localToken: name => process.env[name],
       service,
       credentials: () => loadCredentials(config.authFile),
@@ -59,6 +63,7 @@ async function shutdown() {
   closing = true;
   clearInterval(worker);
   const timer = setTimeout(() => process.exit(1), 10000).unref();
+  await soloBridge?.close();
   await new Promise<void>(resolve => server.close(() => resolve()));
   await connection.client.end({ timeout: 5 });
   clearTimeout(timer);

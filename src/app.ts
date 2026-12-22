@@ -17,6 +17,7 @@ import { ACTION_POLICIES } from './domain/permissions.js';
 import { computeOrchestrationStats, getProjectRunDetail, listProjectRuns } from './domain/orchestration.js';
 import type { CollaborationService } from './domain/service.js';
 import { LocalFolders } from './local/folders.js';
+import type { SoloBridgeHost } from './local/bridge-host.js';
 import { LocalProjects, type LocalAccess } from './local/projects.js';
 import { handleMcp } from './mcp/server.js';
 
@@ -26,6 +27,7 @@ export type AppOptions = {
   credentials?: () => Credential[];
   soloRoot?: string;
   soloState?: string;
+  soloBridge?: SoloBridgeHost;
   localToken?: (name: string) => string | undefined;
   publicOrigin?: string;
   instanceId?: string;
@@ -372,9 +374,10 @@ export function createApp(options: AppOptions) {
   app.use('/mcp', authenticateMcpRequest);
 
   if (options.soloState && !options.soloRoot) throw new Error('私有索引需要单人工作台授权目录');
+  if (options.soloBridge && !options.soloState) throw new Error('本机桥接需要私有索引');
   const folders = options.soloRoot && new LocalFolders(options.soloRoot, clock);
   const local = options.soloRoot && folders && options.soloState && new LocalProjects(options.soloRoot,
-    options.soloState, folders, options.service, clock, options.localToken ?? (() => undefined));
+    options.soloState, folders, options.service, clock, options.localToken ?? (() => undefined), options.soloBridge);
   if (folders) {
     app.use('/api/v1/local/*', async (c, next) => {
       const socket = (c.env as HttpBindings | undefined)?.incoming?.socket;
@@ -424,6 +427,11 @@ export function createApp(options: AppOptions) {
       return c.json({ data, meta: { request_id: c.get('requestId') } });
     });
     if (local) {
+      if (options.soloBridge) app.get('/api/v1/local/projects/:id/bridge', async c => {
+        const data = await local.bridgeStatus(c.get('localAccess'), uuidSchema.parse(c.req.param('id')));
+        c.header('Cache-Control', 'no-store');
+        return c.json({ data, meta: { request_id: c.get('requestId') } });
+      });
       app.post('/api/v1/local/projects/open', async c => {
         const data = await local.open(c.get('localAccess'), await c.req.json());
         return c.json({ data, meta: { request_id: c.get('requestId') } });

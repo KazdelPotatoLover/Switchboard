@@ -18,7 +18,7 @@ import {
 
 export const MANAGED_START = '<!-- SWITCHBOARD:MANAGED:START -->';
 export const MANAGED_END = '<!-- SWITCHBOARD:MANAGED:END -->';
-const REQUIRED_TOOLS = [
+export const REQUIRED_TOOLS = [
   'switchboard_begin_work',
   'switchboard_update_intent',
   'switchboard_manage_claim',

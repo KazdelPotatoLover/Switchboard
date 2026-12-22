@@ -7,6 +7,8 @@ import { authenticate, type Credential, type NewProjectRule } from '../config.js
 import { DomainError, type Actor } from '../domain/contracts.js';
 import { Management } from '../domain/management.js';
 import type { CollaborationService } from '../domain/service.js';
+import { bridgeFiles, bridgeTarget, type BridgeTarget } from './bridge-files.js';
+import type { SoloBridgeHost } from './bridge-host.js';
 import { stale } from './directories.js';
 import type { LocalFolders } from './folders.js';
 import { connectionText, localConnection, setupFiles } from './install.js';
@@ -17,9 +19,11 @@ type Grant = NonNullable<Credential['local_workspace']>['projects'][number];
 type Setup = {
   job?: SetupJob; title: string; directory: string | null; directoryId: string; files: string[]; chosenTitle?: string;
 };
-type Opened = { project_id: string; title: string; connection_status: 'client_unverified'; tools_checked: true };
+type Opened = { project_id: string; title: string; connection_status: 'client_unverified' | 'waiting_client'; tools_checked?: true };
+type BridgePlan = { target: BridgeTarget; snapshot: string; files: string[]; approved: boolean };
 type Confirmation = {
   session: string; folder: string; expires: number; projectId?: string; snapshot: string; requestId?: string; setup?: Setup;
+  bridge?: BridgePlan; installBridge?: boolean; result?: Opened;
 };
 export type LocalAccess = {
   session: string; port: number; opened: Map<string, string>;
@@ -27,7 +31,7 @@ export type LocalAccess = {
 };
 
 const displayName = z.string().trim().min(1).max(200).regex(/^[^\\/\p{Cc}\p{Cf}]+$/u);
-const opening = z.object({ confirmation_id: z.uuid(), request_id: z.uuid(), title: displayName.optional() }).strict();
+const opening = z.object({ confirmation_id: z.uuid(), request_id: z.uuid(), title: displayName.optional(), bridge: z.literal(true).optional() }).strict();
 const unauthorized = () => new DomainError('LOCAL_PROJECT_DENIED', '尚未授权此仓库，请在本机检查项目授权和凭据', 403);
 const invalidConnection = () => new DomainError('LOCAL_CONNECTION_INVALID', '连接文件无效或不属于当前本机服务，请检查后重新关联', 409);
 const digest = (data: unknown) => createHash('sha256').update(JSON.stringify(data)).digest('hex');
@@ -50,9 +54,9 @@ export class LocalProjects {
   private readonly confirmations = new Map<string, Confirmation>();
   private readonly installing = new Map<string, { ref: Confirmation; result: Promise<Opened> }>();
 
-  constructor(private readonly root: string, state: string, private readonly folders: LocalFolders,
+  constructor(private readonly root: string, private readonly state: string, private readonly folders: LocalFolders,
     private readonly service: CollaborationService, private readonly clock: () => Date,
-    private readonly token: (name: string) => string | undefined) {
+    private readonly token: (name: string) => string | undefined, private readonly host?: SoloBridgeHost) {
     this.index = new ProjectIndex(state, root);
   }
 
@@ -109,11 +113,94 @@ export class LocalProjects {
     return { actor, title: project.title };
   }
 
-  private confirm(access: LocalAccess, folder: string, data: Pick<Confirmation, 'snapshot' | 'setup' | 'projectId'>) {
-    const id = randomUUID();
+  private async probe(grant: Grant, port: number) {
+    const config = localConnection(grant, grant.project_id, port);
+    const probe = await probeSwitchboardServer({ serverUrl: config.server_url, token: this.token(grant.token_env_var) ?? '',
+      expectedRepo: grant.repo, expectedMember: grant.agent_member });
+    if (probe.account || probe.repo !== grant.repo || !probe.projects.some(p => p.id === grant.project_id && p.state === 'active')) throw unauthorized();
+  }
+
+  private async writeBridge(access: LocalAccess, ref: Confirmation, dir: Candidate, authorize: () => void) {
+    const plan = ref.bridge!;
+    await this.folders.atGitRoot(access.session, ref.folder, dir,
+      d => bridgeFiles(d, plan.target, { snapshot: plan.snapshot, authorize }));
+  }
+
+  private async installed(access: LocalAccess, binding: Binding, target: BridgeTarget) {
+    const { candidate, preview } = await this.folders.inspect(access.session, { path: binding.path }, true);
+    const match = candidate && this.resolve(access, candidate);
+    if (!match || digest(match.binding) !== digest(binding) || !this.index.match(match.owner, match.binding)) throw stale();
+    const row = this.index.list(match.owner, true).find(e => e.project_id === binding.project_id);
+    if (!row || row.bridge !== digest(target.block) || this.target(match.owner, candidate!).block !== target.block) return false;
+    const plan = await this.folders.atGitRoot(access.session, preview.folder_id, candidate!, d => bridgeFiles(d, target));
+    return plan.files.length === 0;
+  }
+
+  private async activate(access: LocalAccess, target: BridgeTarget, binding: Binding, grant: Grant) {
+    const token = this.token(grant.token_env_var);
+    if (!token || !this.host) throw unauthorized();
+    const check = async () => {
+      if (!await this.installed(access, binding, target)) throw stale();
+      await this.boardActor(access, binding.project_id);
+      if (token !== this.token(grant.token_env_var)) throw unauthorized();
+    };
+    await check();
+    await this.host.activate(target, { session: access.session, token, check,
+      connection: localConnection(grant, binding.project_id, access.port),
+      checkArgs: async args => {
+        const mgmt = new Management(this.service.db, { role: 'agent', member: grant.agent_member, repo: grant.repo }, this.clock);
+        if (args.goal_id !== undefined && (await mgmt.goal(z.uuid().parse(args.goal_id))).project_id !== binding.project_id) throw unauthorized();
+        for (const id of [args.change_id, args.other_change_id]) {
+          if (id !== undefined && (await mgmt.work(z.uuid().parse(id))).project_id !== binding.project_id) throw unauthorized();
+        }
+      },
+    });
+  }
+
+  async bridgeStatus(access: LocalAccess, id: string) {
+    await this.boardActor(access, id);
+    const scope = this.scope(access);
+    const grant = scope?.grantFor(id);
+    if (!this.host || !scope || !grant) throw unauthorized();
+    const row = this.index.list(scope.owner, true).find(e => e.project_id === id);
+    if (!row) throw stale();
+    const { candidate } = await this.folders.inspect(access.session, { path: row.path }, true);
+    const match = candidate && this.resolve(access, candidate);
+    if (!match || !this.index.match(scope.owner, match.binding)) throw stale();
+    const target = this.target(scope.owner, candidate!);
+    const status = this.host.status(target, access.session);
+    let tools = false;
+    try { await this.probe(grant, access.port); tools = true; } catch { /* report separately from HTTP availability */ }
+    const configured = await this.installed(access, match.binding, target).catch(() => false);
+    await this.boardActor(access, id);
+    return { service: true, identity: true, tools, configured, client_loaded: configured && tools && status.loaded,
+      orchestration: false };
+  }
+
+  private target(owner: IndexOwner, dir: Candidate) {
+    return bridgeTarget(this.state, dir.path, digest([owner, dir.path, dir.directory_id, dir.git_id]));
+  }
+
+  private async confirm(access: LocalAccess, folder: string, owner: IndexOwner, dir: Candidate,
+    data: Pick<Confirmation, 'snapshot' | 'setup' | 'projectId'>) {
+    const confirmation_id = randomUUID();
+    const ref: Confirmation = { ...data, session: access.session, folder, expires: this.clock().getTime() + 120000 };
+    if (this.host) {
+      try {
+        const target = this.target(owner, dir);
+        const plan = await this.folders.atGitRoot(access.session, folder, dir, d => bridgeFiles(d, target));
+        const row = data.projectId && this.index.list(owner, true).find(e => e.project_id === data.projectId);
+        const approved = !!row && row.bridge === digest(target.block) && !plan.files.length;
+        ref.bridge = { ...plan, target, approved };
+      } catch (error) {
+        if (error instanceof DomainError && error.code !== 'LOCAL_BRIDGE_CONFLICT') throw error;
+        // A conflicting client configuration must not block read-only use.
+      }
+    }
     if (this.confirmations.size >= 512) this.confirmations.delete(this.confirmations.keys().next().value!);
-    this.confirmations.set(id, { ...data, session: access.session, folder, expires: this.clock().getTime() + 120000 });
-    return id;
+    this.confirmations.set(confirmation_id, ref);
+    return { confirmation_id, bridge: !this.host ? undefined : ref.bridge
+      ? { approved: ref.bridge.approved, files: ref.bridge.files } : { conflict: true } };
   }
 
   async inspect(access: LocalAccess, input: unknown) {
@@ -144,11 +231,12 @@ export class LocalProjects {
       const plan = await this.folders.atGitRoot(access.session, preview.folder_id, candidate, d => setupFiles(d, config));
       const title = job?.title ?? preview.name.slice(0, 200).trim();
       const snapshot = digest([scope.owner, ruleKey(rule), folderKey(candidate)]);
-      const confirmation_id = this.confirm(access, preview.folder_id, { snapshot, setup: { ...plan, title, job, directoryId: candidate.directory_id } });
-      return { ...preview, confirmation_id, title, relative_path: relative(this.root, candidate.path) || '.', files: plan.files,
+      const confirmation = await this.confirm(access, preview.folder_id, scope.owner, candidate,
+        { snapshot, setup: { ...plan, title, job, directoryId: candidate.directory_id } });
+      return { ...preview, ...confirmation, title, relative_path: relative(this.root, candidate.path) || '.', files: plan.files,
         action: job ? 'resume_project' : 'create_project',
         guidance: preview.guidance + (job ? '已保存接入进度，将复用原请求。' : '尚未接入。确认后创建独立项目。') +
-          '生成本机连接和 HTTP 配置片段，检查服务端工具。不修改 Codex 设置或 AGENTS.md，不启动模型。' };
+          '生成本机连接和 HTTP 配置片段，检查服务端工具。不启动模型。' };
     }
     const resolved = this.resolve(access, candidate);
     if (!resolved) {
@@ -158,18 +246,22 @@ export class LocalProjects {
     if (recent.success && recent.data.recent_id !== binding.project_id) throw stale();
     const existing = this.index.match(owner, binding);
     const { title } = await this.project(owner, grant);
-    const confirmation_id = this.confirm(access, preview.folder_id, { projectId: binding.project_id, snapshot });
-    return { ...preview, confirmation_id, project_id: binding.project_id, title, relative_path: relative(this.root, binding.path) || '.',
+    const confirmation = await this.confirm(access, preview.folder_id, owner, candidate, { projectId: binding.project_id, snapshot });
+    return { ...preview, ...confirmation, project_id: binding.project_id, title, relative_path: relative(this.root, binding.path) || '.',
       action: existing ? 'open_existing' : 'associate_existing',
       guidance: preview.guidance + (existing ? '已匹配本机记录。' : '旧连接没有实例标识，请确认目录与项目一致后关联。') +
-        '只更新本机最近记录，不改写项目文件。客户端连接尚未核验。' };
+        '默认仅更新最近记录，不改写项目文件。' };
   }
 
   async open(access: LocalAccess, input: unknown) {
-    const { confirmation_id, request_id, title: name } = opening.parse(input);
+    const { confirmation_id, request_id, title: name, bridge } = opening.parse(input);
     const ref = this.confirmations.get(confirmation_id);
     if (!ref || ref.session !== access.session || ref.expires <= this.clock().getTime()) throw stale();
     if (name !== undefined && (!ref.setup || ref.setup.job)) throw new DomainError('VALIDATION_ERROR', '只有新项目可以指定显示名');
+    if (bridge && !ref.bridge) throw stale();
+    const installBridge = !!(bridge || ref.bridge?.approved);
+    if (ref.installBridge !== undefined && ref.installBridge !== installBridge) throw stale();
+    ref.installBridge = installBridge;
     if (ref.setup) {
       const title = displayName.parse(name ?? ref.setup.title);
       if (ref.requestId && (ref.requestId !== request_id || ref.setup.chosenTitle !== title)) throw stale();
@@ -177,6 +269,7 @@ export class LocalProjects {
       ref.setup.chosenTitle = title;
       if (!ref.projectId) return this.startSetup(access, confirmation_id, ref, ref.setup, request_id, title);
     }
+    if (ref.requestId === request_id && ref.result) return ref.result;
     if (!ref.projectId) throw stale();
     const scope = this.scope(access);
     const grant = scope?.grantFor(ref.projectId);
@@ -188,10 +281,24 @@ export class LocalProjects {
     // recording the request. Replays with another request ID must re-preview.
     if (!result || result.snapshot !== ref.snapshot || ref.expires <= this.clock().getTime() ||
         this.confirmations.get(confirmation_id) !== ref || (ref.requestId && ref.requestId !== request_id)) throw stale();
-    if (!ref.setup) this.index.remember(result.owner, result.binding, request_id, this.clock());
+    if (ref.installBridge && ref.bridge) {
+      const authorize = () => {
+        if (this.resolve(access, candidate!)?.snapshot !== ref.snapshot || ref.expires <= this.clock().getTime()) throw stale();
+      };
+      await this.probe(result.grant, access.port);
+      await this.writeBridge(access, ref, candidate!, authorize);
+      authorize();
+    }
+    if (!ref.setup) this.index.remember(result.owner, result.binding, request_id, this.clock(), undefined,
+      ref.installBridge ? digest(ref.bridge!.target.block) : undefined);
     ref.requestId = request_id;
     access.opened.set(ref.projectId, digest([result.owner, result.grant]));
-    return { project_id: ref.projectId, title, connection_status: 'client_unverified', ...(ref.setup ? { tools_checked: true } : {}) };
+    if (ref.installBridge) await this.activate(access, ref.bridge!.target, result.binding, result.grant);
+    const opened: Opened = { project_id: ref.projectId, title,
+      connection_status: ref.installBridge ? 'waiting_client' : 'client_unverified',
+      ...(ref.setup || ref.installBridge ? { tools_checked: true } : {}) };
+    ref.result = opened;
+    return opened;
   }
 
   private async startSetup(access: LocalAccess, id: string, ref: Confirmation, setup: Setup, requestId: string, title: string) {
@@ -224,6 +331,11 @@ export class LocalProjects {
     const previous = setup.job?.project_id ? localConnection(rule, setup.job.project_id, access.port) : undefined;
     const plan = await atRoot(previous);
     if (setup.directory !== plan.directory || digest(setup.files) !== digest(plan.files)) throw stale();
+    if (ref.installBridge && ref.bridge) {
+      const target = ref.bridge.target;
+      const files = await this.folders.atGitRoot(access.session, ref.folder, candidate, d => bridgeFiles(d, target));
+      if (files.snapshot !== ref.bridge.snapshot) throw stale();
+    }
     authorize();
     const pending = this.index.pending(owner, candidate);
     if (pending?.creation_id !== setup.job?.creation_id) throw stale();
@@ -246,10 +358,12 @@ export class LocalProjects {
       const config = localConnection(rule, projectId, access.port);
       await atRoot(config, true);
       stage = '项目和配置已保存，服务端工具尚未核验。请检查本机服务和 Agent 授权';
-      const current = authorize();
-      const probe = await probeSwitchboardServer({ serverUrl: config.server_url, token: this.token(current.rule.token_env_var) ?? '',
-        expectedRepo: rule.repo, expectedMember: rule.agent_member });
-      if (probe.account || probe.repo !== rule.repo || !probe.projects.some(p => p.id === projectId && p.state === 'active')) throw unauthorized();
+      authorize();
+      await this.probe(grant, access.port);
+      if (ref.installBridge) {
+        stage = '项目与连接已保存。请检查 .codex/config.toml 和 AGENTS.md 的内容及权限';
+        await this.writeBridge(access, ref, candidate, authorize);
+      }
       stage = '配置已保存、工具已核验。请检查目录和本机私有索引';
       const { title: actualTitle } = await this.project(owner, grant);
       if ((await atRoot(config)).files.length) throw stale();
@@ -258,11 +372,19 @@ export class LocalProjects {
       authorize();
       const binding: Binding = { path: checked.path, directory_id: checked.directory_id, git_id: checked.git_id, project_id: projectId,
         connection_version: config.version, fingerprint: digest(checked.connection), grant_fingerprint: digest(grant) };
-      this.index.remember(owner, binding, job.request_id, this.clock(), job.creation_id);
+      this.index.remember(owner, binding, job.request_id, this.clock(), job.creation_id,
+        ref.installBridge ? digest(ref.bridge!.target.block) : undefined);
       ref.projectId = projectId;
       ref.snapshot = digest([owner, binding, checked.configDigest, checked.git]);
       access.opened.set(projectId, digest([owner, grant]));
-      return { project_id: projectId, title: actualTitle, connection_status: 'client_unverified', tools_checked: true };
+      if (ref.installBridge) {
+        stage = '项目与配置已保存，桥接未启动。请检查本机私有目录及监听占用';
+        await this.activate(access, ref.bridge!.target, binding, grant);
+      }
+      const opened: Opened = { project_id: projectId, title: actualTitle,
+        connection_status: ref.installBridge ? 'waiting_client' : 'client_unverified', tools_checked: true };
+      ref.result = opened;
+      return opened;
     } catch (error) {
       this.confirmations.delete(id);
       if (error instanceof DomainError && (error.status === 403 || error.code === 'PROJECT_ARCHIVED')) throw error;

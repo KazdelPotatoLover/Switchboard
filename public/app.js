@@ -2259,7 +2259,7 @@ function renderOrchestrationDrawer(body) {
   body.append(statSec);
 }
 
-function renderDrawer() {
+async function renderDrawer() {
   const drawer = $("drawer");
   const layout = document.querySelector(".stage-layout");
   const canOpenWithoutProject = authMode === "accounts" && ["projects", "account"].includes(drawerState?.mode);
@@ -2312,7 +2312,10 @@ function renderDrawer() {
     if (folderSession) {
       const info = el('details', 'small muted');
       info.append(el('summary', '', '连接诊断'), el('p', '', '服务端授权范围（不是 Git 地址）：' + project.repo));
-      sec.append(el('p', '', '客户端连接尚未核验。请在本机检查现有配置和工具列表。'), info);
+      const bridgeStatus = folderProject ? await api('/api/v1/local/projects/' + folderProject + '/bridge').catch(() => null) : null;
+      const statusText = bridgeStatus?.client_loaded ? '客户端已加载桥接工具。' : bridgeStatus?.configured
+        ? '桥接已配置，等待客户端加载工具。' : '客户端连接尚未核验。请在本机检查现有配置和工具列表。';
+      sec.append(el('p', '', statusText), info);
     } else sec.append(el('p', 'small muted', '当前凭据绑定仓库：' + project.repo));
 
     const activeProj =
@@ -2331,7 +2334,7 @@ function renderDrawer() {
         "p",
         "small muted",
         folderProject
-          ? "首次接入生成的 .switchboard/codex-mcp.toml 是 HTTP 配置片段，不会自动启用本地桥接。请在可信客户端核对服务地址与凭据来源，并检查是否已加载 switchboard_begin_work。"
+          ? "本机桥接由受信服务端按项目启动；客户端只读取受管 stdio 配置，不继承令牌。请检查是否已加载 switchboard_begin_work。"
           : "在编程客户端配置 MCP 地址和各自的 Agent 令牌。客户端通过 model_name 上报模型名，未上报时画板会注明。",
       ),
     );
