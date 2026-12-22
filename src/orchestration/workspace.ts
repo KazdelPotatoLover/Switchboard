@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { normalize, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { buildSanitizedTestEnv, isPathWithinAllowedScopes, normalizeRepoRelativePath } from '../adapter/env.js';
 import type { TestCommandSpec } from './config.js';
@@ -357,9 +357,14 @@ export async function runApprovedTestCommands(params: {
     const truncated = combined.length > MAX_TEST_EXCERPT;
     const excerpt = truncated ? `${combined.slice(0, MAX_TEST_EXCERPT)}\n...[output truncated]` : combined;
     if (params.requireTapTests) {
-      const counts = (label:string) => combined.split('\n').filter(l => l.startsWith('# '+label+' '));
+      // Node 22 reports the script itself as a passing subtest when no tests
+      // register. A filename-only result is ambiguous, not acceptance evidence.
+      const lines = procRes.stdout.split('\n');
+      const script = spec.args.at(-1);
+      const counts = (label:string) => lines.filter(l => l.startsWith('# '+label+' '));
       const tests = counts('tests');
-      if (tests.length !== 1 || !/^# tests [1-9][0-9]*$/.test(tests[0]!) ||
+      if (!script || !lines.some(l => l.startsWith('# Subtest: ') && l !== '# Subtest: ' + normalize(script)) ||
+          tests.length !== 1 || !/^# tests [1-9][0-9]*$/.test(tests[0]!) ||
           counts('pass').length !== 1 || counts('pass')[0] !== tests[0]!.replace('tests','pass') ||
           ['fail','cancelled','skipped','todo'].some(label=>counts(label).length !== 1 || counts(label)[0] !== '# '+label+' 0')) {
         throw new Error('missing_or_skipped_tests');

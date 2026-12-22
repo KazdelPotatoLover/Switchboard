@@ -121,9 +121,13 @@ it('B08/B09: cancellation, stale fence, revoked scope, lost stop, second file an
   expect(git('branch','--list','codex/*')).toBe('');
 });
 
-it('B11: a skipped test cannot pass the rehearsal',async()=>{
-  writeFileSync(join(cwd,'check.js'),'require("node:test").skip("nothing",()=>{});');
-  git('add','check.js'); git('commit','-qm','skipped');
+it.each([
+  ['skipped', 'require("node:test").skip("nothing",()=>{});'],
+  ['empty', ''],
+  ['no registered tests', 'const a = require("node:assert");'],
+])('B11: %s cannot pass the rehearsal',async(_label,source)=>{
+  writeFileSync(join(cwd,'check.js'),source);
+  git('add','check.js'); git('commit','-qm','invalid acceptance');
   const input=trial();
   await stageProposal(input);
   const commands=['math.test.js','check.js'].map((path,i)=>({id:'check'+i,label:'test',command:'node',
