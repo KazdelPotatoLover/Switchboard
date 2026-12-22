@@ -674,18 +674,11 @@ export function createApp(options: AppOptions) {
     } else {
       actor = c.get('actor')!;
     }
-    const ifNoneMatch = c.req.header('if-none-match');
-    if (ifNoneMatch) {
-      const etag = await options.service.atlasFingerprint(actor, query.project_id);
-      c.header('ETag', etag);
-      if (ifNoneMatch === etag) return c.body(null, 304);
-      return c.json({ data: await options.service.execute(actor, 'switchboard_get_project', query), meta: { request_id: c.get('requestId') } });
-    }
-    const [etag, data] = await Promise.all([
-      options.service.atlasFingerprint(actor, query.project_id),
-      options.service.execute(actor, 'switchboard_get_project', query),
-    ]);
+    // Never cache an older snapshot under a fingerprint observed after it.
+    const etag = await options.service.atlasFingerprint(actor, query.project_id);
     c.header('ETag', etag);
+    if (c.req.header('if-none-match') === etag) return c.body(null, 304);
+    const data = await options.service.execute(actor, 'switchboard_get_project', query);
     return c.json({ data, meta: { request_id: c.get('requestId') } });
   });
 
@@ -724,8 +717,12 @@ export function createApp(options: AppOptions) {
   app.get('/api/v1/projects/:id/runs', async c => {
     const projectId = uuidSchema.parse(c.req.param('id'));
     const actor = await resolveProjectActor(c, projectId);
-    const runs = await listProjectRuns(options.service.db, actor, projectId);
-    return c.json({ data: { runs }, meta: { request_id: c.get('requestId') } });
+    if (Object.values(c.req.queries()).some(values => values.length !== 1)) {
+      throw new DomainError('VALIDATION_ERROR', 'Query parameters must occur once');
+    }
+    const query = z.object({ before: uuidSchema.optional(), change_id: uuidSchema.optional() }).strict().parse(c.req.query());
+    const data = await listProjectRuns(options.service.db, actor, projectId, query);
+    return c.json({ data, meta: { request_id: c.get('requestId') } });
   });
 
   app.get('/api/v1/projects/:id/runs/:runId', async c => {

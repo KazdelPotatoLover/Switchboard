@@ -85,6 +85,27 @@ try {
   assert.equal(board.stages[3].result, 'passed');
   assert.equal(board.stages[4].result, 'needs_input');
   assert.doesNotMatch(JSON.stringify(board), /request-only|仅供详情查看/);
+  const other = await service.execute(actor, 'switchboard_start_work', {
+    request_id: randomUUID(), goal_id: goal.id, title: '其他工作', agent_type: 'fixture',
+  }) as { change: t.Change };
+  await connection.db.insert(t.workflowRuns).values(Array.from({ length: 51 }, () => ({
+    ...run, id: randomUUID(), change_id: other.change.id, state: 'cancelled', waiting_reason: null,
+    started_at: '2026-02-01T00:00:00Z',
+  })));
+  const list = new URL('/api/v1/projects/' + goal.project_id + '/runs', page.url());
+  const first = (await (await page.request.get(list.href)).json()).data;
+  assert.equal(first.runs.length, 50);
+  assert.equal(first.next_cursor, first.runs.at(-1).id);
+  const older = (await (await page.request.get(list.href + '?before=' + first.next_cursor)).json()).data;
+  assert.equal(older.runs.length, 2);
+  assert.equal(older.runs.at(-1).id, run.id);
+  assert.equal(older.next_cursor, null);
+  assert.equal(new Set([...first.runs, ...older.runs].map(r => r.id)).size, 52);
+  const scoped = (await (await page.request.get(list.href + '?change_id=' + change.id)).json()).data;
+  assert.deepEqual(scoped.runs.map((r: { id: string }) => r.id), [run.id]);
+  assert.equal((await page.request.get(list.href + '?before=invalid')).status(), 400);
+  const refreshed = await page.request.get(response.url());
+  assert.equal((await refreshed.json()).data.changes.find((c: t.Change) => c.id === change.id).orchestration.id, run.id);
   console.log('✓ 单人画板：1 项工作、3 个模型、5 个阶段、10 次尝试');
 } finally {
   await browser?.close();

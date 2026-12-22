@@ -991,12 +991,18 @@ async function assertProjectScopeForRead(db: Database, actor: Actor, projectId: 
   if (!proj) throw new DomainError('PROJECT_NOT_FOUND', 'Project was not found', 404);
 }
 
-export async function listProjectRuns(db: Database, actor: Actor, projectId: string) {
+export async function listProjectRuns(db: Database, actor: Actor, projectId: string,
+  query: { before?: string; change_id?: string } = {}) {
   await assertProjectScopeForRead(db, actor, projectId);
-  const runs = await db.select().from(t.workflowRuns)
-    .where(eq(t.workflowRuns.project_id, projectId))
-    .orderBy(desc(t.workflowRuns.started_at), desc(t.workflowRuns.id))
-    .limit(50);
+  const r = t.workflowRuns;
+  const scope = and(eq(r.project_id, projectId), query.change_id ? eq(r.change_id, query.change_id) : undefined);
+  const [cursor] = query.before ? await db.select({ started: r.started_at, id: r.id })
+    .from(r).where(and(scope, eq(r.id, query.before))) : [];
+  if (query.before && !cursor) throw new DomainError('RUN_NOT_FOUND', 'Workflow run was not found', 404);
+  const page = await db.select().from(r).where(and(scope, cursor
+    ? sql`(${r.started_at}, ${r.id}) < (${cursor.started}::timestamptz, ${cursor.id}::uuid)` : undefined))
+    .orderBy(desc(r.started_at), desc(r.id)).limit(51);
+  const runs = page.slice(0, 50);
 
   const runIds = runs.map(r => r.id);
   const s = t.workflowSteps;
@@ -1018,7 +1024,7 @@ export async function listProjectRuns(db: Database, actor: Actor, projectId: str
     stepsByRun.set(s.run_id, arr);
   }
 
-  return runs.map(r => {
+  const items = runs.map(r => {
     const isInitiator = !actor.account || r.initiator_user_id === actor.account.user_id;
     const runSteps = stepsByRun.get(r.id) ?? [];
     const latestStep = runSteps[runSteps.length - 1] ?? null;
@@ -1068,6 +1074,7 @@ export async function listProjectRuns(db: Database, actor: Actor, projectId: str
       completed_at: r.completed_at,
     };
   });
+  return { runs: items, next_cursor: page.length > runs.length ? runs.at(-1)!.id : null };
 }
 
 export async function getProjectRunDetail(db: Database, actor: Actor, projectId: string, runId: string, ifNoneMatch?: string) {
@@ -1078,7 +1085,7 @@ export async function getProjectRunDetail(db: Database, actor: Actor, projectId:
   ));
   if (!run) throw new DomainError('RUN_NOT_FOUND', 'Workflow run was not found', 404);
 
-  if (actor.account && run.initiator_user_id && run.initiator_user_id !== actor.account.user_id) {
+  if (actor.account && run.initiator_user_id !== actor.account.user_id) {
     throw new DomainError('FORBIDDEN', 'Detailed workflow run reports are visible only to the initiating user', 403);
   }
 
@@ -1093,7 +1100,7 @@ export async function getProjectRunDetail(db: Database, actor: Actor, projectId:
   const [steps, events] = await Promise.all([
     db.select().from(t.workflowSteps)
       .where(and(eq(t.workflowSteps.project_id, projectId), eq(t.workflowSteps.run_id, runId)))
-      .orderBy(asc(t.workflowSteps.started_at), asc(t.workflowSteps.id)),
+      .orderBy(asc(t.workflowSteps.run_epoch), asc(t.workflowSteps.started_at), asc(t.workflowSteps.id)),
     db.select().from(t.workflowEvents)
       .where(and(eq(t.workflowEvents.project_id, projectId), eq(t.workflowEvents.run_id, runId)))
       .orderBy(asc(t.workflowEvents.run_epoch), asc(t.workflowEvents.seq)),
