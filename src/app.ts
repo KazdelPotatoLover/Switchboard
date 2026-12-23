@@ -20,6 +20,8 @@ import type { CollaborationService } from './domain/service.js';
 import { LocalFolders } from './local/folders.js';
 import type { SoloBridgeHost } from './local/bridge-host.js';
 import { LocalProjects, type LocalAccess } from './local/projects.js';
+import { adminQuery, actionInput, adminAction, listAdmin } from './domain/admin.js';
+import { lifecycle, lifecycleInput, type AdminScope } from './domain/lifecycle.js';
 import { handleMcp } from './mcp/server.js';
 
 export type AppOptions = {
@@ -832,6 +834,53 @@ export function createApp(options: AppOptions) {
     }
     return c.get('actor')!;
   };
+
+  const retention = z.coerce.number().int().min(1).max(3650).default(30).parse(process.env.SWITCHBOARD_TRASH_DAYS);
+  if (folders || projectAccess) {
+    const base = folders ? '/api/v1/local/admin' : '/api/v1/admin';
+    const scopeFor = (c: Context<AppEnvironment>): AdminScope => {
+      if (projectAccess) {
+        const { web } = requireAccountsMode(c);
+        return { member: web.user.username, userId: web.user.id };
+      }
+      const access = c.get('localAccess');
+      const { admin } = access.current();
+      const folder = uuidSchema.optional().parse(c.req.header('x-admin-folder'));
+      if (folder && !local) throw new DomainError('FORBIDDEN','目录未授权',403);
+      return { member: admin.member, repo: folder && local ? local.adminGrant(access, folder).grant.repo : admin.repo, folder };
+    };
+    app.get(base, async c => {
+      const scope = scopeFor(c);
+      const query = adminQuery.parse(c.req.query());
+      if (local && !scope.folder) {
+        scope.additional = local.adminFolders(c.get('localAccess')).filter(g => !g.recoveryOnly || query.view === 'trash');
+      }
+      const data = await listAdmin(options.service.db, scope, query);
+      return c.json({data,meta:{request_id:c.get('requestId')}});
+    });
+    app.post(base + '/lifecycle', async c => {
+      const body = lifecycleInput.parse(await c.req.json());
+      const scope = scopeFor(c);
+      if (local && !scope.folder && body.op === 'restore' && body.kind === 'project') {
+        const grants = local.adminFolders(c.get('localAccess')).filter(g => body.ids.includes(g.id) && g.repo !== scope.repo);
+        if (grants.length) {
+          if (body.ids.length !== 1) throw new DomainError('ADMIN_CONFLICT','请按授权目录分别恢复',409);
+          scope.repo = grants[0]!.repo;
+          scope.folder = grants[0]!.id;
+        }
+      }
+      const data = await lifecycle(options.service.db,scope,body,retention);
+      return c.json({data,meta:{request_id:c.get('requestId')}});
+    });
+    app.post(base + '/action', async c => {
+      const body = actionInput.parse(await c.req.json());
+      const scope = scopeFor(c);
+      const actor = projectAccess ? await projectAccess.resolveWebActorForProject(scope.userId!,uuidSchema.parse(body.project))
+        : { member:scope.member,repo:scope.repo!,role:'human' as const };
+      const data = await adminAction(options.service,scope,actor,body,clock);
+      return c.json({data,meta:{request_id:c.get('requestId')}});
+    });
+  }
 
   const projectReads = new Hono<AppEnvironment>();
   projectReads.get('/:id/runs', async c => {

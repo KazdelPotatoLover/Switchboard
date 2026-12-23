@@ -130,6 +130,26 @@ try {
   });
   await mcpP.close();
 
+  // Owners may recycle a project but old credentials must not revive on restore.
+  const consoleUrl = baseUrl + '/api/v1/admin';
+  const ownerHeaders = { 'X-CSRF-Token': (await (await page.request.get(baseUrl + '/api/v1/me')).json()).data.csrf_token };
+  const recycle = { kind:'project', ids:[projectPId] };
+  const lifecycle = async (data: Record<string,unknown>) => {
+    const res = await page.request.post(consoleUrl+'/lifecycle',{headers:ownerHeaders,data:{...recycle,...data}});
+    const json = await res.json();
+    assert.equal(res.status(),200,JSON.stringify(json.error));
+    return json.data;
+  };
+  const plan = await lifecycle({op:'preview'});
+  assert.equal(plan.effects[0].credentials,1);
+  await lifecycle({op:'delete',signature:plan.signature});
+  assert.equal((await page.request.get(baseUrl+'/api/v1/projects/'+projectPId)).status(),404);
+  const trash = (await (await page.request.get(consoleUrl+'?view=trash')).json()).data;
+  assert.equal(trash.total,1);
+  await lifecycle({op:'restore', groups:[trash.items[0].info.group]});
+  assert.equal((await page.request.get(baseUrl+'/api/v1/projects/'+projectPId)).status(),200);
+  assert.ok(!await projectAccess.authenticateAgentToken(pCred.token));
+
   // Alice refreshes S and sees SHARED_S_CANVAS_WORK and GPT-5
   await page.click('#refresh');
   await page.waitForFunction(() => document.querySelector('#canvas-a11y')?.textContent?.includes('SHARED_S_CANVAS_WORK'));
@@ -172,6 +192,12 @@ try {
   await page.waitForFunction(() => document.querySelector('#canvas-a11y')?.textContent?.includes('SHARED_S_CANVAS_WORK'));
   // As member (not owner), Edit Project button must be disabled!
   assert.equal(await page.locator('#edit-project').isDisabled(), true);
+  const memberHeaders = { 'X-CSRF-Token': (await (await page.request.get(baseUrl + '/api/v1/me')).json()).data.csrf_token };
+  assert.equal((await (await page.request.get(consoleUrl+'?view=task')).json()).data.total,0);
+  assert.equal((await page.request.post(consoleUrl+'/lifecycle',{headers:memberHeaders,
+    data:{op:'preview',kind:'project',ids:[projectSId]}})).status(),404);
+  assert.equal((await page.request.post(consoleUrl+'/action',{headers:memberHeaders,
+    data:{op:'clean',project:projectSId}})).status(),404);
 
   // Bob updates display name in「账号安全」drawer
   await page.click('#btn-account');

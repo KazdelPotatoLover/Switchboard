@@ -390,6 +390,36 @@ try {
   } finally { await client.close(); }
   await page.click('#drawer-close');
   console.log('✓ 客户端签发、HTTP 工具、项目约束、网页拒绝与撤销');
+  const localOrigin = { origin: endpoint.origin };
+  const localSession = async (request: typeof page.request) => {
+    const session = await (await request.get(endpoint.origin+'/api/v1/local/session',{headers:localOrigin})).json();
+    return { ...localOrigin,'X-CSRF-Token':session.data.csrf_token };
+  };
+  const rootHeaders = await localSession(page.request);
+  const adminUrl = endpoint.origin+'/api/v1/local/admin';
+  const issued = await page.request.post(endpoint.origin+'/api/v1/local/projects/'+id+'/clients',{
+    data:{name:'restoretest'},headers:rootHeaders,
+  });
+  assert(issued.ok());
+  const beforeDelete = (await issued.json()).data;
+  assert(beforeDelete.token);
+  const target = { kind:'project',ids:[id] };
+  const dirHeaders = { ...rootHeaders,'X-Admin-Folder':id };
+  const lifecycle = adminUrl+'/lifecycle';
+  const plan = (await (await page.request.post(lifecycle,{headers:dirHeaders,data:{...target,op:'preview'}})).json()).data;
+  assert(!plan.blocked);
+  assert((await page.request.post(lifecycle,{headers:dirHeaders,data:{...target,op:'delete',signature:plan.signature}})).ok());
+  const otherSession = await browser.newContext();
+  await otherSession.request.post(endpoint.origin+'/auth/login',{data:{token}});
+  const freshHeaders = await localSession(otherSession.request);
+  const removed = (await (await otherSession.request.get(adminUrl+'?view=trash',{headers:freshHeaders})).json()).data.items;
+  assert.equal(removed[0].id,id);
+  assert((await otherSession.request.post(lifecycle,{headers:freshHeaders,data:{...target,op:'restore',groups:[removed[0].info.group]}})).ok());
+  assert.equal((await otherSession.request.get(adminUrl+'?view=project&project='+id,{headers:freshHeaders})).status(),200);
+  assert.equal((await (await otherSession.request.get(adminUrl+'?view=project&project='+id,{headers:freshHeaders})).json()).data.total,0);
+  assert.equal((await page.request.post(endpoint.href,{headers:{Authorization:'Bearer '+beforeDelete.token},data:{}})).status(),401);
+  await otherSession.close();
+  console.log('✓ 授权目录跨会话恢复，不复活旧凭据，不向新会话开放活动项目');
   await open.click();
   await picker.getByRole('button', { name: '从最近列表移除 example/other' }).click();
   await picker.getByText('暂无最近项目').waitFor();

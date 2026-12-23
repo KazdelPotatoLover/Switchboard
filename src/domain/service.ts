@@ -256,11 +256,11 @@ export class CollaborationService {
       // In accounts mode, re-verify active user, membership, and credential inside the write transaction!
       if (actor.account) {
         const nowIso = this.clock().toISOString();
-        const [mem] = await db.select({ left_at: t.projectMemberships.left_at, user_status: t.users.status })
+        const [mem] = await db.select({ role: t.projectMemberships.role, left_at: t.projectMemberships.left_at, user_status: t.users.status })
           .from(t.projectMemberships)
           .innerJoin(t.users, eq(t.users.id, t.projectMemberships.user_id))
           .where(eq(t.projectMemberships.id, actor.account.membership_id));
-        if (!mem || mem.left_at !== null || mem.user_status !== 'active') {
+        if (!mem || mem.left_at !== null || mem.user_status !== 'active' || mem.role !== actor.account.project_role) {
           throw new DomainError('UNAUTHORIZED', 'Project membership is no longer active', 401);
         }
         if (actor.account.credential_id) {

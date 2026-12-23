@@ -335,6 +335,10 @@ export type RoutePermissionPolicy = {
 };
 
 export const HTTP_ROUTE_POLICIES: RoutePermissionPolicy[] = [
+  ...(['admin','local/admin'] as const).flatMap(prefix => ['', '/action', '/lifecycle'].map((suffix): RoutePermissionPolicy => ({
+    method:suffix?'POST':'GET', path:'/api/v1/'+prefix+suffix,auth:'web_cookie',csrfRequired:!!suffix || prefix==='local/admin',
+    allowedRoles:[prefix==='admin'?'project_owner':'local_admin'], notes:'Owner scope; account run controls require the initiating user',
+  }))),
   { method: 'GET', path: '/api/v1/local/session', auth: 'web_cookie', csrfRequired: false, allowedRoles: ['local_admin'], notes: 'Explicit loopback-only launcher, same-origin local administrator session only' },
   { method: 'GET', path: '/api/v1/local/folders', auth: 'web_cookie', csrfRequired: true, allowedRoles: ['local_admin'], notes: 'One level under the authorized root, session-bound references only' },
   { method: 'POST', path: '/api/v1/local/projects/inspect', auth: 'web_cookie', csrfRequired: true, allowedRoles: ['local_admin'], notes: 'Read-only local Git metadata preview; no project or credential writes' },
