@@ -118,9 +118,16 @@ try {
   assert.equal(preview.name, 'example');
   assert.equal(preview.kind, 'not_git');
   assert.deepEqual(await readdir(join(soloRoot, 'example')), []);
-  const panel = page.locator('#stage-board');
+  const panel = page.locator('#drawer #stage-board');
   const stages = panel.locator('[data-stage-id]');
-  assert.equal(await stages.count(), 5, '首屏应直接展示五个阶段');
+  const openWork = async (id=change.id) => {
+    await page.locator('[data-node-id="work:' + id + '"]').dispatchEvent('click');
+    await panel.waitFor();
+  };
+  assert.equal(await page.locator('#stage-board').count(),0,'未选择卡片时不应渲染阶段');
+  assert(await page.locator('#connection').isHidden());
+  await openWork();
+  assert.equal(await stages.count(), 5, '工作卡片详情展示该任务的五个阶段');
   assert.equal(details.length, 0);
   assert.match(await panel.innerText(), /3 个模型 · 5 个阶段 · 10 次尝试/);
   assert.match(await panel.innerText(), /命令通过/);
@@ -129,17 +136,90 @@ try {
   assert.match(await stages.first().innerText(), /重试 2 次/);
   assert.match(await stages.first().innerText(), /已修订/);
   assert.doesNotMatch(await panel.innerText(), /1\/1|已完成交付|request-only/);
+  await page.click('#drawer-close');
   await mkdir('.switchboard/screenshots', { recursive: true });
-  for (const width of [1440, 1024, 390]) {
-    await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
-    await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+  const paint = () => page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+  const pixel = () => page.locator('#flow-canvas').evaluate(node => (node as HTMLCanvasElement).getContext('2d')!.getImageData(5,5,1,1).data[0]!);
+  for (const width of [1440, 1024, 981, 980, 768, 721, 720, 561, 560, 320, 390]) {
+    await page.setViewportSize({ width, height: width <= 390 ? 844 : 900 });
+    await paint();
+    assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth && document.getElementById('workspace')!.scrollWidth<=innerWidth));
+    const canvas=await page.locator('#flow-canvas').boundingBox();
+    assert(canvas && canvas.height >= (width<=390 ? 675 : width<=720 ? 730 : 790),width+'px 画布高度不足');
+    assert(await page.locator('.topbar').evaluate(n=>n.scrollWidth<=n.clientWidth),width+'px 顶栏溢出');
+    assert(await page.locator('#drawer').isHidden());
+    await page.locator('#orch-badge',{hasText:'1'}).waitFor({state:'attached'});
+    await paint();
+    assert(await page.locator('#status-bar').evaluate(n=>n.scrollWidth<=n.clientWidth),'同一次阻塞不应重复挤占状态栏');
+    await page.mouse.move(0,0);
+    await page.screenshot({path:'.switchboard/screenshots/compact-'+width+'.png'});
+    const zoom=await page.locator('#zoom-level').innerText();
+    if (width===1440) {
+      // Click the actual right-hand card, not just its keyboard mirror.
+      await page.mouse.move(canvas.x+canvas.width/2+204,canvas.y+canvas.height/2-44);
+      await page.locator('#hover-tip').filter({hasText:change.title}).waitFor();
+      await page.mouse.down();
+      await page.mouse.up();
+      await panel.waitFor();
+      await page.mouse.move(0,0);
+    } else await openWork();
+    await paint();
+    assert.deepEqual(await page.locator('#flow-canvas').boundingBox(),canvas);
+    if (width===1440) {
+      const drawer=await page.locator('#drawer').boundingBox();
+      assert(drawer);
+      await page.mouse.move(drawer.x-50,canvas.y+canvas.height/2-44);
+      await page.locator('#hover-tip').filter({hasText:change.title}).waitFor();
+      await page.mouse.move(0,0);
+    }
     assert.ok(await panel.evaluate(e => e.scrollWidth <= e.clientWidth));
     const boxes = await stages.evaluateAll(nodes => nodes.map(n => n.getBoundingClientRect().toJSON()));
     for (let i = 1; i < boxes.length; i++) {
-      assert.ok(width <= 1024 ? boxes[i].top >= boxes[i - 1].bottom : boxes[i].left >= boxes[i - 1].right);
+      assert.ok(boxes[i].top >= boxes[i - 1].bottom);
     }
-    await page.screenshot({ path: '.switchboard/screenshots/solo-' + width + '.png' });
+    await page.screenshot({ path: '.switchboard/screenshots/card-' + width + '.png' });
+    const model=stages.locator('.stage-model[data-provider]').first();
+    const light=await model.evaluate(e=>getComputedStyle(e).color);
+    assert(await pixel()>180);
+    await page.getByRole('button',{name:'暗色',exact:true}).click();
+    await page.mouse.move(0,0);
+    await paint();
+    assert(await pixel()<85);
+    assert.notEqual(await model.evaluate(e=>getComputedStyle(e).color),light);
+    assert.equal(await page.locator('#zoom-level').innerText(),zoom);
+    await page.screenshot({ path: '.switchboard/screenshots/card-' + width + '-dark.png' });
+    await page.click('#drawer-close');
+    await page.mouse.move(0,0);
+    await paint();
+    assert.deepEqual(await page.locator('#flow-canvas').boundingBox(),canvas);
+    await page.screenshot({path:'.switchboard/screenshots/compact-'+width+'-dark.png'});
+    await page.getByRole('button',{name:'亮色',exact:true}).click();
+    await page.mouse.move(0,0);
+    await paint();
   }
+  assert.equal(details.length,0,'打开卡片不应预取受限报告');
+  // The installed service may not expose the optional decision-card module yet.
+  const legacy = await page.context().newPage();
+  const optionalModules: string[] = [];
+  legacy.on('request', r => { if (new URL(r.url()).pathname === '/decision-card.js') optionalModules.push(r.url()); });
+  legacy.on('pageerror', error => errors.push(error.message));
+  await legacy.route('**/auth/mode', async route => {
+    const response = await route.fetch();
+    const json = await response.json();
+    delete json.data.decision_cards;
+    await route.fulfill({ response, json });
+  });
+  await legacy.setViewportSize({width:320,height:844});
+  await legacy.goto(page.url());
+  await legacy.locator('#status-bar button.warn').waitFor();
+  assert(await legacy.locator('#status-bar').evaluate(n=>n.scrollWidth<=n.clientWidth));
+  await legacy.locator('[data-node-id="work:'+change.id+'"]').dispatchEvent('click');
+  await legacy.locator('#drawer #stage-board').getByText(/缺少历史证据/).waitFor();
+  await legacy.getByRole('button',{name:'查看执行历史'}).click();
+  await legacy.locator('.orch-step-card').first().waitFor();
+  assert.deepEqual(optionalModules, [], '旧服务不应加载可选决策模块');
+  await legacy.close();
+  await openWork();
   for (const model of [neon, hydrogen]) {
     await page.selectOption('#filter-member', 'model:' + model);
     assert.equal(await stages.count(), 5);
@@ -150,10 +230,17 @@ try {
   assert.equal(await page.locator('.orch-step-card').count(), 4);
   assert.match(await page.locator('#drawer-body').innerText(), /session_timeout/);
   assert.equal(details.length, 1);
-  await page.click('#drawer-close');
+  await page.getByRole('button',{name:'返回工作详情'}).click();
+  assert(await stages.first().evaluate(b=>b===document.activeElement));
   await panel.getByRole('button', { name: '查看执行历史' }).click();
   await page.locator('.orch-step-card').first().waitFor();
   assert.equal(await page.locator('.orch-step-card').count(), 10);
+  for (const mode of ['dark','light']) {
+    await page.locator('.topbar [data-theme-choice="'+mode+'"]').click();
+    await page.mouse.move(0,0);
+    await paint();
+    await page.screenshot({path:'.switchboard/screenshots/history-390'+(mode==='dark'?'-dark':'')+'.png'});
+  }
   const reply = page.getByRole('button', { name: '查看处理方式' });
   await reply.click();
   const dialog = page.locator('dialog.run-decision');
@@ -215,6 +302,7 @@ try {
   assert.equal((await refreshed.json()).data.changes.find((c: t.Change) => c.id === change.id).orchestration.id, run.id);
   await page.click('#refresh');
   await page.locator('#orch-badge', { hasText: '50+' }).waitFor({state:'attached'});
+  await openWork();
   await stages.last().click();
   await page.locator('.orch-step-card').first().waitFor();
   assert.equal(details.at(-1), list.href + '/' + run.id);
@@ -241,6 +329,7 @@ try {
     await check;
   };
   await page.selectOption('#filter-member', '');
+  await openWork();
   await updateModel(updated, false);
   await stages.filter({ hasText: '模型待确认' }).waitFor();
   assert.ok(!(await panel.innerText()).includes(updated));
@@ -282,6 +371,7 @@ try {
     await held;
     try { await route.fulfill({ response: result }); } finally { finished(); }
   }, { times: 1 });
+  await openWork();
   await stages.first().click();
   await pending;
   await page.selectOption('#project-select', empty.id);
@@ -309,21 +399,25 @@ try {
   })));
   const atScale = details.length;
   await page.click('#refresh');
-  await panel.locator('.stage-row').nth(99).waitFor({ state: 'attached' });
+  await page.locator('[data-node-id^="work:"]').nth(99).waitFor({ state: 'attached' });
   assert.equal(details.length, atScale);
-  assert.equal(await panel.locator('[aria-expanded=true]').count(), 1);
-  const paint = () => page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+  assert.equal(await page.locator('#stage-board').count(),0);
+  await paint();
+  const fittedZoom = await page.locator('#zoom-level').innerText();
   await page.click('#zoom-in');
   // The zoom label is committed by the canvas paint, not by the click handler.
   await paint();
   const zoom = await page.locator('#zoom-level').innerText();
-  await panel.getByRole('button', { name: /独立任务 0 / }).click();
+  assert(parseInt(zoom, 10) > parseInt(fittedZoom, 10), '手动放大后应更新缩放比例');
+  await openWork(batch[0]!.id);
   await panel.getByText('尚无执行步骤').waitFor();
+  await paint();
   assert.equal(await page.locator('#zoom-level').innerText(), zoom);
-  assert.ok(await panel.evaluate(e => {
-    const rows = [...e.querySelectorAll('.stage-row')].map(n => n.getBoundingClientRect());
-    return e.scrollWidth <= e.clientWidth && rows.every((r, i) => !i || r.top >= rows[i - 1]!.bottom);
-  }));
+  assert.ok(await panel.evaluate(e=>e.scrollWidth<=e.clientWidth));
+  assert.equal(await panel.locator('.stage-branch').count(),0,'工作卡片不展示无关运行');
+  await page.click('#drawer-close');
+  await paint();
+  assert.equal(await page.locator('#zoom-level').innerText(), zoom);
 
   const parent = runs[1]!;
   await connection.db.update(t.workflowRuns).set({ template: 'parallel_split' }).where(eq(t.workflowRuns.id, parent.id));
@@ -339,7 +433,9 @@ try {
   await page.click('#refresh');
   await page.locator('#filter-member option[value="model:api-model"]').waitFor({ state: 'attached' });
   await page.selectOption('#filter-member', 'model:api-model');
-  assert.equal(await panel.locator('.stage-row').count(), 3, '筛选并行步骤时保留主任务和同次运行上下文');
+  assert.equal(await page.locator('[data-node-id^="work:"]').count(), 3, '筛选并行步骤时保留主任务和同次运行上下文');
+  await openWork(batch[1]!.id);
+  assert.equal(await panel.locator('.stage-branch').count(),2);
   await panel.getByRole('button', { name: /并行分支 api/ }).click();
   assert.match(await panel.innerText(), /已集成/);
   await stages.first().click();

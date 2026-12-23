@@ -279,13 +279,15 @@ try {
   await page.fill('#login-password', 'StrongPassword#456');
   await page.click('#account-login-form button.primary');
   await page.waitForSelector('#workspace:not([hidden])');
-  const publicStage = page.locator('#stage-board [data-stage-id]').first();
+  await page.locator('[data-node-id="work:'+work.change.id+'"]').dispatchEvent('click');
+  const publicStage = page.locator('#drawer #stage-board [data-stage-id]').first();
   await publicStage.click();
   await page.locator('#drawer-body .notice-box.warn').waitFor();
   assert.match(await page.locator('#drawer-body').innerText(), /仅对发起人可见/);
   assert.equal(await page.locator('.orch-step-card').count(), 0);
-  await page.click('#drawer-close');
+  await page.keyboard.press('Escape');
   assert.ok(await publicStage.isVisible());
+  await page.click('#drawer-close');
   await page.click('#menu');
   await page.click('#btn-orchestration');
   await page.waitForSelector('.orch-run-card');

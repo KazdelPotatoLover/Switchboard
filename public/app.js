@@ -193,7 +193,6 @@ let orchestrationStatsData = null;
 let selectedOrchRunId = "";
 let orchSubtab = "runs";
 let orchRequest = 0;
-let expandedWork = null;
 
 let project = null;
 let selectedProject = "";
@@ -353,9 +352,7 @@ function clearSession() {
   if ($("orch-badge")) $("orch-badge").textContent = "0";
   project = null;
   selectedProject = "";
-  expandedWork = null;
-  $("stage-board").replaceChildren();
-  $("stage-board").hidden = true;
+  $('connection').textContent = '';
   lastAtlasEtag = "";
   drawerState = null;
   currentGraph = { placed: [], edges: [], width: 400, height: 260, nodeW: 280 };
@@ -463,7 +460,7 @@ function paintNow() {
     tx,
     ty,
     zoom,
-    selectedId: drawerState?.mode === "node" ? drawerState.nodeId : null,
+    selectedId: drawerState?.nodeId ?? null,
     hoveredId: hoveredNodeId,
     highlightIds: searchHighlightIds,
     statusLabels,
@@ -503,7 +500,7 @@ function graphSignature(atlas, findings) {
     sp: selectedProject,
     fm: filterIdentity,
     fmod: filterModule,
-    sel: drawerState?.mode === "node" ? drawerState.nodeId : "",
+    sel: drawerState?.nodeId ?? '',
     g: (atlas?.goals ?? []).map((g) => `${g.id}:${g.model_name}:${g.version}:${g.progress}:${g.plan_state}`),
     c: (atlas?.changes ?? []).map((c) => `${c.id}:${c.model_name}:${c.version}:${c.status}:${c.claim?.member ?? ""}:${c.claim_state ?? ""}:${c.waiting_for_coordination ? 1 : 0}:${(c.likely_scope ?? []).join(",")}`),
     r: (atlas?.collaboration?.relations ?? []).map((r) => `${r.id}:${r.status}:${r.stale ? 1 : 0}`),
@@ -531,7 +528,19 @@ function fitCanvas() {
   ({ zoom, tx, ty } = fitGraph(currentGraph, w, h));
   minZoom = Math.min(0.25, zoom);
   movedByUser = false;
+  keepSelectedVisible();
   paintImmediate();
+}
+
+// Slide the fitted graph just far enough to clear the inspector. Never change manual zoom/pan.
+function keepSelectedVisible() {
+  const node = nodeById.get(drawerState?.nodeId);
+  const drawer = $('drawer');
+  if (!node || drawer.hidden || movedByUser) return;
+  const right = drawer.getBoundingClientRect().left - $('graph-wrap').getBoundingClientRect().left - 20;
+  const width = currentGraph.nodeW * zoom;
+  if (right < width + 16) return; // On phones the inspector is a full-width overlay.
+  tx = Math.min(tx, right - node.x * zoom - width);
 }
 
 function zoomBy(factor, cx, cy) {
@@ -666,59 +675,45 @@ function stageButton(work, stage) {
   return button;
 }
 
-function renderStageBoard(nodes) {
-  const panel = $('stage-board');
-  const rows = nodes.filter(n => n.kind === 'work' && n.ref.orchestration?.stages)
-    .sort((a, b) => Date.parse(b.ref.orchestration.updated_at) - Date.parse(a.ref.orchestration.updated_at));
-  const previousFocus = panel.contains(document.activeElement) ? document.activeElement.dataset : null;
-  panel.hidden = !rows.length;
-  panel.replaceChildren();
-  const expanded = expandedWork === '' ? null : rows.find(n => n.id === expandedWork) ??
-    rows.find(n => n.stages.length && !['completed', 'cancelled', 'failed'].includes(n.ref.orchestration.state)) ??
-    rows.find(n => n.stages.length) ?? rows[0];
-  for (const node of rows) {
-    const work = node.ref, run = work.orchestration;
-    const open = node === expanded;
-    const row = el('article', 'stage-row');
-    const head = el('button', 'stage-toggle');
-    head.dataset.workId = node.id;
-    head.setAttribute('aria-expanded', String(open));
-    const count = node.stages.reduce((sum, s) => sum + s.attempts, 0);
-    const summary = run.verified_model_count + ' 个模型 · ' + node.stages.length + ' 个阶段 · ' + count + ' 次尝试';
-    const names = run.participants.map(p => p.model).join('、');
-    const state = run.reconnecting ? '重连中' : run.integrated ? '已集成' :
-      run.subtask_id && run.state === 'completed' ? '子任务已完成' : orchStateLabels[run.state] ?? statusLabels[run.state] ?? run.state;
-    if (run.subtask_id) row.classList.add('stage-branch');
-    head.append(el('strong', '', (open ? '▾ ' : '▸ ') + work.title + (run.subtask_id ? ' · ' + run.subtask_id : '')),
-      el('span', 'stage-summary', open ? summary : names || '尚无已核实模型'), el('span', 'badge', state));
-    head.title = work.title + ' · ' + names + ' · ' + summary;
-    head.addEventListener('click', () => {
-      expandedWork = open ? '' : node.id;
-      renderStageBoard(nodes);
-    });
-    row.append(head);
-    if (open) {
-      const track = el('div', 'stage-track');
-      for (const stage of node.stages) track.append(stageButton(work, stage));
-      if (!node.stages.length) track.append(el('span', 'muted', '尚无执行步骤'));
-      const foot = el('div', 'stage-foot');
-      if (run.state === 'waiting_input') {
-        const reason = run.notice === '缺少历史证据' ? '缺少历史证据，无法核实全过程' : run.notice ?? '等待补充信息';
-        foot.append(el('span', 'stage-wait', reason + ' · 发起人可回到原编程对话核对并继续'));
-      } else if (run.notice) foot.append(el('span', 'stage-wait', run.notice));
-      if (run.candidate_sha) foot.append(el('code', '', '候选 ' + run.candidate_sha.slice(0, 7)));
-      const history = el('button', 'link-btn', '查看执行历史');
-      history.dataset.historyId = node.id;
-      history.addEventListener('click', () => openStage(work, null, history));
-      foot.append(history);
-      row.append(track, foot);
+// Only the selected card needs a timeline. Its public summary never fetches a private report.
+function renderWorkStages(node) {
+  const work = node.ref, run = work.orchestration;
+  const panel = el('section', 'drawer-section');
+  panel.id = 'stage-board';
+  panel.setAttribute('aria-label', '工作执行阶段');
+  const head = el('div', 'stage-heading');
+  const state = run.reconnecting ? '重连中' : run.integrated ? '已集成' :
+    run.subtask_id && run.state === 'completed' ? '子任务已完成' : orchStateLabels[run.state] ?? statusLabels[run.state] ?? run.state;
+  head.append(el('strong', '', '执行阶段'), el('span', 'badge ' + run.state, state));
+  const count = node.stages.reduce((sum, s) => sum + s.attempts, 0);
+  const summary = run.verified_model_count + ' 个模型 · ' + node.stages.length + ' 个阶段 · ' + count + ' 次尝试';
+  panel.append(head, el('div', 'small muted', summary));
+  const track = el('div', 'stage-track');
+  for (const stage of node.stages) track.append(stageButton(work, stage));
+  if (!node.stages.length) track.append(el('span', 'muted', '尚无执行步骤'));
+  panel.append(track);
+  if (run.state === 'waiting_input') {
+    const reason = run.notice === '缺少历史证据' ? '缺少历史证据，无法核实全过程' : run.notice ?? '等待补充信息';
+    panel.append(el('div', 'stage-wait', reason + (decisionCards ? '' : ' · 发起人可回原编程对话核对')));
+  } else if (run.notice) panel.append(el('div', 'stage-wait', run.notice));
+  const foot = el('div', 'stage-foot');
+  if (run.candidate_sha) foot.append(el('code', '', '候选 ' + run.candidate_sha.slice(0, 7)));
+  const history = el('button', 'link-btn', '查看执行历史');
+  history.dataset.historyId = node.id;
+  history.addEventListener('click', () => openStage(work, null, history));
+  foot.append(history);
+  panel.append(foot);
+  const related = currentGraph.placed.filter(n => n.kind === 'work' && n.id !== node.id &&
+    n.ref.project_id === work.project_id && n.ref.orchestration?.id === run.id);
+  if (related.length) {
+    panel.append(el('h3', '', '同次运行'));
+    for (const other of related) {
+      const branch = el('button', 'stage-branch ghost', other.ref.title);
+      branch.addEventListener('click', () => selectNode(other.id));
+      panel.append(branch);
     }
-    panel.append(row);
   }
-  if (previousFocus) {
-    const [key, value] = Object.entries(previousFocus)[0] ?? [];
-    if (key) [...panel.querySelectorAll('button')].find(b => b.dataset[key] === value)?.focus({ preventScroll: true });
-  }
+  return panel;
 }
 
 function renderCanvas(force = false) {
@@ -740,10 +735,9 @@ function renderCanvas(force = false) {
     filterModel: filterIdentity.startsWith("model:") ? filterIdentity.slice(6) : "",
     filterMember: filterIdentity.startsWith("member:") ? filterIdentity.slice(7) : "",
     filterModule,
-    selectedNodeId: drawerState?.mode === "node" ? drawerState.nodeId : null,
+    selectedNodeId: drawerState?.nodeId ?? null,
   });
   lastBuiltFileStats = built.fileStats ?? [];
-  renderStageBoard(built.nodes);
   currentGraph = layoutCollaborationGraph(built);
   nodeById = new Map(currentGraph.placed.map((n) => [n.id, n]));
   updateSearchHighlights(false);
@@ -871,12 +865,15 @@ function renderStatusBar() {
   const negotiating = project.summary.negotiating_decisions ?? 0;
 
   bar.append(el("span", "status-chip", `进行中 ${project.summary.active_changes} · 完成 ${project.summary.completed_changes}`));
-  for (const c of project.changes) {
-    if (c.orchestration?.notice) bar.append(el('span','status-chip warn',c.title+' · '+c.orchestration.notice));
-  }
   const waitingRuns = (orchestrationRunsData?.runs ?? []).filter(
     run => run.project_id === activeOrchestrationProjectId() && run.state === "waiting_input",
   );
+  const waitingIds = new Set(waitingRuns.map(run => run.id));
+  const notices = new Set();
+  for (const { orchestration: run } of project.changes) {
+    if (run?.notice && !(run.state === 'waiting_input' && waitingIds.has(run.id))) notices.add(run.notice);
+  }
+  for (const notice of notices) bar.append(el('span','status-chip warn',notice));
   if (waitingRuns.length) {
     const first = waitingRuns[0];
     const phase = orchestrationNotice(first) ?? orchStateLabels[first.current_step?.phase];
@@ -1011,9 +1008,15 @@ function renderTopbar() {
 
 function selectNode(nodeId) {
   drawerState = { mode: "node", nodeId };
+  $('hover-tip').hidden = true;
+  hoveredNodeId = null;
   renderTopbar();
   renderCanvas();
   renderDrawer();
+  keepSelectedVisible();
+  schedulePaint();
+  $('drawer-body').scrollTop = 0;
+  $('drawer-close').focus({ preventScroll: true });
 }
 
 function openDrawer(next) {
@@ -1021,9 +1024,11 @@ function openDrawer(next) {
     closeDrawer();
     return;
   }
+  const fromCard = Boolean(drawerState?.nodeId);
   drawerState = next;
   renderTopbar();
-  schedulePaint();
+  if (fromCard) renderCanvas();
+  else schedulePaint();
   renderDrawer();
   if (authMode === "accounts") {
     if (next.mode === "members" && selectedProject) void loadProjectMembers(selectedProject);
@@ -1036,15 +1041,17 @@ function openDrawer(next) {
 
 function closeDrawer() {
   $('drawer-body').querySelector('.local-clients')?.remove();
-  const trigger = drawerState?.trigger;
-  const wasNode = drawerState?.mode === "node";
+  const wasNode = drawerState?.mode === 'node' || drawerState?.mode === 'stage';
   drawerState = null;
   renderTopbar();
   if (wasNode) renderCanvas();
   else schedulePaint();
   $("drawer").hidden = true;
   document.querySelector(".stage-layout")?.classList.remove("drawer-open");
-  trigger?.focus({ preventScroll: true });
+  if (wasNode) {
+    $('drawer-body').replaceChildren();
+    $('graph-wrap').focus({ preventScroll: true });
+  }
 }
 
 async function copyText(text, successMsg) {
@@ -1785,8 +1792,8 @@ function formatDurationMs(ms) {
 }
 
 function openStage(work, stage, trigger) {
-  expandedWork = 'work:' + work.id;
-  const view = { mode: 'stage', projectId: work.project_id, workId: work.id, runId: work.orchestration.id, stage, trigger,
+  const view = { mode: 'stage', nodeId: 'work:' + work.id, projectId: work.project_id, workId: work.id,
+    runId: work.orchestration.id, stage, returnFocus: { ...trigger.dataset },
     title: work.title, revision: work.orchestration.revision, report: { loading: true } };
   drawerState = view;
   renderTopbar();
@@ -1794,6 +1801,22 @@ function openStage(work, stage, trigger) {
   $('drawer-body').scrollTop = 0;
   $('drawer-close').focus();
   void loadStage(view);
+}
+
+function backToWork() {
+  const { nodeId, returnFocus } = drawerState;
+  if (!nodeById.has(nodeId)) return closeDrawer();
+  selectNode(nodeId);
+  restoreStageFocus(returnFocus);
+}
+
+function restoreStageFocus(target) {
+  if (!target) return;
+  const key = target.stageId ? 'stageId' : 'historyId';
+  const buttons = document.querySelectorAll('#stage-board button');
+  const button = [...buttons].find(b => b.dataset[key] === target[key]);
+  button?.focus({ preventScroll: true });
+  button?.scrollIntoView({ block: 'nearest' });
 }
 
 async function loadStage(view) {
@@ -2432,6 +2455,7 @@ async function renderDrawer() {
   drawer.hidden = false;
   layout?.classList.add("drawer-open");
   const body = $("drawer-body");
+  const focusedStage = document.activeElement.closest('#stage-board [data-stage-id], #stage-board [data-history-id]')?.dataset;
   body.replaceChildren();
 
   if (authMode === "accounts" && drawerState.mode === "projects") {
@@ -2448,6 +2472,9 @@ async function renderDrawer() {
   }
   if (drawerState.mode === 'stage') {
     $('drawer-title').textContent = drawerState.title;
+    const back = el('button', 'ghost stage-back', '← 返回工作详情');
+    back.addEventListener('click', backToWork);
+    body.append(back);
     renderRunDetail(body, drawerState.report, drawerState.stage);
     return;
   }
@@ -2723,11 +2750,15 @@ async function renderDrawer() {
   const g = project.goals.find((item) => item.id === c.goal_id);
   const overlapFiles = new Set(computeCollisions(project.changes).map((o) => o.file));
   $("drawer-title").textContent = c.title;
+  if (c.orchestration?.stages) {
+    body.append(renderWorkStages(node));
+    restoreStageFocus(focusedStage);
+  }
 
   const headSec = el("section", "drawer-section");
   const badges = el("div", "badge-row");
   const statusKey = c.orchestration?.reconnecting ? 'reconnecting' : c.orchestration?.state ?? ((c.waiting_for_coordination ?? c.waiting_for_decision) ? "waiting" : c.status);
-  badges.append(el("span", `badge ${statusKey}`, statusLabels[statusKey] ?? statusKey));
+  if (!c.orchestration?.stages) badges.append(el("span", `badge ${statusKey}`, statusLabels[statusKey] ?? statusKey));
   const source = c.orchestration?.model_source;
   const prefix = source === 'last_verified' ? '最近确认 · ' : source === 'current_verified' ? '当前 · ' :
     !c.orchestration && c.model_name ? '客户端上报 · ' : '';
@@ -2934,10 +2965,8 @@ async function selectProject(id, fromFolder = false) {
     folderProject = fromFolder ? id : '';
     project = null;
     findingData = null;
-    $('stage-board').replaceChildren();
     lastGraphSignature = '';
   }
-  expandedWork = null;
   if (drawerState?.mode === 'stage') closeDrawer();
   selectedProject = id;
   setProjectHash(id);
@@ -2962,7 +2991,7 @@ async function selectProject(id, fromFolder = false) {
   if (issuedTokenBanner && issuedTokenBanner.projectId !== id) issuedTokenBanner = null;
   fittedOnce = false;
   movedByUser = false;
-  if (drawerState?.mode === "node") drawerState = null;
+  if (drawerState?.mode === 'node') closeDrawer();
   document.querySelector(".stage-layout").hidden = true;
   await refresh();
 }
@@ -3028,7 +3057,6 @@ async function refreshAccounts(silent = false) {
       if (drawerState?.mode === 'stage' || drawerState?.mode === 'orchestration') closeDrawer();
       orchestrationDetailData = orchestrationRunsData = orchestrationStatsData = null;
       orchRequest++;
-      expandedWork = null;
       selectedProject = "";
       lastAtlasEtag = "";
       project = null;
@@ -3375,7 +3403,8 @@ function toggleFull() {
 window.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
     if (e.defaultPrevented || document.querySelector('dialog[open]')) return;
-    if (isFull) toggleFull();
+    if (drawerState?.mode === 'stage') backToWork();
+    else if (isFull) toggleFull();
     else if (drawerState) closeDrawer();
   }
 });
@@ -3411,12 +3440,14 @@ $("filter-member").addEventListener("change", (e) => {
   filterIdentity = e.target.value;
   movedByUser = false;
   renderCanvas(true);
+  if (drawerState?.mode === 'node') renderDrawer();
   renderStatusBar();
 });
 $("filter-module").addEventListener("change", (e) => {
   filterModule = e.target.value;
   movedByUser = false;
   renderCanvas(true);
+  if (drawerState?.mode === 'node') renderDrawer();
   renderStatusBar();
 });
 $("clear-filters").addEventListener("click", () => {
@@ -3428,6 +3459,7 @@ $("clear-filters").addEventListener("click", () => {
   $("filter-module").value = "";
   movedByUser = false;
   renderCanvas(true);
+  if (drawerState?.mode === 'node') renderDrawer();
   renderStatusBar();
 });
 document.querySelectorAll("[data-drawer]").forEach((btn) =>
