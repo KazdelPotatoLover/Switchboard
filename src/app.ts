@@ -1,5 +1,6 @@
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { readdirSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
+import { migrationFiles } from './db/migrate.js';
 import { resolve } from 'node:path';
 import { eq, sql } from 'drizzle-orm';
 import { Hono, type Context, type MiddlewareHandler } from 'hono';
@@ -135,7 +136,7 @@ export function createApp(options: AppOptions) {
   app.get('/ready', async c => {
     try {
       await options.service.db.execute(sql`SELECT 1`);
-      const expectedMigrations = readdirSync(resolve('migrations')).filter(f => /^\d+_.+\.sql$/.test(f)).length;
+      const expectedMigrations = migrationFiles().length;
       const applied = await options.service.db.execute<{ c: number }>(sql`SELECT count(*)::int AS c FROM schema_migrations`);
       const appliedCount = Number(applied[0]?.c ?? 0);
       if (appliedCount < expectedMigrations) {

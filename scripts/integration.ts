@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { readdirSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import postgres from 'postgres';
 import { serve } from '@hono/node-server';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -8,7 +8,7 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { inArray } from 'drizzle-orm';
 import { createApp } from '../src/app.js';
 import { connectDatabase } from '../src/db/client.js';
-import { migrate } from '../src/db/migrate.js';
+import { migrate, migrationFiles } from '../src/db/migrate.js';
 import * as t from '../src/db/schema.js';
 import { CollaborationService } from '../src/domain/service.js';
 import type { Credential } from '../src/config.js';
@@ -37,7 +37,7 @@ try {
   assert.equal(upgraded[0]?.review_round, 1);
   assert.equal(upgraded[0]?.review_epoch, 1);
   assert.equal((await connection.client`SELECT status FROM decisions WHERE id = ${legacyResolved}`)[0]?.status, 'human_resolved');
-  const migrationCount = readdirSync('migrations').filter(f => /^\d+_.+\.sql$/.test(f)).length;
+  const migrationCount = migrationFiles().length;
   assert.equal((await connection.client`SELECT * FROM schema_migrations`).length, migrationCount);
   assert.equal((await connection.client`SELECT * FROM domain_events WHERE action = 'decision.coordination_migrated'`).length, 1);
   console.log('✓ Real legacy schema upgrades pending decisions once and preserves historical human resolutions');
