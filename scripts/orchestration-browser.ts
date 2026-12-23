@@ -272,6 +272,7 @@ try {
   await page.waitForSelector('.orch-run-card');
 
   // 2. Logout and sign in as Bob: verify privacy notice on Alice's detailed run report
+  await page.click('#menu');
   await page.click('#logout');
   await page.waitForSelector('#login-screen:not([hidden])');
   await page.fill('#login-username', 'bob');
@@ -285,6 +286,7 @@ try {
   assert.equal(await page.locator('.orch-step-card').count(), 0);
   await page.click('#drawer-close');
   assert.ok(await publicStage.isVisible());
+  await page.click('#menu');
   await page.click('#btn-orchestration');
   await page.waitForSelector('.orch-run-card');
   await page.waitForSelector('.notice-box.warn');

@@ -5,18 +5,19 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Switchboard · 协作画板</title>
     <link rel="stylesheet" href="/style.css" />
-    <script type="module" src="/app.js"></script>
+    <script type="module" blocking="render" src="/app.js"></script>
   </head>
   <body>
     <div id="login-screen" class="login-screen" hidden>
       <header class="login-header">
-        <span class="brand"><span class="brand-mark">↗</span>Switchboard<span class="version">CANVAS</span></span>
+        <span class="brand"><span class="brand-mark" aria-hidden="true">S</span>Switchboard</span>
+        <div class="theme-picker" role="group" aria-label="外观主题"></div>
       </header>
       <main class="login-card">
-        <div class="eyebrow">MULTI-AGENT COLLABORATION CANVAS</div>
-        <h1>各聊各的 Agent，<br />一屏看清协作流。</h1>
+        <div class="eyebrow">协作工作区</div>
+        <h1>登录 Switchboard</h1>
         <p class="muted">
-          在编程对话中提出需求，查看各模型的工作进度、分工与反馈。
+          在编程对话中提出需求，在这里查看分工与进度。
         </p>
 
         <!-- Local file-token mode login -->
@@ -75,11 +76,36 @@
     </div>
 
     <div id="workspace" class="workspace" hidden>
+      <aside id="board-side" class="workspace-rail board-side" aria-label="工作区导航">
+        <a class="brand" href="/" aria-label="Switchboard 首页"><span class="brand-mark" aria-hidden="true">S</span>Switchboard</a>
+        <span class="side-label">工作区</span>
+        <span class="side-item current-board" aria-current="page" data-icon="board">协作看板</span>
+        <span class="side-label">项目面板</span>
+        <div class="panel-tabs" role="group" aria-label="信息面板">
+          <button id="btn-projects" class="side-item tab-btn accounts-only" data-icon="project" data-drawer="projects" hidden>
+            项目 <span id="invites-badge" class="pill-count warn-pill" hidden>0</span>
+          </button>
+          <button id="btn-members" class="side-item tab-btn accounts-only" data-icon="members" data-drawer="members" hidden>成员</button>
+          <button id="btn-onboarding" class="side-item tab-btn" data-icon="connect" data-drawer="onboarding"><span>接入<span class="tab-extra">指南</span></span></button>
+          <button id="btn-orchestration" class="side-item tab-btn" data-icon="run" data-drawer="orchestration">
+            <span>协同<span class="tab-extra">执行</span></span><span id="orch-badge" class="pill-count">0</span>
+          </button>
+          <button id="btn-findings" class="side-item tab-btn" data-icon="goal" data-drawer="findings">
+            <span>知识<span class="tab-extra">库</span></span><span id="findings-badge" class="pill-count">0</span>
+          </button>
+          <button id="btn-activity" class="side-item tab-btn" data-icon="audit" data-drawer="activity">
+            <span><span class="tab-extra">项目</span>动态</span><span id="runtime-alert-dot" class="alert-dot" hidden></span>
+          </button>
+        </div>
+        <div class="account-tools">
+          <button id="btn-account" class="ghost compact-btn accounts-only" data-drawer="account" hidden></button>
+          <button id="logout" class="side-item" data-icon="exit">退出</button>
+        </div>
+      </aside>
       <header class="topbar">
-        <div class="topbar-left">
-          <a class="brand" href="/" aria-label="Switchboard 首页">
-            <span class="brand-mark">↗</span><span>Switchboard</span>
-          </a>
+        <button id="menu" class="ghost" data-icon="menu" aria-label="工作区导航" aria-controls="board-side" aria-expanded="false"></button>
+        <div class="crumbs"><span>工作区</span><span>协作看板</span></div>
+        <div class="project-tools">
           <label class="sr-only" for="project-select">当前项目</label>
           <select id="project-select"><option value="">全部项目</option></select>
           <button id="open-folder" class="primary compact-btn" hidden>打开文件夹</button>
@@ -87,37 +113,16 @@
           <button id="edit-project" class="secondary compact-btn" disabled>编辑</button>
         </div>
         <div class="topbar-right">
-          <div class="panel-tabs" role="group" aria-label="信息面板">
-            <button id="btn-projects" class="tab-btn accounts-only" data-drawer="projects" hidden>
-              项目 <span id="invites-badge" class="pill-count warn-pill" hidden>0</span>
-            </button>
-            <button id="btn-members" class="tab-btn accounts-only" data-drawer="members" hidden>成员</button>
-            <button id="btn-onboarding" class="tab-btn" data-drawer="onboarding">接入</button>
-            <button id="btn-orchestration" class="tab-btn" data-drawer="orchestration">
-              协同 <span id="orch-badge" class="pill-count">0</span>
-            </button>
-            <button id="btn-findings" class="tab-btn" data-drawer="findings">
-              知识 <span id="findings-badge" class="pill-count">0</span>
-            </button>
-            <button id="btn-activity" class="tab-btn" data-drawer="activity">
-              动态 <span id="runtime-alert-dot" class="alert-dot" hidden></span>
-            </button>
-          </div>
-          <div class="topbar-utils">
-            <button id="btn-account" class="ghost compact-btn accounts-only" data-drawer="account" hidden></button>
-            <button id="refresh" class="secondary compact-btn">刷新</button>
-            <span class="conn-indicator" title="服务连接状态">
-              <span id="connection-dot" class="dot"></span>
-              <span id="connection" class="conn-text">已连接</span>
-            </span>
-            <button id="logout" class="ghost compact-btn">退出</button>
-          </div>
+          <button id="refresh" class="ghost compact-btn" data-icon="refresh" aria-label="刷新"><span>刷新</span></button>
+          <div class="theme-picker" role="group" aria-label="外观主题"></div>
         </div>
       </header>
 
       <div class="stage-layout">
         <section id="canvas-stage" class="canvas-stage" aria-label="多 Agent 协作画板">
           <div class="floating-bar">
+            <h1 class="sr-only">协作看板</h1>
+            <span id="connection" role="status"></span>
             <div id="status-bar" class="floating-status" hidden></div>
             <div id="canvas-nav" class="canvas-nav" role="search" aria-label="画板检索与筛选" hidden>
               <label class="sr-only" for="canvas-search">搜索工作、文件、模型或成员</label>

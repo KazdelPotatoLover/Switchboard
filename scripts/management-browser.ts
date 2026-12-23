@@ -47,6 +47,10 @@ try {
 
   await page.goto(`http://127.0.0.1:${address.port}`);
   await page.locator('#login-screen').waitFor({ state: 'visible' });
+  // Only the static controls rendered before authentication may contain icons.
+  const graphics = () => page.locator('#workspace img, #workspace script, #workspace svg').evaluateAll(nodes => nodes.map(n => n.outerHTML));
+  const icons = await graphics();
+  assert(icons.length && icons.every(s => s.startsWith('<svg ') && s.includes('class="glyph"')));
   await page.locator('#token').fill(token);
   await page.getByRole('button', { name: '进入画板' }).click();
   await page.locator('#workspace').waitFor({ state: 'visible' });
@@ -241,7 +245,7 @@ try {
   assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'Mobile canvas overflows horizontally');
   await page.screenshot({ path: '.switchboard/screenshots/canvas-mobile.png' });
 
-  assert.equal(await page.locator('#workspace img, #workspace script, #workspace svg').count(), 0);
+  assert.deepEqual(await graphics(), icons);
   assert.deepEqual(errors, []);
 
   // A successful project switch must not carry over the previous project's knowledge on error.

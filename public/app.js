@@ -11,7 +11,7 @@ import {
   orchestrationNotice,
   replyChoices,
 } from "/graph.js";
-import { hitTestNode, renderCanvasFrame } from "/canvas-renderer.js";
+import { hitTestNode, initAppearance, renderCanvasFrame } from "/canvas-renderer.js";
 import { createFolderPicker } from "/folders.js";
 
 const $ = (id) => document.getElementById(id);
@@ -481,6 +481,13 @@ function schedulePaint() {
   if (!paintRaf) paintRaf = requestAnimationFrame(paintNow);
 }
 
+initAppearance(dark => {
+  for (const model of document.querySelectorAll('.stage-model[data-provider]')) {
+    model.style.color = modelColor(model.dataset.provider, model.textContent, dark);
+  }
+  if (!$('workspace').hidden) schedulePaint();
+});
+
 function paintImmediate() {
   if (paintRaf) {
     cancelAnimationFrame(paintRaf);
@@ -645,7 +652,10 @@ function stageButton(work, stage) {
   const name = local ? '本地测试' : stage.last_verified_model ?? '模型待确认';
   const model = el('span', 'stage-model', name);
   const participant = stage.participants.find(p => p.model === name);
-  if (participant) model.style.color = modelColor(participant.provider_id, name);
+  if (participant) {
+    model.dataset.provider = participant.provider_id;
+    model.style.color = modelColor(participant.provider_id, name, document.documentElement.dataset.theme === 'dark');
+  }
   const phase = stage.phase === 'testing' ? '功能验收' : orchStateLabels[stage.phase] ?? stage.phase;
   const label = phase + (stage.attempts > 1 ? ' ×' + stage.attempts : '') + (stage.retries ? ' · 重试 ' + stage.retries + ' 次' : '');
   const outcome = stageResults[stage.result] ?? '等待上报';
@@ -994,6 +1004,8 @@ function renderTopbar() {
 
   document.querySelectorAll("[data-drawer]").forEach((btn) => {
     btn.classList.toggle("active", drawerState?.mode === btn.dataset.drawer);
+    btn.setAttribute('aria-expanded', String(drawerState?.mode === btn.dataset.drawer));
+    btn.setAttribute('aria-controls', 'drawer');
   });
 }
 
@@ -3046,8 +3058,7 @@ async function refreshAccounts(silent = false) {
       $("workspace").hidden = false;
       $("login-screen").hidden = true;
       document.querySelector(".stage-layout").hidden = false;
-      $("connection").textContent = "已连接";
-      $("connection-dot").className = "dot online";
+      $('connection').textContent = '';
       renderAll();
       return;
     }
@@ -3063,8 +3074,7 @@ async function refreshAccounts(silent = false) {
       if (request !== refreshRequest || gen !== sessionGeneration) return;
       if (atlasResult.notModified) {
         lastAtlasEtag = atlasResult.etag;
-        $("connection").textContent = "已连接";
-        $("connection-dot").className = "dot online";
+        $('connection').textContent = '';
         renderTopbar();
         return;
       }
@@ -3090,8 +3100,7 @@ async function refreshAccounts(silent = false) {
     $("workspace").hidden = false;
     $("login-screen").hidden = true;
     document.querySelector(".stage-layout").hidden = false;
-    $("connection").textContent = findings.error ? "知识读取失败" : "已连接";
-    $("connection-dot").className = findings.error ? "dot offline" : "dot online";
+    $('connection').textContent = findings.error ? '知识读取失败' : '';
     renderAll();
   } catch (error) {
     if (error.name === "AbortError" || request !== refreshRequest || gen !== sessionGeneration) return;
@@ -3106,7 +3115,6 @@ async function refreshAccounts(silent = false) {
     }
     if (error.status === 401) return;
     $("connection").textContent = "未连接";
-    $("connection-dot").className = "dot offline";
     if (!silent) message(error.message, true);
   } finally {
     if (request === refreshRequest) loading = false;
@@ -3132,8 +3140,7 @@ async function refresh(silent = false) {
       if (request !== refreshRequest) return;
       if (atlasResult.notModified) {
         lastAtlasEtag = atlasResult.etag;
-        $("connection").textContent = folderSession ? "服务在线" : "已连接";
-        $("connection-dot").className = "dot online";
+        $('connection').textContent = '';
         return;
       }
       [findings, filtered] = await Promise.all([
@@ -3160,8 +3167,7 @@ async function refresh(silent = false) {
     $("workspace").hidden = false;
     $("login-screen").hidden = true;
     document.querySelector(".stage-layout").hidden = false;
-    $("connection").textContent = findings.error ? "知识读取失败" : folderSession ? "服务在线" : "已连接";
-    $("connection-dot").className = findings.error ? "dot offline" : "dot online";
+    $('connection').textContent = findings.error ? '知识读取失败' : '';
     renderAll();
   } catch (error) {
     if (request !== refreshRequest) return;
@@ -3175,7 +3181,6 @@ async function refresh(silent = false) {
       renderAll();
     }
     $("connection").textContent = "未连接";
-    $("connection-dot").className = "dot offline";
     if (!silent) message(error.message, true);
   } finally {
     if (request === refreshRequest) loading = false;

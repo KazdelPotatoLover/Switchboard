@@ -90,6 +90,16 @@ try {
   page.on('pageerror', error => errors.push(error.message));
   page.on('request', request => { if (request.url().includes('/runs/')) details.push(request.url()); });
   await page.goto('http://127.0.0.1:' + address.port);
+  await page.locator('#login-form').waitFor();
+  await page.emulateMedia({colorScheme:'dark',reducedMotion:'reduce'});
+  await page.locator('html[data-theme=dark]').waitFor();
+  await page.getByRole('button',{name:'亮色',exact:true}).focus();
+  await page.keyboard.press('Enter');
+  assert.equal(await page.locator('html').getAttribute('data-theme'),'light');
+  await page.getByRole('button',{name:'跟随系统',exact:true}).click();
+  assert.equal(await page.locator('html').getAttribute('data-theme'),'dark');
+  await page.emulateMedia({colorScheme:'light'});
+  await page.locator('html[data-theme=light]').waitFor();
   await page.fill('#token', token);
   await page.getByRole('button', { name: '进入画板' }).click();
   await page.locator('[data-node-id="work:' + change.id + '"]').waitFor({ state: 'attached' });
@@ -126,7 +136,7 @@ try {
     assert.ok(await panel.evaluate(e => e.scrollWidth <= e.clientWidth));
     const boxes = await stages.evaluateAll(nodes => nodes.map(n => n.getBoundingClientRect().toJSON()));
     for (let i = 1; i < boxes.length; i++) {
-      assert.ok(width === 390 ? boxes[i].top >= boxes[i - 1].bottom : boxes[i].left >= boxes[i - 1].right);
+      assert.ok(width <= 1024 ? boxes[i].top >= boxes[i - 1].bottom : boxes[i].left >= boxes[i - 1].right);
     }
     await page.screenshot({ path: '.switchboard/screenshots/solo-' + width + '.png' });
   }
@@ -204,12 +214,13 @@ try {
   const refreshed = await page.request.get(response.url());
   assert.equal((await refreshed.json()).data.changes.find((c: t.Change) => c.id === change.id).orchestration.id, run.id);
   await page.click('#refresh');
-  await page.locator('#orch-badge', { hasText: '50+' }).waitFor();
+  await page.locator('#orch-badge', { hasText: '50+' }).waitFor({state:'attached'});
   await stages.last().click();
   await page.locator('.orch-step-card').first().waitFor();
   assert.equal(details.at(-1), list.href + '/' + run.id);
   assert.equal(await page.locator('.orch-step-card').count(), 2);
   await page.click('#drawer-close');
+  await page.click('#menu');
   await page.click('#btn-orchestration');
   await page.getByRole('button', { name: '加载更早的运行' }).click();
   await page.locator('[data-run-id="' + run.id + '"]').click();
@@ -301,7 +312,10 @@ try {
   await panel.locator('.stage-row').nth(99).waitFor({ state: 'attached' });
   assert.equal(details.length, atScale);
   assert.equal(await panel.locator('[aria-expanded=true]').count(), 1);
+  const paint = () => page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
   await page.click('#zoom-in');
+  // The zoom label is committed by the canvas paint, not by the click handler.
+  await paint();
   const zoom = await page.locator('#zoom-level').innerText();
   await panel.getByRole('button', { name: /独立任务 0 / }).click();
   await panel.getByText('尚无执行步骤').waitFor();
@@ -362,13 +376,12 @@ try {
     assert.ok(await page.evaluate(() => {
       const bar = document.querySelector('.topbar')!.getBoundingClientRect();
       const stage = document.querySelector('.stage-layout')!.getBoundingClientRect();
-      const status = document.querySelector('#connection')!.getBoundingClientRect();
-      return bar.bottom <= stage.top + 1 && status.height < 28 &&
-        [...document.querySelectorAll('.topbar button:not([hidden]), .conn-indicator')].every(node => {
+      return bar.bottom <= stage.top + 1 && !document.querySelector('#connection')!.textContent &&
+        [...document.querySelectorAll('.topbar button:not([hidden]), .topbar a:not([hidden])')].every(node => {
           const rect = node.getBoundingClientRect();
           return rect.bottom <= bar.bottom + 1 && rect.right <= innerWidth;
         });
-    }), width + 'px：顶栏不能盖住画板或把服务状态挤成多行');
+    }), width + 'px：顶栏不能盖住画板或常驻显示在线状态');
     assert(await picker.evaluate(el => el.scrollWidth <= el.clientWidth && el.getBoundingClientRect().right <= innerWidth));
     await page.screenshot({ path: '.switchboard/screenshots/folders-' + width + '.png' });
   }
@@ -388,6 +401,7 @@ try {
   await picker.getByRole('button', { name: '查看最近项目 example/other' }).click();
   await picker.getByRole('button', { name: '打开已有项目' }).click();
   await page.locator('#project-select option[value="' + id + '"]').waitFor({ state: 'attached' });
+  if (await page.locator('#menu').isVisible()) await page.click('#menu');
   await page.click('#btn-onboarding');
   await page.getByLabel('客户端名称').fill('baizhi');
   await page.getByRole('button', { name: '添加客户端' }).click();

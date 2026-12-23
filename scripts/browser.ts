@@ -66,6 +66,9 @@ try {
 
   await page.goto(`http://127.0.0.1:${address.port}`);
   await page.locator('#login-screen').waitFor({ state: 'visible' });
+  const graphics = () => page.locator('#workspace img, #workspace script, #workspace svg').evaluateAll(nodes => nodes.map(n => n.outerHTML));
+  const icons = await graphics();
+  assert(icons.length && icons.every(s => s.startsWith('<svg ') && s.includes('class="glyph"')));
   await page.locator('#token').fill(token);
   await page.getByRole('button', { name: '进入画板' }).click();
   await page.locator('#workspace').waitFor({ state: 'visible' });
@@ -175,7 +178,7 @@ try {
   });
   await page.locator('#refresh').click();
   await page.locator('#canvas-a11y').getByText('<img src=x onerror=alert(1)>', { exact: false }).waitFor({ state: 'attached' });
-  assert.equal(await page.locator('#workspace img, #workspace script, #workspace svg').count(), 0);
+  assert.deepEqual(await graphics(), icons);
   assert.equal(await page.evaluate(() => localStorage.length + sessionStorage.length), 0);
 
   await mkdir('.switchboard/screenshots', { recursive: true });
@@ -184,6 +187,7 @@ try {
   assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'Mobile canvas overflows horizontally');
   await page.screenshot({ path: '.switchboard/screenshots/board-mobile.png' });
 
+  await page.locator('#menu').click();
   await page.locator('#logout').click();
   await page.locator('#login-screen').waitFor({ state: 'visible' });
   assert.deepEqual(errors, []);

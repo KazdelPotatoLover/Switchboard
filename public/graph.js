@@ -180,10 +180,15 @@ export function boardModels(change) {
   return names?.length ? names : [modelLabel(change)];
 }
 
-export function modelColor(provider, name) {
+export function modelColor(provider, name, dark = false) {
   let hash = 0;
   for (const char of provider + ':' + name) hash = (hash * 31 + char.codePointAt(0)) >>> 0;
-  return 'hsl(' + (hash % 360) + ' 60% 36%)';
+  const hue = hash % 360;
+  // Greens and yellows have higher perceived luminance than blue at equal HSL lightness.
+  const bright = hue >= 42 && hue <= 190;
+  const lightTone = bright ? '58% 21%' : '54% 30%';
+  const darkTone = bright ? '57% 72%' : '79% 83%';
+  return 'hsl(' + hue + ' ' + (dark ? darkTone : lightTone) + ')';
 }
 
 export function buildCollaborationGraph(atlas, findings = [], options = {}) {
