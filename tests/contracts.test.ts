@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { z } from 'zod';
 import { createHash, randomUUID } from 'node:crypto';
 import { authenticate } from '../src/config.js';
 import { canonical, redact, schemas } from '../src/domain/contracts.js';
@@ -11,6 +12,20 @@ function change(id: string, title: string, scope: string[], fingerprints: string
     branch: null, verification: null, pr_url: null };
 }
 describe('collaboration boundaries', () => {
+  it('exports portable MCP patterns while enforcing protected path segments on the server', () => {
+    const schema = schemas.switchboard_begin_work;
+    const parse = (path: string) => schema.safeParse({ request_id: randomUUID(), project_id: randomUUID(),
+      conversation_key: randomUUID(), intent_key: randomUUID(), title: 'test', objective: 'test', acceptance: ['test'],
+      acceptance_contract: { acceptance_version: 2, rules: [{ id: 'scope', kind: 'execution_policy',
+        criterion_index: null, check: 'write_scope' }], execution_policy: { allow_merge: false, allow_push: false,
+        allowed_write_paths: [path] } } }).success;
+    for (const path of ['src/math.mjs', 'docs/.github/test', 'a-b/ok']) expect(parse(path)).toBe(true);
+    for (const path of ['/tmp', '../x', 'src/../x', 'a/./b', 'src/.ENV.local', 'x/.git/config', 'a/.Switchboard', 'src\\x']) {
+      expect(parse(path), path).toBe(false);
+    }
+    const exported = z.toJSONSchema(schema, { target: 'draft-7', io: 'input' });
+    expect(JSON.stringify(exported).includes('(?!')).toBe(false);
+  });
   it('discovers distinct same-goal work without shared titles or paths and excludes other repositories', () => {
     const current = change('a', 'backend database', ['src/domain/service.ts']);
     const sibling = { ...change('b', '页面呈现', ['public/app.js']), goal_id: current.goal_id };

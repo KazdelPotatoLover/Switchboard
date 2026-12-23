@@ -6,11 +6,15 @@ const functional = z.object({ id: ruleId, kind: z.literal('functional'), criteri
   command_ids: z.array(z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/)).max(30) }).strict();
 const restriction = z.object({ id: ruleId, kind: z.literal('execution_policy'), criterion_index: index.nullable(),
   check: z.enum(['no_merge','no_push','write_scope']) }).strict();
+// MCP clients may compile exported patterns with RE2. Keep segment checks server-side.
+const writePath = z.string().max(300).regex(/^[\w-][\w./-]*$/).refine(path =>
+  !path.split('/').some(part => /^(?:\.|\.\.|\.env.*|\.git|\.switchboard)$/i.test(part)),
+'写入路径不能包含相对跳转或受保护的目录与文件');
 export const contractSchema = z.object({
   acceptance_version: z.literal(2),
   rules: z.array(z.discriminatedUnion('kind',[functional,restriction])).min(1).max(128),
   execution_policy: z.object({ allow_merge: z.literal(false), allow_push: z.literal(false),
-    allowed_write_paths: z.array(z.string().max(300).regex(/^(?!.*(?:^|\/)(?:\.|\.\.|\.env[^/]*|\.git|\.switchboard)(?:\/|$))[\w-][\w./-]*$/i)).max(100),
+    allowed_write_paths: z.array(writePath).max(100),
   }).strict(),
 }).strict().refine(d => new Set(d.rules.map(r=>r.id)).size === d.rules.length, '规则编号重复');
 export type AcceptanceContract = z.infer<typeof contractSchema>;
