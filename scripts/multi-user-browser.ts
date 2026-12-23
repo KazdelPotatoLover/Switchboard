@@ -149,6 +149,21 @@ try {
   await lifecycle({op:'restore', groups:[trash.items[0].info.group]});
   assert.equal((await page.request.get(baseUrl+'/api/v1/projects/'+projectPId)).status(),200);
   assert.ok(!await projectAccess.authenticateAgentToken(pCred.token));
+  const managementPage = await context.newPage();
+  managementPage.setDefaultTimeout(5000);
+  await managementPage.goto(baseUrl+'/admin');
+  await managementPage.getByRole('button',{name:'项目管理',exact:true}).click();
+  const privateRow=managementPage.locator('.row').filter({hasText:'Private Project P'});
+  await privateRow.getByText('新建需求').click();
+  for (const [label,value] of [['名称','管理端创建需求'],['目标','验证所有者权限'],['验收条件（每行一项）','成功创建任务']] as const) {
+    await managementPage.getByLabel(label,{exact:true}).fill(value);
+  }
+  await managementPage.getByRole('button',{name:'保存'}).click();
+  await managementPage.locator('.row').filter({hasText:'管理端创建需求'}).getByText('新建任务').click();
+  await managementPage.getByLabel('名称',{exact:true}).fill('管理端创建任务');
+  await managementPage.getByRole('button',{name:'保存'}).click();
+  await managementPage.locator('.row').filter({hasText:'管理端创建任务'}).waitFor();
+  await managementPage.close();
 
   // Alice refreshes S and sees SHARED_S_CANVAS_WORK and GPT-5
   await page.click('#refresh');

@@ -335,6 +335,18 @@ a {
   min-width: max-content;
 }
 #menu { display: none; }
+.admin-entry {
+  display: grid; place-items: center; width: 32px; height: 32px; border-radius: 6px;
+  color: var(--text-2); background: transparent; padding: 0;
+}
+.admin-entry .glyph { width: 18px; height: 18px; }
+.admin-entry:hover { background: var(--hover); }
+.admin-entry[aria-current=page] { background: var(--brand-soft); color: var(--brand); }
+.admin-entry:not([hidden]) + .theme-picker { position: relative; margin-left: 15px; }
+.admin-entry + .theme-picker::before {
+  content: ''; position: absolute; left: -12px; top: 5px; bottom: 5px; border-left: 1px solid var(--line-strong);
+}
+.admin-entry[hidden] + .theme-picker::before { display: none; }
 @media (max-width: 1159px) {
   .topbar-right { flex-basis: auto; }
 }

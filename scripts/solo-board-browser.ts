@@ -126,6 +126,7 @@ try {
   };
   assert.equal(await page.locator('#stage-board').count(),0,'未选择卡片时不应渲染阶段');
   assert(await page.locator('#connection').isHidden());
+  assert.equal(await page.locator('.workspace-rail #admin-link, .theme-picker #admin-link').count(),0);
   await openWork();
   assert.equal(await stages.count(), 5, '工作卡片详情展示该任务的五个阶段');
   assert.equal(details.length, 0);
@@ -140,6 +141,14 @@ try {
   await mkdir('.switchboard/screenshots', { recursive: true });
   const paint = () => page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
   const pixel = () => page.locator('#flow-canvas').evaluate(node => (node as HTMLCanvasElement).getContext('2d')!.getImageData(5,5,1,1).data[0]!);
+  const positions = () => page.evaluate(() => {
+    const selectors = ['.topbar .crumbs','#refresh','#admin-link','.topbar .theme-picker',
+      ...(innerWidth > 980 ? ['.workspace-rail .brand','.workspace-rail .side-label','.workspace-rail .side-item'] : ['#menu'])];
+    return selectors.map(s=>{
+      const {x,y,width,height}=document.querySelector(s)!.getBoundingClientRect();
+      return [s,x,y,width,height];
+    });
+  });
   for (const width of [1440, 1024, 981, 980, 768, 721, 720, 561, 560, 320, 390]) {
     await page.setViewportSize({ width, height: width <= 390 ? 844 : 900 });
     await paint();
@@ -148,8 +157,19 @@ try {
     assert(canvas && canvas.height >= (width<=390 ? 675 : width<=720 ? 730 : 790),width+'px 画布高度不足');
     assert(await page.locator('.topbar').evaluate(n=>n.scrollWidth<=n.clientWidth),width+'px 顶栏溢出');
     assert(await page.locator('#drawer').isHidden());
+    assert(await page.locator('#admin-link').evaluate(a=>a.getBoundingClientRect().right+12<=a.nextElementSibling!.getBoundingClientRect().left));
+    const beforeNav=await positions();
+    await page.locator('#admin-link').click();
+    await page.locator('#overview').waitFor();
+    assert.deepEqual(await positions(),beforeNav,width+'px 看板和管理总览的导航错位');
+    assert.equal(await page.locator('nav [data-view=overview]').count(),0);
+    if(width<=980) await page.click('#menu');
+    await page.locator('#admin-side a.side-item').click();
+    await page.locator('[data-node-id="work:'+change.id+'"]').waitFor({state:'attached'});
     await page.locator('#orch-badge',{hasText:'1'}).waitFor({state:'attached'});
     await paint();
+    assert.deepEqual(await positions(),beforeNav);
+    console.log(width+'px：导航往返对齐，画布高度 '+canvas.height+'px');
     assert(await page.locator('#status-bar').evaluate(n=>n.scrollWidth<=n.clientWidth),'同一次阻塞不应重复挤占状态栏');
     await page.mouse.move(0,0);
     await page.screenshot({path:'.switchboard/screenshots/compact-'+width+'.png'});
@@ -217,6 +237,8 @@ try {
   await legacy.locator('#drawer #stage-board').getByText(/缺少历史证据/).waitFor();
   await legacy.getByRole('button',{name:'查看执行历史'}).click();
   await legacy.locator('.orch-step-card').first().waitFor();
+  await legacy.locator('#admin-link').click();
+  await legacy.locator('#overview').waitFor();
   assert.deepEqual(optionalModules, [], '旧服务不应加载可选决策模块');
   await legacy.close();
   await openWork();
@@ -248,9 +270,23 @@ try {
   assert.equal(await dialog.locator('textarea').count(),0);
   assert.equal(await dialog.getByText('确认并继续').count(),0);
   await page.screenshot({path:'.switchboard/screenshots/decision-history.png'});
+  const second=await page.context().newPage();
+  await second.goto(new URL('/admin',page.url()).href);
+  await second.getByRole('button',{name:'暗色',exact:true}).click();
+  await page.locator('html[data-theme=dark]').waitFor();
+  await page.screenshot({path:'.switchboard/screenshots/decision-history-dark.png'});
+  await second.close();
   await dialog.getByText('保留结果，暂不验收',{exact:true}).click();
   await dialog.getByText(/已保留当前结果/).waitFor({timeout:4000});
   await dialog.getByText('关闭').click();
+  const inboxPage=await page.context().newPage();
+  await inboxPage.goto(new URL('/admin',page.url()).href);
+  assert.equal(await inboxPage.locator('html').getAttribute('data-theme'),'dark');
+  await inboxPage.getByRole('button',{name:'待我处理',exact:true}).click();
+  await inboxPage.getByRole('button',{name:'已记录 1'}).click();
+  await inboxPage.getByRole('button',{name:'查看处理方式'}).click();
+  await inboxPage.getByText(/已保留当前结果/).waitFor({timeout:4000});
+  await inboxPage.close();
   await reply.click();
   await dialog.getByText(/已保留当前结果/).waitFor({timeout:4000});
   const old=await connection.client`select xmin::text version from workflow_runs where id=${run.id}`;

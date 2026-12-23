@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>管理后台 · Switchboard</title>
+  <link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/admin.css">
+  <script type="module" blocking="render" src="/admin.js"></script>
+</head>
+<body>
+  <aside id="admin-side" class="workspace-rail">
+    <a class="brand" href="/"><span class="brand-mark" aria-hidden="true">S</span>Switchboard</a>
+    <div class="side-label">工作区</div>
+    <a class="side-item" data-icon="board" href="/">协作看板</a>
+    <nav aria-label="管理导航"></nav>
+  </aside>
+  <main>
+    <header class="topbar">
+      <button id="menu" class="ghost" data-icon="menu" aria-label="管理导航" aria-controls="admin-side" aria-expanded="false"></button>
+      <div class="crumbs"><span>工作区</span><span id="current-view">管理总览</span></div>
+      <div class="topbar-right">
+        <button id="refresh" class="ghost compact-btn" data-icon="refresh" aria-label="刷新"><span>刷新</span></button>
+        <button id="admin-link" class="admin-entry" data-icon="overview" aria-label="管理总览" title="管理总览" data-view="overview" aria-current="page"></button>
+        <div class="theme-picker" role="group" aria-label="外观主题"></div>
+      </div>
+    </header>
+    <div class="admin-scroll">
+    <div class="admin-page">
+    <div class="page-heading">
+      <svg class="page-symbol" aria-hidden="true" viewBox="0 0 56 56">
+        <rect x="3" y="4" width="50" height="48" rx="8" fill="var(--bg)" stroke="var(--line-strong)"/>
+        <rect x="12" y="27" width="8" height="15" rx="2" fill="var(--warn)"/>
+        <rect x="24" y="13" width="8" height="29" rx="2" fill="var(--accent)"/>
+        <rect x="36" y="21" width="8" height="21" rx="2" fill="var(--ok)"/>
+      </svg>
+      <h1>管理总览</h1>
+      <div id="page-meta" hidden><span id="scope"></span><span id="updated"></span></div>
+    </div>
+    <div id="notice" role="status">正在验证登录权限…</div>
+    <section hidden id="workspace-admin">
+      <div id="summary" hidden></div>
+      <div id="metrics"></div>
+      <section id="overview" hidden></section>
+      <form id="filters"><input type="search" aria-label="搜索" maxlength="200" placeholder="名称、编号或创建者" id="query">
+        <select id="project" aria-label="项目筛选"></select><select id="state" aria-label="状态筛选"></select>
+        <button class="secondary">搜索</button><span id="actions"></span>
+      </form>
+      <div id="hint"></div><div id="records"></div>
+      <footer><span id="count"></span><button id="prev" class="secondary">上一页</button><button id="next" class="secondary">下一页</button></footer>
+    </section>
+    </div>
+    </div>
+  </main>
+  <dialog id="sheet" aria-labelledby="sheet-title"><form id="editor"></form></dialog>
+</body></html>

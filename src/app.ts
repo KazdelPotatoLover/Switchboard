@@ -166,14 +166,17 @@ export function createApp(options: AppOptions) {
     data: {
       auth_mode: authMode,
       ...(options.soloRoot ? { solo_workspace: true } : {}),
-      ...(options.soloRoot || projectAccess ? { decision_cards: true } : {}),
+      ...(options.soloRoot || projectAccess ? { management_console: true, decision_cards: true } : {}),
       instance_id: authMode === 'accounts' ? (instanceId || null) : null,
       public_origin: options.publicOrigin ?? null,
     },
   }));
 
   app.get('/', c => c.html(readFileSync(resolve('public/index.html'), 'utf8')));
+  app.get('/admin', c => c.html(readFileSync(resolve('public/admin.html'), 'utf8')));
   app.get('/decision-card.js', c => { c.header('Content-Type','application/javascript'); return c.body(readFileSync(resolve('public/decision-card.js'),'utf8')); });
+  app.get('/admin.js', c => { c.header('Content-Type', 'application/javascript'); return c.body(readFileSync(resolve('public/admin.js'), 'utf8')); });
+  app.get('/admin.css', c => { c.header('Content-Type', 'text/css'); return c.body(readFileSync(resolve('public/admin.css'), 'utf8')); });
   app.get('/graph.js', c => { c.header('Content-Type', 'application/javascript'); return c.body(readFileSync(resolve('public/graph.js'), 'utf8')); });
   app.get('/canvas-renderer.js', c => { c.header('Content-Type', 'application/javascript'); return c.body(readFileSync(resolve('public/canvas-renderer.js'), 'utf8')); });
   app.get('/app.js', c => { c.header('Content-Type', 'application/javascript'); return c.body(readFileSync(resolve('public/app.js'), 'utf8')); });

@@ -174,6 +174,7 @@ const outcomeLabels = {
 // App state
 let authMode = "local";
 let foldersEnabled = false;
+let adminEnabled = false;
 let decisionCards=false;
 let folderSession = null;
 let folderProject = "";
@@ -316,6 +317,7 @@ function setProjectHash(id) {
 }
 
 function applyAuthModeUi() {
+  $('admin-link').hidden = !adminEnabled || (authMode !== 'accounts' && !folderSession);
   const isAccounts = authMode === "accounts";
   $("login-form").hidden = isAccounts;
   $("accounts-auth").hidden = !isAccounts;
@@ -403,7 +405,10 @@ async function loadFolderSession() {
   const generation = sessionGeneration;
   try {
     const session = await api('/api/v1/local/session');
-    if (generation === sessionGeneration) folderSession = session;
+    if (generation === sessionGeneration) {
+      folderSession = session;
+      $('admin-link').hidden = !adminEnabled;
+    }
   } catch (error) {
     if (generation !== sessionGeneration) return;
     folderSession = null;
@@ -1172,7 +1177,11 @@ function buildDecisionCard(decision) {
     );
   }
   if (decision.status === "needs_input") {
-    card.append(el("p", "input-note", "涉及需求边界或信息缺失，请回到对应 Agent 对话澄清。"));
+    if (decisionCards && (folderSession || activeProjectMeta()?.role==='owner')) {
+      const link=el('a','input-note','处理需求边界决定 →');
+      link.href='/admin?'+new URLSearchParams({decision:decision.id,...(folderProject?{folder:folderProject}:{})});
+      card.append(link);
+    } else card.append(el("p", "input-note", "涉及需求边界或信息缺失，请回到对应 Agent 对话澄清。"));
   }
   if (["agent_resolved", "human_resolved"].includes(decision.status)) {
     const chosen = decision.options.find((o) => o.id === decision.option_id);
@@ -1978,6 +1987,11 @@ async function openRunReply({ data: { run, steps }, etag }) {
   const status = el('p', 'small muted', '正在读取本机回复…');
   status.setAttribute('role', 'status');
   dialog.append(close, el('h3', '', '回复等待事项'), el('p', 'prewrap', run.waiting_reason || '需要确认'), status);
+  if (adminEnabled && folderSession) {
+    const link = el('a', '', '去后台回复并交给执行端 →');
+    link.href = '/admin?' + new URLSearchParams({run:run.id,...(folderProject ? {folder:run.project_id} : {})});
+    dialog.append(link);
+  }
   document.body.append(dialog);
   dialog.showModal();
   let saved;
@@ -2958,6 +2972,7 @@ async function refreshFindings() {
 }
 
 async function selectProject(id, fromFolder = false) {
+  $('admin-link').href = fromFolder ? '/admin?folder=' + encodeURIComponent(id) : '/admin';
   document.querySelector('.run-reply')?.remove();
   abortInflight();
   if (folderProject || fromFolder) {
@@ -3672,6 +3687,7 @@ async function boot() {
       const payload = await res.json();
       if (payload?.data?.auth_mode === "accounts") authMode = "accounts";
       foldersEnabled = payload?.data?.solo_workspace === true;
+      adminEnabled = payload?.data?.management_console === true;
       decisionCards = payload?.data?.decision_cards === true;
     }
   } catch { /* fall back to local */ }
