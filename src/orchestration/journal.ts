@@ -240,6 +240,7 @@ export const orchestrationRunJournalSchema = z.object({
   requirement_version: z.number().int().positive(),
   task_definition_version: z.number().int().positive().default(1),
   expected_requirement_version: z.number().int().positive().optional(),
+  redo_guard:z.object({task:z.number().int().positive(),base:z.string().min(7)}).optional(),
   base_sha: z.string().min(7),
   candidate_branch: z.string().nullable().default(null),
   candidate_sha: z.string().nullable().default(null),

@@ -11,6 +11,7 @@
     "setup": "node scripts/setup.mjs",
     "client:setup": "node --import tsx scripts/client-setup.ts",
     "client:bridge": "node --import tsx scripts/client-bridge.ts",
+    "client:controls": "node --import tsx scripts/client-controls.ts",
     "dev": "node --env-file=.env --import tsx src/index.ts",
     "build": "tsc -p tsconfig.build.json",
     "start": "node --env-file=.env dist/src/index.js",

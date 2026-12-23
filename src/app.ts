@@ -22,6 +22,7 @@ import type { SoloBridgeHost } from './local/bridge-host.js';
 import { LocalProjects, type LocalAccess } from './local/projects.js';
 import { adminQuery, actionInput, adminAction, listAdmin } from './domain/admin.js';
 import { lifecycle, lifecycleInput, type AdminScope } from './domain/lifecycle.js';
+import { requestControl, controlInput, exchange, exchangeInput } from './domain/admin-control.js';
 import { handleMcp } from './mcp/server.js';
 
 export type AppOptions = {
@@ -376,6 +377,14 @@ export function createApp(options: AppOptions) {
 
   app.use('/api/*', authenticateApiRequest);
   app.use('/mcp', authenticateMcpRequest);
+  app.post('/executor/control', authenticateMcpRequest, async c => {
+    const actor = c.get('actor');
+    if (!c.req.header('authorization')?.match(/^Bearer /i) || actor?.role !== 'agent') {
+      throw new DomainError('FORBIDDEN','仅限发起运行的执行客户端',403);
+    }
+    const data = await exchange(options.service.db, actor, exchangeInput.parse(await c.req.json()));
+    return c.json({data,meta:{request_id:c.get('requestId')}});
+  });
 
   if (options.soloState && !options.soloRoot) throw new Error('私有索引需要单人工作台授权目录');
   if (options.soloBridge && !options.soloState) throw new Error('本机桥接需要私有索引');
@@ -871,6 +880,11 @@ export function createApp(options: AppOptions) {
       }
       const data = await lifecycle(options.service.db,scope,body,retention);
       return c.json({data,meta:{request_id:c.get('requestId')}});
+    });
+    app.post(base + '/control', async c => {
+      const input = controlInput.parse(await c.req.json());
+      const data = await requestControl(options.service.db,scopeFor(c),input);
+      return c.json({data,meta:{request_id:c.get('requestId')}},202);
     });
     app.post(base + '/action', async c => {
       const body = actionInput.parse(await c.req.json());

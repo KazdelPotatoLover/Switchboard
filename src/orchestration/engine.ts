@@ -2251,6 +2251,8 @@ export class OrchestrationEngine {
 
       // R10 + R20 + R21: Block immediately if narrowed effective write scope became empty or config is unreadable!
       const missingContract=()=>!journal!.acceptance_contract && requiresPolicy([requirement.objective,...requirement.acceptance.map(a=>a.text),...requirement.prohibited_changes]);
+      if (journal.redo_guard && (journal.redo_guard.task!==journal.task_definition_version || journal.base_sha!==journal.redo_guard.base ||
+          !journal.acceptance_contract || !isDeepStrictEqual(journal.budget,preLoaded?.budget))) return await pauseForUser('受控重做基线、预算或任务版本已变化');
       if (missingContract()) return await pauseForUser('缺少 v2 规则，禁止以普通工作树执行或追认旧记录');
       if (journal.acceptance_contract && templateName==='parallel_split') return await pauseForUser('隔离环境未适配并行集成，禁止派发');
       if ((journal.acceptance_contract || templateName==='audit_only') && !isDeepStrictEqual(template.steps,DEFAULT_TEMPLATES[templateName].steps)) return await pauseForUser('隔离模板不支持');
@@ -2535,6 +2537,7 @@ export class OrchestrationEngine {
             };
           }
           const currentTaskVer = requirement.task_definition_version ?? journal!.task_definition_version;
+          if (journal!.redo_guard && journal!.redo_guard.task!==latest.change.definition_version) return {stop:await pauseForUser('受控重做任务定义已变化')};
           const isManaged = latest.change.lifecycle === 'managed' && latest.change.task_acceptance.length > 0;
           const latestAcceptanceTexts = isManaged ? latest.change.task_acceptance : latest.goal.acceptance;
           if (!!latest.change.acceptance_contract!==!!journal!.acceptance_contract) return {stop:await pauseForUser('验收协议发生变化，原对话确认后才能升级，禁止降级')};

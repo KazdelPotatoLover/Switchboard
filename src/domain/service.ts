@@ -1236,6 +1236,8 @@ export class CollaborationService {
   }
 
   async maintain() {
+    await this.db.execute(sql`update admin_commands set status='expired', answer=null
+      where status in ('pending','dispatching') and expires_at<=now()`);
     const activeProjects = await this.db.select({ id: t.projects.id, repo: t.projects.repo }).from(t.projects).where(eq(t.projects.state, 'active'));
     for (const p of activeProjects) {
       await this.db.transaction(async db => {

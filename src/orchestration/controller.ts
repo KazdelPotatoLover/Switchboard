@@ -30,6 +30,7 @@ import {
 import { WORKFLOW_TEMPLATES, type WorkflowTemplateName } from './types.js';
 
 export type LocalRunStartInput = {
+  redo_guard?: {task:number;base:string};
   allowed_write_paths?: string[];
   cwd: string;
   change_id: string;
@@ -137,6 +138,7 @@ function seedLocalRun(input: LocalRunStartInput, opts: { spawnWorker?: boolean; 
     change_id: input.change_id,
     template,
     expected_requirement_version: input.expected_requirement_version ?? null,
+    ...(input.redo_guard?{redo_guard:input.redo_guard}:{}),
     implementer_role: input.implementer_role ?? null,
     role_overrides: input.role_overrides ?? {},
   })).digest('hex');
@@ -209,6 +211,7 @@ function seedLocalRun(input: LocalRunStartInput, opts: { spawnWorker?: boolean; 
     requirement_version: input.expected_requirement_version ?? 1,
     task_definition_version: 1,
     expected_requirement_version: input.expected_requirement_version,
+    redo_guard:input.redo_guard,
     base_sha: '0000000',
     candidate_branch: null,
     candidate_sha: null,

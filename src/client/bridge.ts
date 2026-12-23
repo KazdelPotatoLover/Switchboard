@@ -24,6 +24,7 @@ import {
   type BridgeJournal,
 } from './journal.js';
 import { BRIDGE_CAPABILITIES, BridgeLifecycle } from './lifecycle.js';
+import { receiveAdminControl } from './admin-control.js';
 import { loadOrchestrationConfig, startWritePathsSchema } from '../orchestration/config.js';
 import { loadRunJournal, matchesRunConnection } from '../orchestration/journal.js';
 import {
@@ -746,6 +747,11 @@ export class SwitchboardStdioBridge {
     await this.recoverAnonymous();
     await this.replayPending(client);
     await this.pollUpdates(client);
+
+    if (process.env.SWITCHBOARD_ADMIN_CONTROLS === '1' && this.isLocalOrchestrationEnabled()) {
+      try { await receiveAdminControl(this.options.cwd, this.options.token, this.connection, process.env.SWITCHBOARD_ORCH_NO_SPAWN !== '1'); }
+      catch { this.log('暂时无法同步后台控制，请检查连接与运行日志'); }
+    }
 
     // Renew active leases ONLY while model is actively working (not idle!)
     if (!this.lifecycle.isIdle()) {
