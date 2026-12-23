@@ -310,7 +310,15 @@ export const planReviewIssueSchema = z.object({
   suggested_fix: z.string().min(1).max(1000),
 }).strict();
 
+export const decisionOptions = z.array(z.object({
+  kind: z.enum(['evidence', 'minimal', 'revise', 'clarify', 'defer']),
+  label: z.string().trim().min(1).max(100),
+  impact: z.string().trim().min(1).max(240),
+}).strict()).min(2).max(4);
+
 export const planReviewArtifactSchema = z.object({
+  decision_type: z.enum(['business','authorization']).optional(),
+  decision_options: decisionOptions.optional(),
   verdict: z.enum(['approve', 'revise', 'needs_input']),
   summary: z.string().min(1).max(2000),
   issues: z.array(planReviewIssueSchema).default([]),
@@ -440,6 +448,8 @@ export const auditIssueSchema = z.object({
 export type AuditIssue = z.infer<typeof auditIssueSchema>;
 
 export const auditArtifactSchema = z.object({
+  decision_type: z.enum(['business','authorization']).optional(),
+  decision_options: decisionOptions.optional(),
   evidence_requests:z.array(evidenceRequestSchema).min(1).max(30).optional(),
   evidence_ids:z.array(z.uuid()).min(1).max(256).optional(),
   verdict: z.enum(['pass', 'changes_requested', 'missing_evidence', 'policy_violation', 'needs_input']),

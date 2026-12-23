@@ -4,6 +4,7 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import type { ConnectionConfig } from '../client/connection.js';
 import { modelNameSchema } from '../domain/contracts.js';
 import { currentRecords } from './collect.js';
+import { decisionOptions } from './types.js';
 import type { OrchestrationRunJournal, RunStepRecord } from './journal.js';
 import type { DeliveryReportArtifact, RequirementSnapshot, TestReportArtifact, WorkflowTemplateName } from './types.js';
 
@@ -42,7 +43,10 @@ export function publicStep(step:RunStepRecord) {
   const commands=step.phase==='testing' ? (step.artifact_summary as Partial<TestReportArtifact>).commands?.map(
     ({ command_id, passed, exit_code, timed_out, duration_ms })=>({ command_id, passed, exit_code, timed_out, duration_ms })) : undefined;
   const {audit_binding,...rest}=step;
+  // Contract runs only publish fixed categories, never model-authored free text.
+  const choices = verdict === 'needs_input' && decisionOptions.safeParse(step.artifact_summary.decision_options);
   return { ...rest, failure_message:null, artifact_summary:{ verdict,reviewed_sha,candidate_sha,worktree_fingerprint:audit_binding?.fingerprint ?? worktree_fingerprint,worktree_dirty,
+    ...(choices && choices.success ? { decision_kinds: choices.data.map(o => o.kind) } : {}),
     overall_passed,missing_criteria_indices,rule_results,commands,reconnecting,activity,evidence_ids:audit_binding?.evidence_ids ?? evidence_ids } };
 }
 
@@ -55,9 +59,11 @@ function publicDelivery(d:Record<string,unknown>|null) {
 function waitLabel(reason:string|null) {
   if (!reason) return null;
   if (reason.startsWith('已确认违反限制')) return '已确认违反限制';
+  if (reason.startsWith('重复提问')) return '重复提问';
+  if (/^(Repair budget|Plan revision budget|Budget exceeded|workflow_timeout)/.test(reason)) return '预算不足';
   if (reason.includes('缺少历史')) return '缺少历史证据';
   if (reason.includes('隔离')) return '缺少隔离能力';
-  if (reason.includes('user decision')) return '需要业务决定';
+  if (reason.includes('user decision') || reason.startsWith('Plan review needs user input:')) return '需要业务决定';
   if (reason.includes('补证')) return '补证未解决';
   return '等待本地核查';
 }

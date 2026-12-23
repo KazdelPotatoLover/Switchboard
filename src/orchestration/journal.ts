@@ -53,6 +53,9 @@ export const runControlCommandSchema = z.object({
   id: z.uuid(),
   action: z.enum(['pause', 'resume', 'cancel', 'correct', 'switch_role_model']),
   expected_control_version: z.number().int().positive(),
+  admin_reply: z.string().trim().min(1).max(1600).optional(),
+  admin_snapshot: z.object({ epoch:z.number().int(), goal:z.number().int(), task:z.number().int(),
+    state:z.string(), candidate:z.string().nullable() }).optional(),
   reason: z.string().max(1000).optional(),
   correction: z.object({
     confirm_upgrade:z.literal(true).optional(),
@@ -271,6 +274,8 @@ export const orchestrationRunJournalSchema = z.object({
   steps: z.array(runStepRecordSchema).default([]),
   events: z.array(runPendingEventSchema).default([]),
   pending_controls: z.array(runControlCommandSchema).default([]),
+  admin_reply: z.object({ epoch:z.number().int().positive(), answer:z.string().min(1).max(1600),
+    goal:z.number().int(), task:z.number().int(), step:z.uuid().optional() }).optional(),
   pending_memory_writes: z.array(pendingMemoryWriteSchema).default([]),
   parallel_subtasks: z.array(parallelSubtaskStateSchema).default([]),
   pending_resume: pendingResumeRequestSchema.nullable().default(null),
@@ -430,6 +435,12 @@ export function enqueueRunControlCommand(
     const existing = commands.find(c => c.id === cmd.id);
     if (existing) {
       return { journal, command: existing, duplicate: true };
+    }
+    const expected = cmd.admin_snapshot;
+    if (expected && (journal.run_epoch !== expected.epoch || journal.state !== expected.state ||
+        journal.requirement_version !== expected.goal || journal.task_definition_version !== expected.task ||
+        journal.candidate_sha !== expected.candidate || commands.some(c => c.status === 'accepted' && !c.applied))) {
+      throw new Error('后台指令已过期或已有本地指令');
     }
     if (cmd.expected_control_version !== journal.control_version) {
       throw new Error(`STALE_CONTROL_VERSION: expected ${cmd.expected_control_version}, current is ${journal.control_version}`);

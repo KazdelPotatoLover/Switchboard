@@ -116,6 +116,8 @@ export async function executeModelStep<T>(step: Step<T>) {
     step.onUpdate({ activity: name });
   };
   const instructions = [
+    '在已有授权和预算内自行处理低风险、可逆的技术选择，遵循项目惯例，记录假设。可返修就提出具体返修，可补证就按契约请求证据，不因例行步骤等待人工确认。不得降低验收标准、虚报通过或扩大权限。',
+    '仅当确实缺少业务判断（decision_type=business）或必须另行授权、存在不可逆风险（authorization）时才用 needs_input（若契约支持）。先检查已有决定，条件未变不得重问。questions_for_user 具体说明要决定什么，summary 说明已查事实、取舍和推荐理由。decision_options 给出 2–4 个真正不同的业务方案，首项推荐；用中文写 label 和 impact（后果与代价），kind 为 minimal 或 revise。暂缓、追问、补证不是业务选项。不得包含源码、路径或敏感信息。',
     writer ? '只允许在隔离工作树中使用文件编辑工具，写入范围：' + JSON.stringify(options.allowed_write_paths) : '严格只读。不得改文件、提交或执行测试。',
     '优先用内置文件读取、目录列表、代码搜索工具（如 view_file、list_dir、grep_search，若可用）。仅访问项目内非敏感文件。',
     '禁止 Shell（包括 find）、网络、访问凭据和递归调度。被拒绝后不要重复请求，改用许可工具或已有上下文；证据不足时明确记录限制。',

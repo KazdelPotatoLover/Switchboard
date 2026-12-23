@@ -25,7 +25,7 @@ export function previousAudit(j:OrchestrationRunJournal, sha:string, fingerprint
       step.input_version!==j.requirement_version || step.task_definition_version!==j.task_definition_version ||
       (step.audit_binding && step.audit_binding.fingerprint!==fingerprint)) return;
   const parsed=auditArtifactSchema.safeParse(step.artifact_summary);
-  if (parsed.success && sha.startsWith(parsed.data.reviewed_sha)) return {audit:parsed.data,seen:step.audit_binding?.evidence_ids ?? []};
+  if (parsed.success && sha.startsWith(parsed.data.reviewed_sha)) return {audit:parsed.data,seen:step.audit_binding?.evidence_ids ?? [],stepId:step.id};
 }
 
 export type UnapprovedFailureInfo = {

@@ -126,6 +126,32 @@ function makeTestConfig() {
 }
 
 describe('真实协议故障回归（仅模拟子进程）', () => {
+  it('后台回复仅交给恢复轮次，重新执行代码审查而非直接通过', async () => {
+    const repo=makeTempRepo(), config=makeTestConfig(), requirement=makeRequirement();
+    config.test_commands[0]!.args=['-e','process.exit(0)'];
+    const prompts:string[]=[];
+    const reviewer=new ScriptedAdapter('codex','codex_app_server',(opt,input)=>{
+      prompts.push(input.prompt);
+      const sha=input.prompt.match(/CANDIDATE_SHA: +([0-9a-f]+)/i)?.[1];
+      return {status:'completed',actual_model:opt.requested_model,model_verified:true,usage:null,duration_ms:1,events_count:1,
+        final_text:JSON.stringify({verdict:'needs_input',reviewed_sha:sha,summary:'需要确认',questions_for_user:['兼容旧接口吗？']})};
+    });
+    const engine=new OrchestrationEngine(config,{codex:reviewer,antigravity:reviewer});
+    try {
+      const {journal}=await engine.run({repoRoot:repo,requirement,template:'audit_only'});
+      expect(journal.state).toBe('waiting_input');
+      expect(prompts).toHaveLength(1);
+      applyLocalRunControl({cwd:repo,run_id:journal.run_id,action:'resume',expected_control_version:journal.control_version,
+        admin_snapshot:{epoch:journal.run_epoch,goal:journal.requirement_version,task:journal.task_definition_version,
+          state:journal.state,candidate:journal.candidate_sha},request_id:randomUUID(),admin_reply:'兼容旧接口',spawnWorker:false});
+      const next=await engine.resume({repoRoot:repo,runId:journal.run_id,requirement});
+      expect(prompts).toHaveLength(2);
+      expect(prompts[1]).toContain('兼容旧接口');
+      expect(next.journal.waiting_reason).toMatch(/^重复提问/);
+      expect(next.journal.state).toBe('waiting_input');
+      expect(next.journal.steps.at(-1)?.artifact_summary.verdict).toBe('needs_input');
+    } finally { await engine.dispose(); rmSync(repo,{recursive:true,force:true}); }
+  });
   it('A10：受限任务显式撤销所有写入授权时不能恢复为旧范围',async()=>{
     const repo=makeTempRepo(),cfg=makeTestConfig(),requirement=makeRequirement();
     requirement.acceptance_contract=defineAcceptance(['功能'],'本地候选',undefined,['src'])!;

@@ -25,6 +25,7 @@ import {
   markControlCommandOutcome,
   saveRunJournal,
   type OrchestrationRunJournal,
+  type RunControlCommand,
 } from './journal.js';
 import { WORKFLOW_TEMPLATES, type WorkflowTemplateName } from './types.js';
 
@@ -46,6 +47,8 @@ export type LocalRunControlInput = {
   run_id: string;
   action: 'pause' | 'resume' | 'cancel' | 'correct' | 'switch_role_model';
   expected_control_version: number;
+  admin_reply?: string;
+  admin_snapshot?: RunControlCommand['admin_snapshot'];
   request_id: string;
   reason?: string;
   correction?: {
@@ -430,6 +433,8 @@ export function applyLocalRunControl(input: LocalRunControlInput) {
     id: input.request_id,
     action: input.action,
     expected_control_version: input.expected_control_version,
+    admin_reply: input.admin_reply,
+    admin_snapshot: input.admin_snapshot,
     reason: input.reason,
     correction: input.correction
       ? { ...input.correction, replan: input.correction.replan ?? true }
