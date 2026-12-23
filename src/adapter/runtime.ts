@@ -171,6 +171,7 @@ export class AgentRuntime {
   private polling = false;
   private heartbeatBusy = false;
   private releasing = false;
+  private ackGeneration = 0;
   private pending = new Map<string, Update>();
   private fatal?: Error;
   private timers: NodeJS.Timeout[] = [];
@@ -297,11 +298,19 @@ export class AgentRuntime {
   private control(update: Update) {
     return update.action === 'goal.updated' || update.action === 'project.updated';
   }
+  private async acknowledge(acks: Update[]) {
+    await this.call('switchboard_ack_updates', { ...this.identity(), updates: acks.map(u => ({ delivery_id: u.delivery_id, outcome: this.control(u) ? 'stopped' : 'handled', ...(u.entity_version ? { observed_version: u.entity_version } : {}) })) });
+    this.ackGeneration++;
+    for (const u of acks) this.pending.delete(u.delivery_id);
+  }
   private async poll() {
     if (this.polling || this.stopping) return;
     this.polling = true;
     try {
+      const generation = this.ackGeneration;
       const { updates } = await this.call<{ updates: Update[] }>('switchboard_get_updates', this.identity());
+      // Discard a snapshot from before an ack. Unacked items are redelivered.
+      if (generation !== this.ackGeneration) return;
       for (const u of updates) this.pending.set(u.delivery_id, u);
       // Interrupt on plan/definition changes, not on ordinary peer progress.
       if (updates.some(u => this.control(u)) && this.busy && this.journal.turn_id && this.journal.thread_id && this.codex) {
@@ -447,6 +456,15 @@ export class AgentRuntime {
         const actionable = own.some(c => !c.blocked_reasons.length && (!c.waiting_for_coordination || needsReview(c.id)));
         const eligible = this.journal.lease ? actionable : actionable || board.available_work.length > 0 ||
           board.goals.some(g => g.plan_state === 'ready' && g.uncovered_criteria.length > 0);
+        if (!eligible && board.goals.length && board.goals.every(g => ['paused','cancelled','archived'].includes(g.plan_state))) {
+          // No inference is needed to observe a stop when the transport is idle.
+          const controls = queued.filter(u => this.control(u));
+          if (controls.length) {
+            await this.heartbeat('waiting');
+            await this.acknowledge(controls);
+          }
+          await this.idle(); continue;
+        }
         if ((!initial || this.journal.lease) && !queued.length && !eligible) { await this.idle(); continue; }
         const wasInitial = initial;
         const check = await this.heartbeat('running');
@@ -479,10 +497,7 @@ export class AgentRuntime {
         const handled = turn.status === 'completed' ? this.processed : [];
         const controls = [...this.pending.values()].filter(u => this.control(u));
         const acks = [...new Map([...handled, ...controls].map(u => [u.delivery_id, u])).values()];
-        if (acks.length) {
-          await this.call('switchboard_ack_updates', { ...this.identity(), updates: acks.map(u => ({ delivery_id: u.delivery_id, outcome: this.control(u) ? 'stopped' : 'handled', ...(u.entity_version ? { observed_version: u.entity_version } : {}) })) });
-          for (const u of acks) this.pending.delete(u.delivery_id);
-        }
+        if (acks.length) await this.acknowledge(acks);
         console.log(`Switchboard runtime: turn ${this.journal.turns} ${turn.status}`);
       }
       if (this.fatal) throw this.fatal;
