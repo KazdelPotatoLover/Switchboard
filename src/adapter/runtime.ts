@@ -170,6 +170,7 @@ export class AgentRuntime {
   private busy = false;
   private polling = false;
   private heartbeatBusy = false;
+  private releasing = false;
   private pending = new Map<string, Update>();
   private fatal?: Error;
   private timers: NodeJS.Timeout[] = [];
@@ -217,7 +218,7 @@ export class AgentRuntime {
   }
   private snapshot() { return this.call<Snapshot>('switchboard_get_project', { project_id: this.config.projectId }); }
   private async verifyActiveLease(): Promise<LeaseVerificationResult | null> {
-    if (!this.journal.lease || !this.journal.session_id) {
+    if (this.releasing || !this.journal.lease || !this.journal.session_id) {
       this.leaseVerificationState = 'none';
       this.verifiedContext = undefined;
       return null;
@@ -228,6 +229,8 @@ export class AgentRuntime {
         change_id: lease.change_id,
         session_id: this.journal.session_id,
       });
+      // A heartbeat may return after the main loop has already released this lease.
+      if (this.releasing || this.journal.lease !== lease) return null;
       const verdict = classifyLeaseVerification(lease, this.journal.session_id, ctx, Date.now());
       this.leaseVerificationState = verdict.status;
       if (verdict.status === 'closed') {
@@ -252,6 +255,7 @@ export class AgentRuntime {
       this.verifiedContext = undefined;
       throw new Error(`Responsibility lease lost (${verdict.status}): ${verdict.reason ?? 'stop execution and refresh'}`);
     } catch (error) {
+      if (this.releasing || this.journal.lease !== lease) return null;
       if (error instanceof Error && error.message.startsWith('Responsibility lease lost')) throw error;
       if (error instanceof Error && /^CHANGE_NOT_FOUND:/i.test(error.message)) {
         this.leaseVerificationState = 'unloaded';
@@ -423,15 +427,18 @@ export class AgentRuntime {
         const board = await this.snapshot();
         const ownMap = new Map(board.changes.filter(c => c.claim?.session_id === this.journal.session_id).map(c => [c.id, c]));
         const verified = this.verifiedContext?.task;
-        if (verified?.claim && verified.claim.session_id === this.journal.session_id && !ownMap.has(verified.id)) {
+        if (verified?.claim && verified.claim.id === this.journal.lease?.id && verified.claim.session_id === this.journal.session_id && !ownMap.has(verified.id)) {
           const waiting = Boolean(this.verifiedContext?.blocking);
           ownMap.set(verified.id, { ...verified, waiting_for_coordination: waiting, waiting_for_decision: waiting, status_source: 'agent_report' });
         }
         const own = [...ownMap.values()];
         // Release paused/stale responsibility after the current turn actually stopped.
         for (const c of own.filter(c => c.blocked_reasons.length)) {
-          await this.call('switchboard_manage_claim', { ...this.identity(), operation: 'release', change_id: c.id, lease_id: c.claim!.id, lease_epoch: c.claim!.epoch });
-          this.journal.lease = undefined; this.verifiedContext = undefined; this.leaseVerificationState = 'none'; await this.save();
+          this.releasing = true;
+          try {
+            await this.call('switchboard_manage_claim', { ...this.identity(), operation: 'release', change_id: c.id, lease_id: c.claim!.id, lease_epoch: c.claim!.epoch });
+            this.journal.lease = undefined; this.verifiedContext = undefined; this.leaseVerificationState = 'none'; await this.save();
+          } finally { this.releasing = false; }
         }
         const queued = [...this.pending.values()];
         const needsReview = (id: string) => (this.verifiedContext?.task?.id === id
