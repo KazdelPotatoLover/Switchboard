@@ -1,5 +1,5 @@
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
-import { eq } from 'drizzle-orm';
+import { eq, sql } from 'drizzle-orm';
 import { projects } from '../db/schema.js';
 import { basename, relative } from 'node:path';
 import { z } from 'zod';
@@ -395,10 +395,34 @@ export class LocalProjects {
   }
 
   async boardActor(access: LocalAccess, projectId: string) {
+    const authorized = this.adminGrant(access, projectId);
+    return (await this.project(authorized.owner, authorized.grant)).actor;
+  }
+
+  // A trashed project cannot be reopened on the board. Keep it recoverable
+  // only for the same index owner and a still-valid, unchanged grant.
+  adminFolders(access: LocalAccess) {
+    const scope = this.scope(access);
+    if (!scope) return [];
+    return this.index.list(scope.owner, true).flatMap(row => {
+      const grant = scope.grantFor(row.project_id);
+      if (!grant || row.grant_fingerprint !== digest(grant)) return [];
+      return [{ id: row.project_id, repo: grant.repo,
+        recoveryOnly: access.opened.get(row.project_id) !== digest([scope.owner, grant]) }];
+    });
+  }
+
+  adminGrant(access: LocalAccess, projectId: string) {
     const scope = this.scope(access);
     const grant = scope?.grantFor(projectId);
     if (!scope || !grant || access.opened.get(projectId) !== digest([scope.owner, grant])) throw unauthorized();
-    return (await this.project(scope.owner, grant)).actor;
+    return { owner: scope.owner, grant };
+  }
+
+  private async revokedBefore(id: string) {
+    const [row] = await this.service.db.execute<{ cutoff: string }>(sql`select coalesce(extract(epoch from max(deleted_at))*1000,-1) as cutoff
+      from admin_trash where project_id=${id} and kind='project'`);
+    return Number(row!.cutoff);
   }
 
   // Local actors are repository-scoped. Do not issue or accept a client for
@@ -431,7 +455,7 @@ export class LocalProjects {
     const scope = this.clientScope(admin, credentials, id);
     if (!scope || scope.repo !== actor.repo) throw unauthorized();
     if (!available && change && 'name' in change) throw unauthorized();
-    return { available, ...this.index.updateClients(scope.owner, id, scope.fingerprint, this.clock(), change) };
+    return { available, ...this.index.updateClients(scope.owner, id, scope.fingerprint, this.clock(), change, await this.revokedBefore(id)) };
   }
 
   async clientActor(token: string, current: () => Credential[]): Promise<Actor | undefined> {
@@ -447,7 +471,8 @@ export class LocalProjects {
       if (!scope || scope.repo !== repo) continue;
       const row = this.index.list(scope.owner, true).find(e => e.project_id === id && e.grant_fingerprint === scope.fingerprint);
       const client = row?.clients?.find(c => Date.parse(c.expires_at) > this.clock().getTime() && timingSafeEqual(hash, Buffer.from(c.hash, 'hex')));
-      if (client && !credentials.some(c => c.repo === repo && c.member === clientMember(client))) {
+      if (client && (client.issued_at ? Date.parse(client.issued_at) : 0) > await this.revokedBefore(id) &&
+          !credentials.some(c => c.repo === repo && c.member === clientMember(client))) {
         return { role: 'agent', member: clientMember(client), repo, localClientProject: id };
       }
     }

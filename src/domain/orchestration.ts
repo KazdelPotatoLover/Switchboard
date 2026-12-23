@@ -996,7 +996,7 @@ export async function listProjectRuns(db: Database, actor: Actor, projectId: str
   query: { before?: string; change_id?: string } = {}) {
   await assertProjectScopeForRead(db, actor, projectId);
   const r = t.workflowRuns;
-  const scope = and(eq(r.project_id, projectId), query.change_id ? eq(r.change_id, query.change_id) : undefined);
+  const scope = and(eq(r.project_id, projectId), sql`exists (select 1 from live_changes c where c.id = ${r.change_id})`, query.change_id ? eq(r.change_id, query.change_id) : undefined);
   const [cursor] = query.before ? await db.select({ started: r.started_at, id: r.id })
     .from(r).where(and(scope, eq(r.id, query.before))) : [];
   if (query.before && !cursor) throw new DomainError('RUN_NOT_FOUND', 'Workflow run was not found', 404);
@@ -1081,6 +1081,7 @@ export async function listProjectRuns(db: Database, actor: Actor, projectId: str
 export async function getProjectRunDetail(db: Database, actor: Actor, projectId: string, runId: string, ifNoneMatch?: string) {
   await assertProjectScopeForRead(db, actor, projectId);
   const [run] = await db.select({ ...getTableColumns(t.workflowRuns), revision: sql<string>`xmin::text` }).from(t.workflowRuns).where(and(
+    sql`exists (select 1 from live_changes c where c.id = ${t.workflowRuns.change_id})`,
     eq(t.workflowRuns.id, runId),
     eq(t.workflowRuns.project_id, projectId),
   ));
@@ -1154,6 +1155,7 @@ export async function computeOrchestrationStats(db: Database, actor: Actor, proj
   const r = t.workflowRuns;
   const s = t.workflowSteps;
   const runs = await db.select({ id: r.id, template: r.template, state: r.state }).from(r).where(and(
+    sql`exists (select 1 from live_changes c where c.id = ${r.change_id})`,
     eq(t.workflowRuns.project_id, projectId),
     actor.account ? eq(t.workflowRuns.initiator_user_id, actor.account.user_id) : undefined,
   ));

@@ -305,6 +305,14 @@ export class CollaborationService {
         if (existing.request_hash !== hash) {
           throw new DomainError('IDEMPOTENCY_CONFLICT', 'Request ID was already used with different input', 409);
         }
+        const saved = existing.response as Record<string, { id?: string } | undefined>;
+        const ids = [saved.project?.id, saved.goal?.id, saved.change?.id].filter(Boolean);
+        if (ids.length && (await db.execute(sql`select 1 from admin_trash a where restored_at is null and (
+          a.target in (${sql.join(ids.map(id => sql`${id}::uuid`), sql`,`)}) or
+          exists (select 1 from changes where trash_id=a.id and id=${saved.change?.id ?? null}) or
+          exists (select 1 from goals where trash_id=a.id and id=${saved.goal?.id ?? null})) limit 1`)).length) {
+          throw new DomainError('DELETED', '该记录已移入回收站', 409);
+        }
         return existing.response;
       }
 
@@ -392,6 +400,11 @@ export class CollaborationService {
         let goal: typeof t.goals.$inferSelect;
         let change: t.Change;
         let sessionId: string;
+        if (!existingGoal && (await db.execute(sql`select 1 from goals where project_id=${project.id} and trash_id is not null
+          and conversation_key=${data.conversation_key} and intent_key=${data.intent_key}
+          and ${actor.account ? sql`origin_user_id=${actor.account.user_id}` : sql`origin_member=${actor.member}`}`)).length) {
+          throw new DomainError('DELETED', '该需求已移入回收站', 409);
+        }
         if (existingGoal) {
           const [initialChange] = await db.select().from(t.changes)
             .where(and(eq(t.changes.project_id, project.id), eq(t.changes.goal_id, existingGoal.id)))

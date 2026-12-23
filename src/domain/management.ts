@@ -50,6 +50,8 @@ export class Management {
     }
     const [existing] = await this.db.select().from(t.projects).where(and(eq(t.projects.repo, this.actor.repo), eq(t.projects.is_default, true)));
     if (existing) return existing;
+    const deleted = await this.db.execute(sql`select 1 from projects where repo=${this.actor.repo} and is_default and trash_id is not null`);
+    if (deleted.length) throw new DomainError('PROJECT_DELETED', '默认项目已删除，请恢复或明确指定其他项目', 409);
     const [p] = await this.db.insert(t.projects).values({ id: randomUUID(), repo: this.actor.repo, title: '默认项目', is_default: true }).returning();
     return p!;
   }

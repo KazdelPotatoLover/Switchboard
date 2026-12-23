@@ -137,6 +137,9 @@ export async function importLegacyDatabase(params: {
         srcClient`SELECT * FROM decision_reviews`,
       ]);
 
+      if ([srcProjects,srcGoals,srcChanges].some(rows=>rows.some(row=>row.trash_id))) {
+        throw new Error('源库包含回收站记录；旧版导入工具不能安全保留删除状态，已停止导入。');
+      }
       sourceCounts.projects = srcProjects.length;
       sourceCounts.milestones = srcMilestones.length;
       sourceCounts.goals = srcGoals.length;

@@ -54,7 +54,8 @@ export const accountTickets = pgTable('account_tickets', {
   revoked_at: timestamp('revoked_at', { withTimezone: true, mode: 'string' }),
 });
 
-export const projects = pgTable('projects', {
+// Migration 018: simple updatable views keep soft-deleted rows out of all domain paths.
+export const projects = pgTable('live_projects', {
   ...identity(), title: text('title').notNull(), description: text('description').notNull().default(''),
   state: text('state').notNull().default('active'), planning_agents: jsonb('planning_agents').$type<string[]>().notNull().default([]),
   is_default: boolean('is_default').notNull().default(false), version: integer('version').notNull().default(1),
@@ -122,11 +123,11 @@ export const auditEvents = pgTable('audit_events', {
   metadata: jsonb('metadata').$type<Record<string, unknown>>().notNull().default({}),
   created_at: timestamp('created_at', { withTimezone: true, mode: 'string' }).notNull().defaultNow(),
 });
-export const milestones = pgTable('milestones', {
+export const milestones = pgTable('live_milestones', {
   ...identity(), project_id: uuid('project_id').notNull().references(() => projects.id), title: text('title').notNull(),
   due_date: text('due_date'), state: text('state').notNull().default('planned'), version: integer('version').notNull().default(1),
 });
-export const goals = pgTable('goals', {
+export const goals = pgTable('live_goals', {
   acceptance_contract: jsonb('acceptance_contract').$type<AcceptanceContract>(),
   model_name: text('model_name'),
   ...identity(), title: text('title').notNull(), objective: text('objective').notNull(),
@@ -149,7 +150,7 @@ export const sessions = pgTable('sessions', {
   membership_id: uuid('membership_id').references(() => projectMemberships.id),
   credential_id: uuid('credential_id').references(() => agentCredentials.id),
 });
-export const changes = pgTable('changes', {
+export const changes = pgTable('live_changes', {
   model_name: text('model_name'),
   ...identity(), project_id: uuid('project_id').notNull().references(() => projects.id),
   goal_id: uuid('goal_id').notNull().references(() => goals.id), title: text('title').notNull(),
@@ -192,7 +193,7 @@ export const changeSessions = pgTable('change_sessions', {
   project_id: uuid('project_id').notNull().references(() => projects.id),
   change_id: uuid('change_id').notNull().references((): AnyPgColumn => changes.id), session_id: uuid('session_id').notNull().references(() => sessions.id),
 }, t => [primaryKey({ columns: [t.change_id, t.session_id] })]);
-export const findings = pgTable('findings', {
+export const findings = pgTable('live_findings', {
   model_name: text('model_name'),
   ...identity(), project_id: uuid('project_id').notNull().references(() => projects.id),
   change_id: uuid('change_id').notNull().references((): AnyPgColumn => changes.id),
@@ -204,7 +205,7 @@ export const findings = pgTable('findings', {
   feedback: jsonb('feedback').$type<FeedbackMeta | null>(),
 }, t => [index('findings_change_idx').on(t.change_id)]);
 export type DecisionOption = { id: string; label: string; description: string; pros: string[]; cons: string[] };
-export const decisions = pgTable('decisions', {
+export const decisions = pgTable('live_decisions', {
   ...identity(), project_id: uuid('project_id').references(() => projects.id),
   question: text('question').notNull(), context: text('context').notNull(), category: text('category').notNull(),
   urgency: text('urgency').notNull(), status: text('status').notNull().default('negotiating'),
