@@ -4,7 +4,8 @@ import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { canAsk, reviewQuestion } from '../src/client/review-question.js';
 import { defineAcceptance } from '../src/domain/acceptance.js';
 import { AntigravityACPAdapter } from '../src/adapter/antigravity.js';
 import { CodexAppServerAdapter } from '../src/adapter/codex-orchestration.js';
@@ -12,7 +13,7 @@ import { CompanyGPTAPIAdapter } from '../src/adapter/company-gpt.js';
 import { createDefaultOrchestrationConfig, intersectWriteScopes } from '../src/orchestration/config.js';
 import { OrchestrationEngine } from '../src/orchestration/engine.js';
 import { applyLocalRunControl, confirmLocalStop, getLocalRunStatus } from '../src/orchestration/controller.js';
-import { enqueueRunControlCommand, loadRunJournal } from '../src/orchestration/journal.js';
+import { enqueueRunControlCommand, loadRunJournal, saveRunJournal } from '../src/orchestration/journal.js';
 import { detectParallelScopeOverlaps, integrateParallelBranches } from '../src/orchestration/parallel.js';
 import type {
   AdapterAvailability,
@@ -126,6 +127,40 @@ function makeTestConfig() {
 }
 
 describe('真实协议故障回归（仅模拟子进程）', () => {
+  it('只读追问携带前文并计入预算，不生成步骤或恢复任务，最后一次额度留给复审',async()=>{
+    const repo=makeTempRepo(),config=makeTestConfig(),requirement=makeRequirement();
+    config.test_commands[0]!.args=['--version'];
+    const reviewer=new ScriptedAdapter('codex','codex_app_server',(opt,input)=>{
+      const sha=input.prompt.match(/CANDIDATE_SHA: +([0-9a-f]+)/i)?.[1];
+      return {status:'completed',actual_model:opt.requested_model,model_verified:true,usage:null,duration_ms:1,events_count:1,
+        final_text:JSON.stringify({verdict:'needs_input',reviewed_sha:sha,summary:'需要确认',questions_for_user:['兼容吗？']})};
+    });
+    const engine=new OrchestrationEngine(config,{codex:reviewer});
+    try {
+      const {journal}=await engine.run({repoRoot:repo,requirement,template:'audit_only'});
+      writeFileSync(join(repo,'.switchboard','orchestration.json'),JSON.stringify(config));
+      const current=loadRunJournal(repo,journal.run_id)!;
+      current.owner_pid=0;
+      current.budget_usage.model_tasks=config.budgets.max_model_tasks-2;
+      saveRunJournal(repo,current);
+      const j=loadRunJournal(repo,journal.run_id)!;
+      vi.stubEnv('SWITCHBOARD_ADMIN_QUESTIONS','0');
+      expect(canAsk(repo,j)).toBe(false);
+      vi.stubEnv('SWITCHBOARD_ADMIN_QUESTIONS','1');
+      expect(canAsk(repo,j)).toBe(true);
+      const chat=new ScriptedAdapter('codex','codex_app_server',(opt,input)=>{
+        expect(opt.access_mode).toBe('read_only');expect(opt.allowed_write_paths).toEqual([]);
+        expect(input.prompt).toContain('旧客户端');expect(input.prompt).toContain('还有谁在用');
+        return {status:'completed',actual_model:opt.requested_model,model_verified:true,usage:null,duration_ms:1,events_count:1,
+          final_text:JSON.stringify({answer:'外部调用尚不确定'})};
+      });
+      expect(await reviewQuestion(repo,j,'还有谁在用？',[{kind:'reply',body:'旧客户端'}],()=>({codex:chat}))).toBe('外部调用尚不确定');
+      const next=loadRunJournal(repo,journal.run_id)!;
+      expect(next.state).toBe('waiting_input');expect(next.run_epoch).toBe(j.run_epoch);
+      expect(next.steps).toEqual(j.steps);expect(next.budget_usage.model_tasks).toBe(j.budget_usage.model_tasks+1);
+      expect(canAsk(repo,next)).toBe(false);expect(chat.calls).toBe(1);
+    } finally {vi.unstubAllEnvs();await engine.dispose();rmSync(repo,{recursive:true,force:true});}
+  });
   it('后台回复仅交给恢复轮次，重新执行代码审查而非直接通过', async () => {
     const repo=makeTempRepo(), config=makeTestConfig(), requirement=makeRequirement();
     config.test_commands[0]!.args=['-e','process.exit(0)'];
