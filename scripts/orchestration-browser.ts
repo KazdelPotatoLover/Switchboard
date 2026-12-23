@@ -181,7 +181,7 @@ try {
   await page.waitForFunction(() => document.querySelector('#orch-badge')?.textContent === '1', null, { timeout: 3500 });
   assert.equal(detailRequests, 0, '画板无需预取运行详情');
   assert.equal(statsRequests, 0);
-  const waiting = page.getByRole('button', { name: '独立审计 · 等待人工处理' });
+  const waiting = page.getByRole('button', { name: '1 条运行受阻 · 查看原因' });
   await waiting.click({ timeout: 3500 });
   await page.waitForSelector('.orch-run-card');
   await page.waitForSelector('.orch-step-card');

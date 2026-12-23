@@ -75,7 +75,7 @@ try {
     status: outcome === 'timeout' ? 'failed' : 'completed', failure_code: outcome === 'timeout' ? 'session_timeout' : null,
     artifact_summary: phase === 'testing' ? { overall_passed: true, candidate_sha: run.candidate_sha,
       missing_criteria_indices: [], commands: [{ command_id: 'unit', passed: true, exit_code: 0, timed_out: false }] }
-      : { verdict: outcome, summary: '仅供详情查看' },
+      : { verdict: outcome, summary: '仅供详情查看', ...(outcome === 'needs_input' ? { decision_kinds: ['evidence', 'defer'] } : {}) },
   }));
   await connection.db.insert(t.workflowSteps).values([...steps].reverse());
   await connection.db.insert(t.workflowEvents).values([1, 2].map(epoch => ({
@@ -83,7 +83,7 @@ try {
     event_type: 'step.retry', source: 'local_executor', payload: { step_id: steps[epoch === 1 ? 0 : 4]!.id, reason: 'stream_eof' },
   })));
   browser = await chromium.launch({ executablePath: process.env.SWITCHBOARD_CHROMIUM_PATH });
-  const page = await browser.newPage();
+  const page = await (await browser.newContext()).newPage();
   page.setDefaultTimeout(6000);
   const errors: string[] = [];
   const details: string[] = [];
@@ -144,6 +144,30 @@ try {
   await panel.getByRole('button', { name: '查看执行历史' }).click();
   await page.locator('.orch-step-card').first().waitFor();
   assert.equal(await page.locator('.orch-step-card').count(), 10);
+  const reply = page.getByRole('button', { name: '查看处理方式' });
+  await reply.click();
+  const dialog = page.locator('dialog.run-decision');
+  await dialog.getByText('查看重做范围与预算').click({timeout:4000});
+  assert.equal(await dialog.locator('textarea').count(),0);
+  assert.equal(await dialog.getByText('确认并继续').count(),0);
+  await page.screenshot({path:'.switchboard/screenshots/decision-history.png'});
+  await dialog.getByText('保留结果，暂不验收',{exact:true}).click();
+  await dialog.getByText(/已保留当前结果/).waitFor({timeout:4000});
+  await dialog.getByText('关闭').click();
+  await reply.click();
+  await dialog.getByText(/已保留当前结果/).waitFor({timeout:4000});
+  const old=await connection.client`select xmin::text version from workflow_runs where id=${run.id}`;
+  await connection.db.update(t.workflowRuns).set({ waiting_reason: run.waiting_reason }).where(eq(t.workflowRuns.id, run.id));
+  const result=await page.evaluate(async ({run,version})=>{
+    const session=await (await fetch('/api/v1/local/session')).json();
+    return (await fetch('/api/v1/local/admin/decision',{method:'POST',headers:{'X-CSRF-Token':session.data.csrf_token,'Content-Type':'application/json'},
+      body:JSON.stringify({project:run.project_id,run:run.id,op:'hold',revision:version,turn:'1'})})).status;
+  },{run,version:old[0]!.version});
+  assert.equal(result,409);
+  await dialog.getByText('关闭').click();
+  assert.equal((await connection.client`select * from admin_commands`).length,0);
+  assert.equal((await connection.client`select kind from run_decision_events`)[0]!.kind,'hold');
+  assert(!(await readdir(soloState)).includes('run-replies'));
   await page.click('#drawer-close');
   assert.deepEqual(errors, []);
   const response = await page.request.get(new URL('/api/v1/atlas?project_id=' + goal.project_id, page.url()).href);

@@ -12,6 +12,25 @@ const LABEL_CHARS = 32;
 const LABEL_LINES = 3;
 const HUB_THRESHOLD = 3;
 
+// Both the canvas and the admin inbox display the same sanitized decisions.
+const replyLabels = new Map([
+  ['evidence', '先核查并补齐证据，再按原标准复验'], ['minimal', '保留原目标，采用最小可逆改动'],
+  ['revise', '先修订方案并复核，不扩大写入范围'], ['clarify', '先列出仍缺少的业务信息，暂不修改'],
+  ['defer', '保留当前候选，暂缓处理'],
+]);
+
+export function replyChoices(last, reason) {
+  const a = last?.status === 'completed' && last.artifact_summary?.verdict === 'needs_input' ? last.artifact_summary : {};
+  const kinds = Array.isArray(a.decision_kinds) ? [...new Set(a.decision_kinds.filter(k => replyLabels.has(k)))] : [];
+  let choices = Array.isArray(a.decision_options) ? a.decision_options.filter(o => replyLabels.has(o?.kind) &&
+    typeof o.label === 'string' && typeof o.impact === 'string').slice(0, 4) : [];
+  if (!choices.length) choices = kinds.slice(0, 4).map(kind => ({ kind, label: replyLabels.get(kind) }));
+  const suggested = choices.length >= 2;
+  if (!suggested) choices = [/证据|补证|evidence/i.test(reason) ? 'evidence' : 'clarify', 'defer']
+    .map(kind => ({ kind, label: replyLabels.get(kind) }));
+  return { choices, suggested };
+}
+
 const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
 const charWidth = (c) => (/^[MWmw@%]$/.test(c) ? 1.8 : /^[A-Z]$/.test(c) ? 1.35 : /^[\x20-\x7e]$/.test(c) ? 1.05 : 2);
 const textWidth = (s) => [...graphemes.segment(s)].reduce((sum, { segment }) => sum + charWidth(segment), 0);

@@ -1119,6 +1119,7 @@ export async function getProjectRunDetail(db: Database, actor: Actor, projectId:
       run: {
         id: run.id,
         passing_test_step_id: currentTest,
+        revision: run.revision,
         project_id: run.project_id,
         change_id: run.change_id,
         goal_id: run.goal_id,

@@ -9,6 +9,7 @@ import {
   layoutCollaborationGraph,
   modelLabel,
   orchestrationNotice,
+  replyChoices,
 } from "/graph.js";
 import { hitTestNode, renderCanvasFrame } from "/canvas-renderer.js";
 import { createFolderPicker } from "/folders.js";
@@ -173,6 +174,7 @@ const outcomeLabels = {
 // App state
 let authMode = "local";
 let foldersEnabled = false;
+let decisionCards=false;
 let folderSession = null;
 let folderProject = "";
 const folderPicker = createFolderPicker({ api, el, newRequestId, onOpen: id => selectProject(id, true) });
@@ -324,6 +326,8 @@ function applyAuthModeUi() {
 }
 
 function clearSession() {
+  document.querySelector('dialog.run-decision')?.close();
+  document.querySelector('.run-reply')?.remove();
   abortInflight();
   folderPicker.close();
   folderSession = null;
@@ -410,7 +414,7 @@ async function loadFolderSession() {
   }
 }
 
-async function api(path, body, methodOverride, cache) {
+async function api(path, body, methodOverride, cache, match) {
   const generation = sessionGeneration;
   const method = methodOverride ?? (body !== undefined ? "POST" : "GET");
   const headers = {};
@@ -418,7 +422,9 @@ async function api(path, body, methodOverride, cache) {
     path = path.replace('/api/v1/projects/', '/api/v1/local/projects/');
   }
   if (folderSession && path.startsWith('/api/v1/local/')) headers['X-CSRF-Token'] = folderSession.csrf_token;
+  if (folderProject && path.startsWith('/api/v1/local/admin/')) headers['X-Admin-Folder']=folderProject;
   if (cache?.etag) headers["If-None-Match"] = cache.etag;
+  if (match) headers['If-Match'] = match;
   if (body !== undefined) headers["Content-Type"] = "application/json";
   if (authMode === "accounts" && csrfToken && !["GET", "HEAD", "OPTIONS"].includes(method)) {
     headers["X-CSRF-Token"] = csrfToken;
@@ -865,7 +871,7 @@ function renderStatusBar() {
     const first = waitingRuns[0];
     const phase = orchestrationNotice(first) ?? orchStateLabels[first.current_step?.phase];
     const label = waitingRuns.length === 1 && phase ? `${phase} · 等待人工处理` : `${waitingRuns.length} 条协同运行等待人工处理`;
-    const chip = el("button", "status-chip warn", label);
+    const chip = el("button", "status-chip warn", decisionCards ? waitingRuns.length+' 条运行受阻 · 查看原因' : label);
     chip.type = "button";
     chip.addEventListener("click", () => {
       selectedOrchRunId = first.id;
@@ -1919,6 +1925,85 @@ function stepModelLabel(step, reconnecting) {
   return step.actual_model;
 }
 
+async function openRunReply({ data: { run, steps }, etag }) {
+  if (decisionCards) {
+    try {
+      const {openDecision}=await import('/decision-card.js');
+      const prefix=authMode==='accounts'?'/api/v1/admin':'/api/v1/local/admin';
+      await openDecision({project:run.project_id,run:run.id,request:(path,body)=>api(prefix+path,body)});
+    } catch (e) {message(e.message,true);}
+    return;
+  }
+  const url = '/api/v1/local/projects/' + run.project_id + '/runs/' + run.id + '/reply' + (folderProject ? '?folder=1' : '');
+  const dialog = el('dialog', 'run-reply');
+  dialog.setAttribute('aria-label', '回复等待事项');
+  const close = el('button', '', '关闭');
+  close.onclick = () => dialog.close();
+  dialog.onclose = () => dialog.remove();
+  const status = el('p', 'small muted', '正在读取本机回复…');
+  status.setAttribute('role', 'status');
+  dialog.append(close, el('h3', '', '回复等待事项'), el('p', 'prewrap', run.waiting_reason || '需要确认'), status);
+  document.body.append(dialog);
+  dialog.showModal();
+  let saved;
+  try { saved = await api(url, undefined, 'GET', null, etag); }
+  catch (error) { status.textContent = error.message; return; }
+  if (!dialog.isConnected) return;
+  const last = steps.filter(s => s.run_epoch === run.run_epoch && !s.subtask_id).at(-1);
+  const { choices, suggested } = replyChoices(last, run.waiting_reason);
+  dialog.append(el('strong', '', suggested ? '模型建议' : '通用建议（本轮无可用模型选项）'));
+  const answer = el('textarea');
+  answer.rows = 4;
+  answer.maxLength = 1600;
+  answer.placeholder = '直接输入自己的决定，或修改所选建议。请勿填写凭据。';
+  answer.setAttribute('aria-label', '自定义回复');
+  answer.value = saved?.answer ?? '';
+  const action = el('select');
+  action.setAttribute('aria-label', '处理意向');
+  for (const [value, name] of [['continue', '核查后继续'], ['defer', '暂缓'], ['cancel', '终止本轮']]) action.add(new Option(name, value));
+  action.value = saved?.action ?? 'continue';
+  choices.forEach((o, i) => {
+    const pick = el('button', 'reply-choice', (suggested && !i ? '推荐 · ' : '') + o.label);
+    if (o.impact) pick.append(el('span', 'small muted', o.impact));
+    pick.onclick = () => {
+      answer.value = o.label;
+      action.value = ['defer', 'clarify'].includes(o.kind) ? 'defer' : 'continue';
+      answer.dispatchEvent(new Event('input'));
+      answer.focus();
+    };
+    dialog.append(pick);
+  });
+  const save = el('button', 'primary', '保存回复');
+  const copy = el('button', '', '复制给原对话');
+  const preview = el('textarea');
+  preview.readOnly = true;
+  preview.rows = 4;
+  preview.setAttribute('aria-label', '交接内容');
+  function update() {
+    const current = saved && saved.answer === answer.value.trim() && saved.action === action.value;
+    save.disabled = !answer.value.trim() || !!current;
+    copy.hidden = preview.hidden = !current;
+    status.textContent = current ? '已保存到本机。请复制给原编程对话执行，尚未改变运行状态。' : '仅保存到本机，不会自动启动模型、放行验收或终止任务。';
+    if (current) preview.value = '请核对 Switchboard 运行 ' + run.id + ' 第 ' + run.run_epoch + ' 轮及当前等待状态。处理意向：' +
+      action.selectedOptions[0].text + '。我的回复：' + saved.answer + '。仅在原授权和预算内处理，不跳过证据或安全检查。';
+  }
+  answer.oninput = action.onchange = update;
+  save.onclick = async () => {
+    save.disabled = true;
+    try {
+      saved = await api(url, { action: action.value, answer: answer.value.trim() }, 'POST', null, etag);
+      answer.value = saved.answer;
+      update();
+    } catch (error) { status.textContent = error.message; save.disabled = false; }
+  };
+  copy.onclick = async () => {
+    try { await navigator.clipboard.writeText(preview.value); status.textContent = '已复制，请粘贴到原编程对话。'; }
+    catch { preview.select(); status.textContent = '请手动复制已选中的交接内容。'; }
+  };
+  dialog.append(answer, action, save, copy, preview);
+  update();
+}
+
 function renderRunDetail(body, report, stage = null) {
   const detailSec = el("section", "drawer-section");
   detailSec.append(el("h3", "", stage ? (orchStateLabels[stage.phase] ?? stage.phase) + ' · 尝试记录' : '执行详情与时间线'));
@@ -1940,7 +2025,12 @@ function renderRunDetail(body, report, stage = null) {
   }
 
   const r = detail.run;
-  if (r.waiting_reason) detailSec.append(el('p', 'isolation-note', '等待原因：' + r.waiting_reason + ' · 发起人可回原编程对话继续'));
+  if (r.state === 'waiting_input' && (decisionCards ? folderSession || activeProjectMeta()?.role==='owner' : folderSession?.recent) && report.etag) {
+    const reply = el('button', 'primary', decisionCards?'查看处理方式':'回复等待事项');
+    reply.onclick = () => openRunReply(report);
+    detailSec.append(reply);
+  }
+  if (r.waiting_reason) detailSec.append(el('p', 'isolation-note', '等待原因：' + r.waiting_reason));
   const usage = r.budget_usage ?? {};
   const budget = r.budget ?? {};
   detailSec.append(el("p", "small muted", `预算使用：模型任务 ${usage.model_tasks ?? 0}/${budget.max_model_tasks ?? "-"} · 方案修订 ${usage.plan_revisions ?? 0}/${budget.max_plan_revisions ?? "-"} · 返修 ${usage.repairs ?? 0}/${budget.max_repairs ?? "-"} · 耗时 ${formatDurationMs(usage.elapsed_ms)}`));
@@ -2825,6 +2915,7 @@ async function refreshFindings() {
 }
 
 async function selectProject(id, fromFolder = false) {
+  document.querySelector('.run-reply')?.remove();
   abortInflight();
   if (folderProject || fromFolder) {
     if (drawerState) closeDrawer();
@@ -3278,6 +3369,7 @@ function toggleFull() {
 
 window.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
+    if (e.defaultPrevented || document.querySelector('dialog[open]')) return;
     if (isFull) toggleFull();
     else if (drawerState) closeDrawer();
   }
@@ -3543,6 +3635,7 @@ async function boot() {
       const payload = await res.json();
       if (payload?.data?.auth_mode === "accounts") authMode = "accounts";
       foldersEnabled = payload?.data?.solo_workspace === true;
+      decisionCards = payload?.data?.decision_cards === true;
     }
   } catch { /* fall back to local */ }
   applyAuthModeUi();

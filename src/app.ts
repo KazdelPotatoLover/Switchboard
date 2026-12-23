@@ -20,9 +20,11 @@ import type { CollaborationService } from './domain/service.js';
 import { LocalFolders } from './local/folders.js';
 import type { SoloBridgeHost } from './local/bridge-host.js';
 import { LocalProjects, type LocalAccess } from './local/projects.js';
+import { localReply } from './local/run-reply.js';
 import { adminQuery, actionInput, adminAction, listAdmin } from './domain/admin.js';
 import { lifecycle, lifecycleInput, type AdminScope } from './domain/lifecycle.js';
 import { requestControl, controlInput, exchange, exchangeInput } from './domain/admin-control.js';
+import { decideRun, decisionInput } from './domain/decision-card.js';
 import { handleMcp } from './mcp/server.js';
 
 export type AppOptions = {
@@ -164,12 +166,14 @@ export function createApp(options: AppOptions) {
     data: {
       auth_mode: authMode,
       ...(options.soloRoot ? { solo_workspace: true } : {}),
+      ...(options.soloRoot || projectAccess ? { decision_cards: true } : {}),
       instance_id: authMode === 'accounts' ? (instanceId || null) : null,
       public_origin: options.publicOrigin ?? null,
     },
   }));
 
   app.get('/', c => c.html(readFileSync(resolve('public/index.html'), 'utf8')));
+  app.get('/decision-card.js', c => { c.header('Content-Type','application/javascript'); return c.body(readFileSync(resolve('public/decision-card.js'),'utf8')); });
   app.get('/graph.js', c => { c.header('Content-Type', 'application/javascript'); return c.body(readFileSync(resolve('public/graph.js'), 'utf8')); });
   app.get('/canvas-renderer.js', c => { c.header('Content-Type', 'application/javascript'); return c.body(readFileSync(resolve('public/canvas-renderer.js'), 'utf8')); });
   app.get('/app.js', c => { c.header('Content-Type', 'application/javascript'); return c.body(readFileSync(resolve('public/app.js'), 'utf8')); });
@@ -844,6 +848,25 @@ export function createApp(options: AppOptions) {
     return c.get('actor')!;
   };
 
+  if (local && options.soloState) {
+    const state = options.soloState;
+    // Historical private drafts remain readable, but new decisions have a single write path.
+    app.get('/api/v1/local/projects/:id/runs/:runId/reply', async c => {
+      const projectId = uuidSchema.parse(c.req.param('id'));
+      const runId = uuidSchema.parse(c.req.param('runId'));
+      const access = c.get('localAccess');
+      const actor = c.req.query('folder') === '1' ? await local.boardActor(access, projectId) : c.get('actor')!;
+      const { etag, data } = await getProjectRunDetail(options.service.db, actor, projectId, runId);
+      if (data?.run.state !== 'waiting_input' || c.req.header('if-match') !== etag) {
+        throw new DomainError('RUN_CHANGED', '运行已更新，请重新打开执行历史', 409);
+      }
+      const { admin } = access.current();
+      const reply = await localReply(state, admin.member, projectId, runId, etag);
+      c.header('Cache-Control', 'no-store');
+      return c.json({ data: reply, meta: { request_id: c.get('requestId') } });
+    });
+  }
+
   const retention = z.coerce.number().int().min(1).max(3650).default(30).parse(process.env.SWITCHBOARD_TRASH_DAYS);
   if (folders || projectAccess) {
     const base = folders ? '/api/v1/local/admin' : '/api/v1/admin';
@@ -879,6 +902,12 @@ export function createApp(options: AppOptions) {
         }
       }
       const data = await lifecycle(options.service.db,scope,body,retention);
+      return c.json({data,meta:{request_id:c.get('requestId')}});
+    });
+    app.post(base + '/decision', async c => {
+      const input=decisionInput.parse(await c.req.json());
+      const data=await decideRun(options.service.db,scopeFor(c),input);
+      c.header('Cache-Control','no-store');
       return c.json({data,meta:{request_id:c.get('requestId')}});
     });
     app.post(base + '/control', async c => {
