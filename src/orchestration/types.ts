@@ -359,8 +359,12 @@ export const testCommandOutcomeSchema = z.object({
   duration_ms: z.number().int().min(0),
   output_excerpt: z.string().max(4000),
   truncated: z.boolean(),
-  failure_category: z.enum(['none', 'assertion', 'compile', 'timeout', 'spawn_error', 'missing_command', 'nonzero_exit']),
+  failure_category: z.enum(['none', 'assertion', 'compile', 'timeout', 'spawn_error', 'missing_command', 'test_environment', 'nonzero_exit']),
 }).strict();
+
+export function isTestEnvironmentFailure(code: string | null): boolean {
+  return code === 'test_environment' || code === 'spawn_error' || code === 'missing_command';
+}
 
 export const testReportArtifactSchema = z.object({
   rule_results: z.array(z.object({ rule_id: ruleId, status: z.enum(['passed','failed','unmapped','not_run']), command_ids: z.array(z.string().max(64)) }).strict()).optional(),

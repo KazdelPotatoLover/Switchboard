@@ -166,6 +166,30 @@ describe('Git worktree & test execution isolation (B3)', () => {
     }
   });
 
+  it('只把明确的 TypeScript 加载错误归为环境故障，不吞掉业务断言或编译错误', async () => {
+    const repo = createTempGitRepo();
+    try {
+      const messages = [
+        '# TypeError [ERR_UNKNOWN_FILE_EXTENSION]: Unknown file extension ".ts" for /tmp/app.ts\n# fail 1',
+        'Error [ERR_NO_TYPESCRIPT]: Node.js is not compiled with TypeScript support',
+        'AssertionError [ERR_ASSERTION]: Expected ERR_NO_TYPESCRIPT or ERR_UNKNOWN_FILE_EXTENSION',
+        'src/app.ts: error TS2322: Type string is not assignable to number',
+        'Error: Cannot find module "./misspelled"',
+      ];
+      const report = await runApprovedTestCommands({
+        worktreePath: repo, criteriaIndices: [0],
+        commands: messages.map((message, i) => ({
+          id: 'check_' + i, label: '分类测试', command: process.execPath,
+          args: ['-e', 'console.error(' + JSON.stringify(message) + '); process.exit(1)'], timeout_seconds: 10, env_allowlist: [],
+        })),
+      });
+      expect(report.commands.map(c => c.failure_category)).toEqual([
+        'test_environment', 'test_environment', 'assertion', 'compile', 'compile',
+      ]);
+      expect(report.overall_passed).toBe(false);
+    } finally { rmSync(repo, { recursive: true, force: true }); }
+  });
+
   it('detects failing commands and timeouts honestly', async () => {
     const repo = createTempGitRepo();
     try {

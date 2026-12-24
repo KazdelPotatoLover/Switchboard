@@ -2,6 +2,7 @@ import type { OrchestrationRunJournal, ReplayCheckpoint } from './journal.js';
 import {
   auditArtifactSchema,
   implementationArtifactSchema,
+  isTestEnvironmentFailure,
   planArtifactSchema,
   planReviewArtifactSchema,
   testReportArtifactSchema,
@@ -241,7 +242,8 @@ export function reconstructResumeState(params: {
       } else {
         // Newer failed or interrupted test step ALWAYS invalidates prior passing test!
         lastTestReport = null;
-        if (s.status === 'failed' && versionMatches && s.failure_code !== 'missing_evidence') {
+        // A setup failure invalidates the test result but is not a request to edit the candidate.
+        if (s.status === 'failed' && versionMatches && s.failure_code !== 'missing_evidence' && !isTestEnvironmentFailure(s.failure_code)) {
           const parsedTest = testReportArtifactSchema.safeParse(s.artifact_summary);
           const tr = parsedTest.success ? parsedTest.data : (s.artifact_summary as Partial<TestReportArtifact> | undefined);
           const missing = Array.isArray(tr?.missing_criteria_indices) ? tr.missing_criteria_indices : [];

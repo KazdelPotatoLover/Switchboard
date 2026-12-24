@@ -261,6 +261,12 @@ export async function createCheckpointCommit(
 function classifyTestFailure(exitCode: number | null, timedOut: boolean, output: string): TestReportArtifact['commands'][number]['failure_category'] {
   if (timedOut) return 'timeout';
   if (exitCode === 0) return 'none';
+  // Node's TAP wrapper prefixes loader diagnostics with "# " and also prints "# fail 1".
+  // Match the diagnostic itself, not error names quoted by an assertion or a missing source import.
+  if (/^(?:# )?Error \[ERR_NO_TYPESCRIPT\]: Node\.js is not compiled with TypeScript support/m.test(output) ||
+      /^(?:# )?TypeError \[ERR_UNKNOWN_FILE_EXTENSION\]: Unknown file extension "\.(?:[cm]?ts|tsx)" for /m.test(output)) {
+    return 'test_environment';
+  }
   if (/TS\d{4}|error TS|SyntaxError|Cannot find module/i.test(output)) return 'compile';
   if (/AssertionError|Expected|FAIL\s/i.test(output)) return 'assertion';
   return 'nonzero_exit';
@@ -348,9 +354,9 @@ export async function runApprovedTestCommands(params: {
     }
 
     const timedOut = procRes.timedOut;
-    const spawnError = procRes.spawnErrorCode === 'ENOENT';
+    const spawnError = procRes.spawnErrorCode !== undefined;
     const exitCode = spawnError ? null : (timedOut ? 1 : (procRes.exitCode ?? 1));
-    const combined = spawnError
+    const combined = procRes.spawnErrorCode === 'ENOENT'
       ? `Executable "${spec.command}" not found`
       : `${procRes.stdout}\n${procRes.stderr}${procRes.spawnErrorMessage ? `\n${procRes.spawnErrorMessage}` : ''}`.trim();
 

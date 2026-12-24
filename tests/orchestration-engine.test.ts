@@ -550,6 +550,51 @@ describe('真实协议故障回归（仅模拟子进程）', () => {
 });
 
 describe('OrchestrationEngine serial, audit/repair, SHA invalidation, parallel, and Company API', () => {
+  it('测试环境故障暂停且不扣返修额度；恢复先复测，只有实际代码失败才返修', async () => {
+    const repo = makeTempRepo();
+    const cfg = makeTestConfig();
+    const requirement = makeRequirement();
+    const unit = cfg.test_commands[0]!;
+    const check = unit.args;
+    unit.args = ['-e', 'console.error("# Error [ERR_NO_TYPESCRIPT]: Node.js is not compiled with TypeScript support"); process.exit(1)'];
+    const engine = new OrchestrationEngine(cfg, {
+      antigravity: new AntigravityACPAdapter({ binary: process.execPath, args: [MOCK_ACP], env: {
+        MOCK_ACP_EDIT_FILE: 'src/app.ts', MOCK_ACP_EDIT_CONTENT: 'export const fixed = 0;\n',
+        MOCK_ACP_REPAIR_EDIT_CONTENT: 'export const fixed = true;\n',
+      } }),
+      codex: new CodexAppServerAdapter({ binary: process.execPath, args: [MOCK_CODEX], env: { MOCK_CODEX_SCENARIO: 'audit_pass' } }),
+    });
+    try {
+      const { journal } = await engine.run({ repoRoot: repo, requirement });
+      expect(journal.state).toBe('waiting_input');
+      expect(journal.budget_usage.repairs).toBe(0);
+      expect(journal.steps.at(-1)).toMatchObject({ phase: 'testing', status: 'failed', failure_code: 'test_environment' });
+      expect(journal.waiting_reason).toMatch(/unit.*TypeScript/);
+      const resume = () => engine.resume({ repoRoot: repo, requirement, runId: journal.run_id });
+      unit.args = check;
+      cfg.test_commands.push({ ...unit, id: 'runner', command: 'switchboard-nonexistent-test-binary', args: [] });
+      cfg.default_test_command_ids.push('runner');
+      const { journal: blocked } = await resume();
+      expect(blocked.state).toBe('waiting_input');
+      expect(blocked.waiting_reason).toContain('runner');
+      expect(blocked.budget_usage.repairs).toBe(0);
+      expect(blocked.budget_usage.model_tasks).toBe(journal.budget_usage.model_tasks);
+      expect(blocked.active_repair_round).toBeNull();
+      cfg.test_commands[1]!.command = process.execPath;
+      cfg.test_commands[1]!.args = ['--version'];
+      const { journal: done } = await resume();
+      expect(done.state).toBe('completed');
+      expect(done.budget_usage.repairs).toBe(1);
+      expect(done.steps.map(s => s.phase)).toEqual([
+        'planning', 'plan_review', 'implementing', 'testing', 'testing', 'testing', 'repairing', 'testing', 'code_review',
+      ]);
+      expect(done.steps.filter(s => s.phase === 'testing').slice(0, 3).every(s => s.candidate_sha === journal.candidate_sha)).toBe(true);
+    } finally {
+      await engine.dispose();
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
   it('T02: executes full serial workflow via real mock ACP + Codex subprocesses in isolated worktree', async () => {
     const repo = makeTempRepo();
     try {

@@ -16,6 +16,8 @@ const recoverable = new Set<AdapterErrorCode>([
 
 export function recoveryAdvice(code: string): string {
   switch (code) {
+    case 'test_environment': return '检查 Node.js 的 TypeScript 支持和测试命令的加载器配置，修正后恢复原运行以重新测试';
+    case 'spawn_error': case 'missing_command': return '检查测试命令的可执行文件、路径和执行权限，修正后恢复原运行以重新测试';
     case 'not_authenticated': return '在官方客户端重新登录后恢复原运行';
     case 'quota_exhausted': case 'workflow_timeout': return '核对剩余额度、时间和调用次数，不自动切换渠道';
     case 'model_unavailable': case 'model_mismatch': return '核对官方模型列表和角色映射';

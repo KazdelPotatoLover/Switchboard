@@ -41,7 +41,7 @@ import {
   type RunControlCommand,
   type RunStepRecord,
 } from './journal.js';
-import { executeModelStep } from './model-step.js';
+import { executeModelStep, recoveryAdvice } from './model-step.js';
 import { detectParallelScopeOverlaps } from './parallel.js';
 import { executeParallelWaves } from './parallel-runner.js';
 import {
@@ -63,6 +63,7 @@ import {
   deliveryReportArtifactSchema,
   extractAndParseStructuredJson,
   implementationArtifactSchema,
+  isTestEnvironmentFailure,
   parallelSplitArtifactSchema,
   planArtifactSchema,
   planReviewArtifactSchema,
@@ -3240,10 +3241,14 @@ export class OrchestrationEngine {
           testStep.artifact_summary = testReport;
           observe(journal,'tested',testStep.id);
 
+          const blockedCommand = testReport.commands.find(c => !c.passed && isTestEnvironmentFailure(c.failure_category));
           if (!testReport.overall_passed) {
             if (testReport.missing_criteria_indices.length > 0) {
               testStep.failure_code = 'missing_evidence';
               testStep.failure_message = `Missing approved verification command mapping for acceptance criteria: [${testReport.missing_criteria_indices.join(', ')}]`;
+            } else if (blockedCommand) {
+              testStep.failure_code = blockedCommand.failure_category;
+              testStep.failure_message = `测试环境异常（${blockedCommand.command_id}）：${recoveryAdvice(blockedCommand.failure_category)}`;
             } else {
               const failedCmd = testReport.commands.find(c => !c.passed);
               testStep.failure_code = failedCmd?.failure_category ?? 'nonzero_exit';
@@ -3265,6 +3270,7 @@ export class OrchestrationEngine {
             if (testReport.missing_criteria_indices.length > 0) {
               return await pauseForUser(`Insufficient verification coverage: acceptance criteria [${testReport.missing_criteria_indices.join(', ')}] have no approved test command mapping. Configure covers_criteria or add approved test commands.`, 'waiting_input');
             }
+            if (blockedCommand) return await pauseForUser(testStep.failure_message!);
             if (templateName === 'audit_only') {
               return await pauseForUser(`Local tests failed in audit_only mode: ${testStep.failure_message}`);
             }

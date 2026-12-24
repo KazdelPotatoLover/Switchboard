@@ -58,6 +58,7 @@ function publicDelivery(d:Record<string,unknown>|null) {
 
 function waitLabel(reason:string|null) {
   if (!reason) return null;
+  if (reason.startsWith('测试环境异常')) return '测试环境异常';
   if (reason.startsWith('已确认违反限制')) return '已确认违反限制';
   if (reason.startsWith('重复提问')) return '重复提问';
   if (/^(Repair budget|Plan revision budget|Budget exceeded|workflow_timeout)/.test(reason)) return '预算不足';
