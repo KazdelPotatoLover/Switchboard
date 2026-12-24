@@ -5,7 +5,7 @@ import type { ConnectionConfig } from '../client/connection.js';
 import { modelNameSchema } from '../domain/contracts.js';
 import { currentRecords } from './collect.js';
 import { decisionOptions } from './types.js';
-import type { OrchestrationRunJournal, RunStepRecord } from './journal.js';
+import { appendRunCompletion, type OrchestrationRunJournal, type RunStepRecord } from './journal.js';
 import type { DeliveryReportArtifact, RequirementSnapshot, TestReportArtifact, WorkflowTemplateName } from './types.js';
 
 export type ServerLeaseHandle = {
@@ -1574,19 +1574,15 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
     completedSubtasks?: CompletedSubtaskCompletionItem[];
   }): Promise<void> {
     if (params.journal.restricted_transport === 'online_proposal') throw new Error('online_evidence_unavailable');
-    // Section 6.4: Flush ALL unsynced prior-epoch events AND any >50 current-epoch event backlogs BEFORE complete!
-    // Ensures pending_completion replay NEVER leaves prior-epoch events permanently orphaned.
-    const unsyncedCurrent = params.journal.events
-      .filter(e => !e.synced && e.run_epoch === params.journal.run_epoch)
-      .sort((a, b) => a.seq - b.seq);
+    // Reserve one of the 50 slots for run.completed. Never send it in an ordinary update.
+    const unsyncedCurrent = params.journal.events.filter(e => !e.synced && e.run_epoch === params.journal.run_epoch);
     const hasUnsyncedPrior = params.journal.events.some(e => !e.synced && e.run_epoch < params.journal.run_epoch);
-    if (unsyncedCurrent.length > 50 || hasUnsyncedPrior) {
+    if (unsyncedCurrent.length >= 50 || hasUnsyncedPrior) {
       await this.syncRunUpdate(params.journal);
     }
-    const remaining = params.journal.events
-      .filter(e => !e.synced && e.run_epoch === params.journal.run_epoch)
-      .sort((a, b) => a.seq - b.seq)
-      .slice(0, 50);
+    // Stage the final sequence number off-journal until the transaction is acknowledged.
+    const completion = appendRunCompletion({ ...params.journal, events: [] }, params.testReport.candidate_sha);
+    const remaining = unsyncedCurrent.filter(e => !e.synced);
 
     const rules=params.journal.acceptance_contract?.rules;
     const rows=currentRecords(params.journal,params.testReport.candidate_sha,params.testReport.worktree_fingerprint ?? '');
@@ -1629,16 +1625,17 @@ export class McpOrchestrationReporter implements OrchestrationServerReporter {
         })),
       },
       ...(params.completedSubtasks?.length ? { completed_subtasks: params.completedSubtasks } : {}),
-      ...(remaining.length ? {
-        events: remaining.map(e => ({
-          seq: e.seq,
-          event_type: e.event_type,
-          source: e.source,
-          payload: publicEvent(params.journal,e).payload,
-        })),
-      } : {}),
+      events: [...remaining, completion].map(e => ({
+        seq: e.seq,
+        event_type: e.event_type,
+        source: e.source,
+        payload: publicEvent(params.journal, e).payload,
+      })),
     }, params.requestId);
     for (const ev of remaining) ev.synced = true;
+    completion.synced = true;
+    params.journal.events.push(completion);
+    params.journal.last_event_seq = completion.seq;
     params.lease.lease_id = undefined;
     params.lease.lease_epoch = undefined;
     params.lease.lease_expires_at = undefined;

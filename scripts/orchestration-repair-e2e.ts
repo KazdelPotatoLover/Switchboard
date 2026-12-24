@@ -196,6 +196,17 @@ try {
       assert.equal(j.evidence?.length,4);
       assert.equal(j.collections?.length ?? 0,0);
       assert.equal(j.steps.at(-1)?.candidate_sha,j.candidate_sha);
+      const status = await bridge.handleCallTool('switchboard_run_status', { run_id: id });
+      assert.equal((status.structuredContent as { data: { sync_pending: boolean } }).data.sync_pending, false);
+      const completed = j.events.filter(e => e.event_type === 'run.completed');
+      assert.equal(completed.length, 1);
+      assert.equal(completed[0]?.synced, true);
+      assert.equal(completed[0]?.seq, j.last_event_seq);
+      const events = await connection.client`SELECT run_epoch,seq,payload FROM workflow_events WHERE run_id=${id} AND event_type='run.completed'`;
+      assert.equal(events.length, 1);
+      assert.equal(events[0]?.run_epoch, j.run_epoch);
+      assert.equal(events[0]?.seq, j.last_event_seq);
+      assert.deepEqual(events[0]?.payload, { candidate_sha: j.candidate_sha });
       console.log('✓ A01/A05 bridge → detached CLI → isolated clamp tests → atomic completion');
     } finally { await bridge.shutdown(); }
   }
@@ -350,6 +361,7 @@ try {
     const journals = listLocalRunJournals(repo2);
     assert.equal(journals.length, 1);
     const localState = journals[0]!.state;
+    assert.ok(!journals[0]!.events.some(e => e.event_type === 'run.completed'));
     const [dbRun] = await connection.client`SELECT state FROM workflow_runs WHERE id = ${journals[0]!.run_id}`;
     const [dbChange] = await connection.client`SELECT status FROM changes WHERE id = ${work.change.id}`;
 
@@ -918,6 +930,8 @@ try {
     const completedRun = listLocalRunJournals(repoEdge1).find(j => j.state === 'completed')!;
     const simulatedLost = {
       ...completedRun,
+      events: completedRun.events.slice(0, -1),
+      last_event_seq: completedRun.last_event_seq - 1,
       state: 'finalizing' as const,
       completed_at: null,
       pending_completion: {
@@ -940,6 +954,9 @@ try {
     const reconciled = loadRunJournal(repoEdge1, completedRun.run_id)!;
     assert.equal(reconciled.state, 'completed');
     assert.equal(reconciled.pending_completion, null);
+    assert.equal(reconciled.last_event_seq, completedRun.last_event_seq);
+    assert.equal(reconciled.events.at(-1)?.event_type, 'run.completed');
+    assert.ok(reconciled.events.every(e => e.synced));
     assert.equal(existsSync(reconAcpLog), false, 'Reconciling an already-completed run must make 0 ACP model calls');
     assert.equal(existsSync(reconCodexLog), false, 'Reconciling an already-completed run must make 0 Codex model calls');
     const reconEvents = await connection.client`SELECT id FROM domain_events WHERE aggregate_id = ${completedRun.run_id} AND action = 'workflow.run_completed'`;

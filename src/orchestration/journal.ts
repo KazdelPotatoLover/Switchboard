@@ -522,6 +522,14 @@ export function appendRunEvent(
   return ev;
 }
 
+export function appendRunCompletion(journal: OrchestrationRunJournal, candidateSha: string): RunPendingEvent {
+  return appendRunEvent(journal, 'run.completed', 'local_executor', {
+    candidate_sha: candidateSha,
+    candidate_branch: journal.candidate_branch,
+    repair_rounds: journal.budget_usage.repairs,
+  });
+}
+
 export function isPidAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try {

@@ -540,6 +540,9 @@ try {
       const {journal}=await engine.run({repoRoot:repo,projectId,changeId:work.change.id});
       assert.ok(fired,journal.waiting_reason ?? journal.failure_reason ?? fault);
       assert.notEqual(journal.state,'completed',fault);
+      assert.ok(!journal.events.some(e => e.event_type === 'run.completed'), fault);
+      const early = await connection.client`SELECT seq FROM workflow_events WHERE run_id=${journal.run_id} AND event_type='run.completed'`;
+      assert.equal(early.length, 0, fault);
       const inspection=await reporter.inspectRun({runId:journal.run_id,changeId:work.change.id});
       assert.notEqual(inspection.change.status,'completed',fault);
       if (fault==='pause' || fault==='cancel') {
@@ -584,6 +587,8 @@ try {
       assert.deepEqual([info.run?.state,info.change.status],['finalizing','verifying']);
       rejected++;
     }
+    // 积压恰好一批时，完成事件也只能随完成事务发送。
+    for (let i = 0; i < 50; i++) appendRunEvent(j, 'step.activity', 'local_executor', { round: i });
     await complete(p);
     assert.equal(j.state,'finalizing');
     throw new Error('ECONNRESET: A12 模拟已提交但响应丢失');
@@ -593,6 +598,11 @@ try {
     const {journal:j}=await good.run({repoRoot:repo,projectId,changeId:okWork.change.id});
     assert.equal(j.state,'completed',j.waiting_reason ?? j.failure_reason ?? 'A05');
     assert.equal(rejected,3);
+    assert.equal(j.events.filter(e => e.event_type === 'run.completed').length, 1);
+    assert.ok(j.events.every(e => e.synced));
+    const finished = await connection.client`SELECT seq FROM workflow_events WHERE run_id=${j.run_id} AND event_type='run.completed'`;
+    assert.equal(finished.length, 1);
+    assert.equal(finished[0]?.seq, j.last_event_seq);
     const records=await connection.client`SELECT record FROM workflow_evidence WHERE run_id=${j.run_id}`;
     assert.equal(records.length,4);
     assert.ok(records.every(r=>r.record.candidate_sha===j.candidate_sha));

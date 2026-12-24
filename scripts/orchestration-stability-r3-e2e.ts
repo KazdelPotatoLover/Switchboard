@@ -855,6 +855,13 @@ try {
       const [dbFinal] = await connection.client`SELECT state, run_epoch FROM workflow_runs WHERE id = ${j0.run_id}`;
       assert.equal(dbFinal?.state, 'completed');
       assert.equal(dbFinal?.run_epoch, 2);
+      const final = loadRunJournal(repo, j0.run_id)!;
+      const completions = await connection.client`SELECT run_epoch,seq FROM workflow_events WHERE run_id=${j0.run_id} AND event_type='run.completed'`;
+      assert.equal(completions.length, 1);
+      assert.equal(completions[0]?.run_epoch, final.run_epoch);
+      assert.equal(completions[0]?.seq, final.last_event_seq);
+      assert.equal(final.events.filter(e => e.event_type === 'run.completed' && e.synced).length, 1);
+      assert.ok(final.events.every(e => e.synced));
       console.log('✓ Scenario F & H passed (Lost resume req + lost resume resp + lost complete resp -> reconciled cleanly, 0 duplicate model calls)');
     } finally {
       await new Promise<void>(r => faultProxy.close(() => r()));

@@ -26,6 +26,7 @@ import {
 } from './config.js';
 import { reconcilePendingCancelsForChange } from './control-sync.js';
 import {
+  appendRunCompletion,
   appendRunEvent,
   hasUnconfirmedStop,
   isPidAlive,
@@ -89,6 +90,21 @@ import {
 } from './workspace.js';
 
 const execFileAsync = promisify(execFile);
+
+// A lost completion response may leave the journal one event behind the committed transaction.
+function reconcileCompletionEvent(journal: OrchestrationRunJournal, inspection: ServerRunInspection) {
+  const { run, change } = inspection;
+  const pending = journal.pending_completion;
+  if (!pending || run?.state !== 'completed' || run.id !== journal.run_id || run.run_epoch !== journal.run_epoch ||
+      change.id !== journal.change_id || change.status !== 'completed' || run.candidate_sha !== pending.candidate_sha ||
+      run.last_event_seq !== journal.last_event_seq + 1) return;
+
+  appendRunCompletion(journal, pending.candidate_sha);
+  // The server rejects gaps within an epoch. Its watermark cannot acknowledge any other epoch.
+  for (const event of journal.events) {
+    if (event.run_epoch === run.run_epoch && event.seq <= run.last_event_seq) event.synced = true;
+  }
+}
 
 export type RunStartParams = {
   runId?: string;
@@ -1605,7 +1621,9 @@ export class OrchestrationEngine {
 
           // F3/F5 + Section 6.3: If server already reached terminal `completed` or `cancelled`, reconcile cleanly with ZERO model calls!
           if (inspection.run?.state === 'completed') {
+            reconcileCompletionEvent(journal, inspection);
             journal.state = 'completed';
+            journal.waiting_reason = null;
             journal.completed_at = journal.completed_at ?? new Date().toISOString();
             journal.lease_id = null;
             journal.lease_epoch = null;
@@ -3702,6 +3720,7 @@ export class OrchestrationEngine {
                     (checkSrv.run.id===journal.run_id && checkSrv.run.candidate_sha===lastTestReport.candidate_sha &&
                       checkSrv.run.task_definition_version===journal.task_definition_version && checkSrv.run.requirement_version===journal.requirement_version &&
                       checkSrv.change.id===journal.change_id && checkSrv.change.status==='completed'))) {
+                    reconcileCompletionEvent(journal, checkSrv);
                     serverConfirmed = true;
                     break;
                   }
@@ -3744,11 +3763,7 @@ export class OrchestrationEngine {
         }
         const finalDelivery = this.buildDeliveryReport(journal, lastChangedFiles, lastTestReport, lastAudit, implArtifacts);
         journal.delivery_report = finalDelivery;
-        appendRunEvent(journal, 'run.completed', 'local_executor', {
-          candidate_sha: finalHead,
-          candidate_branch: journal.candidate_branch,
-          repair_rounds: repairRound,
-        });
+        if (!this.reporter) appendRunCompletion(journal, finalHead);
         saveRunJournal(repoRoot, journal);
         return { journal, delivery: finalDelivery };
       }
